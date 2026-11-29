@@ -1,0 +1,19 @@
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index 55e48bf..bee2cf6 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -285,8 +285,12 @@ NTSTATUS __stdcall xbox_NtCreateFile(
+             xbox_share_to_win32(ShareAccess), NULL, OPEN_EXISTING,
+             FILE_FLAG_BACKUP_SEMANTICS, NULL);
+     } else {
+-        if (CreateOptions & XBOX_FILE_NO_INTERMEDIATE_BUFFERING)
+-            flags_and_attrs |= FILE_FLAG_NO_BUFFERING;
++        /* XBOX_FILE_NO_INTERMEDIATE_BUFFERING is not passed on as FILE_FLAG_NO_BUFFERING. A title asks for it
++         * to read the disc in its 2048-byte sectors, and Windows only allows unbuffered I/O in whole multiples
++         * of the host volume's own sector size, at a buffer and an offset aligned to it: on a drive with
++         * 4096-byte logical sectors (4K native) every 2048-byte read fails with ERROR_INVALID_PARAMETER, and the
++         * title sits on a black screen waiting for its data. Buffered reads return the same bytes on any drive;
++         * the console's reason for the flag (no copy through the cache) does not apply here. */
+         if (FileAttributes & XBOX_FILE_ATTRIBUTE_READONLY)
+             flags_and_attrs |= FILE_ATTRIBUTE_READONLY;
+         DWORD access = xbox_access_to_win32(DesiredAccess);
