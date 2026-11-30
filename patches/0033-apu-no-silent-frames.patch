@@ -1,0 +1,140 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index 73859f2..e1a963c 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -1145,6 +1145,18 @@ static void apu_irq_stats_line(void)
+ /* A title's overlay holds the sound here while the game is paused: voices keep their place. */
+ volatile int xbox_apu_hold;
+ 
++/* The title switching the sample counter off for a moment (SECTL XCNTMODE). MvC2 does it as it works its menus,
++ * many times a minute. On the console the counter is off for a few instructions and no frame falls in the gap; here
++ * the title's register writes are trapped and slow, the gap is longer, and the frame thread used to fall into the
++ * lightweight branch for it: a period with that frame's 32 samples silent, a click (the pause-menu cursor popped on
++ * almost every move, issue #12). Once the title has had the APU running, a counter that is off for less than
++ * XCNT_HOLD_MS produces no frame, as with a trapped front end; off for longer it is a real stop, and the lightweight
++ * branch (software mixer, test tone) runs as before. */
++#define XCNT_HOLD_MS 30
++static int s_apu_ran;
++static int64_t s_xcnt_off_since;
++static unsigned s_xcnt_holds;
++
+ static void *mcpx_apu_frame_thread(void *arg)
+ {
+     MCPXAPUState *d = MCPX_APU_DEVICE(arg);
+@@ -1199,9 +1211,23 @@ static void *mcpx_apu_frame_thread(void *arg)
+ 
+         hs_trap(fe_trapped);
+ 
++        bool xcnt_hold = false;
++        if (xcntmode == NV_PAPU_SECTL_XCNTMODE_OFF && s_apu_ran && !g_test_tone.active) {
++            int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++            if (!s_xcnt_off_since) s_xcnt_off_since = now ? now : 1;
++            xcnt_hold = now - s_xcnt_off_since < XCNT_HOLD_MS;
++        } else {
++            s_xcnt_off_since = 0;
++        }
++
+         if (apu_active && !g_test_tone.active) {
+             /* Full pipeline: VP voices → DSP → monitor → waveOut */
+             se_frame(d);
++            s_apu_ran = 1;
++        } else if (xcnt_hold) {
++            /* The counter is off for a moment (see XCNT_HOLD_MS): no frame until it is back. */
++            if (++s_xcnt_holds <= 3 || s_xcnt_holds % 1000 == 0)
++                fprintf(stderr, "[APU] sample counter off between frames, frame held (%u so far)\n", s_xcnt_holds);
+         } else if (fe_trapped) {
+             /* The title has the APU on, but the front end is trapped (a voice
+              * went idle under FETFORCE1) and stays so until DirectSound's
+@@ -1279,6 +1305,8 @@ static void *mcpx_apu_frame_thread(void *arg)
+              * cleared from a DPC): give the title a millisecond with the lock
+              * dropped rather than spinning on it. */
+             qemu_cond_timedwait(&d->cond, &d->lock, 1);
++        } else if (xcnt_hold) {
++            qemu_cond_timedwait(&d->cond, &d->lock, 1);
+         }
+     }
+ 
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index c62d016..1d20174 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -632,6 +632,47 @@ static int apu_fe_lock_on(void)
+     return on;
+ }
+ 
++/* A voice the title holds with VOICE_LOCK: wait for the title to let go before skipping it. A skipped frame is a voice
++ * silent for 32 samples, which is an audible click: MvC2's pause-menu cursor sound dropped out for one to four frames
++ * at a time as the title re-armed it, popping with every move (issue #12). The title's bracket is a handful of register
++ * writes (each a trapped MMIO access), so it is normally done within a millisecond or two; the voice processor runs
++ * ahead of what is playing, so waiting that long is not heard. The title's writes take only the voice's spin lock,
++ * never d->lock, so this wait does not hold them up. A voice that stays locked past the wait is skipped as before, and
++ * is not waited for again until it has been seen unlocked (a voice held for long would otherwise cost the wait every
++ * frame). */
++#define FE_LOCK_WAIT_US     3000
++#define FE_LOCK_FRAME_US    4000      /* all waits in one frame together */
++static unsigned s_fe_lock_waits, s_fe_lock_wait_max_us;
++static unsigned char s_fe_lock_gave_up[MCPX_HW_MAX_VOICES];
++static LONGLONG s_fe_frame_waited_us;
++
++static void fe_lock_wait(MCPXAPUState *d, uint16_t v)
++{
++    static LARGE_INTEGER freq;
++    LARGE_INTEGER t0, t;
++    LONGLONG us = 0, limit;
++    if (!is_voice_locked(d, v)) { s_fe_lock_gave_up[v] = 0; return; }
++    if (s_fe_lock_gave_up[v]) return;
++    limit = FE_LOCK_FRAME_US - s_fe_frame_waited_us;
++    if (limit > FE_LOCK_WAIT_US) limit = FE_LOCK_WAIT_US;
++    if (limit <= 0) return;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&t0);
++    while (is_voice_locked(d, v)) {
++        SwitchToThread();
++        QueryPerformanceCounter(&t);
++        us = (t.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
++        if (us >= limit) break;
++    }
++    s_fe_frame_waited_us += us;
++    if (is_voice_locked(d, v)) {
++        s_fe_lock_gave_up[v] = 1;
++        return;
++    }
++    s_fe_lock_waits++;
++    if ((unsigned)us > s_fe_lock_wait_max_us) s_fe_lock_wait_max_us = (unsigned)us;
++}
++
+ /* The voice a guest method writes, or -1. VOICE_LOCK/ON/RELEASE are left out: they take the spin lock themselves. */
+ static int fe_voice_target(MCPXAPUState *d, uint32_t method, uint32_t argument)
+ {
+@@ -1790,6 +1831,7 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+                         float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
+     memset(d->vp.sample_buf, 0, sizeof(d->vp.sample_buf));
++    s_fe_frame_waited_us = 0;
+ 
+     for (int list = 0; list < 3; list++) {
+         hwaddr top, current, next;
+@@ -1826,6 +1868,8 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+             } else {
+                 /* Process voice directly (single-threaded). A voice the title
+                  * holds with VOICE_LOCK sits this frame out (RECOMP_APU_FE_LOCK). */
++                if (apu_fe_lock_on())
++                    fe_lock_wait(d, v);
+                 voice_spin_lock(d, v);
+                 if (apu_statelog_on()) {
+                     static uint8_t seen[MCPX_HW_MAX_VOICES], lockrep[MCPX_HW_MAX_VOICES];
+@@ -1869,9 +1913,12 @@ void mcpx_apu_vp_frame(MCPXAPUState *d,
+     vp_stat_report();
+     {   /* ~once a minute (1500 frames/s): how often a locked voice sat a frame out */
+         static unsigned frames, last;
+-        if (++frames % 90000u == 0 && s_fe_lock_skips != last) {
+-            fprintf(stderr, "[APU] voice-lock skips %u (+%u)\n", s_fe_lock_skips, s_fe_lock_skips - last);
++        static unsigned last_waits;
++        if (++frames % 90000u == 0 && (s_fe_lock_skips != last || s_fe_lock_waits != last_waits)) {
++            fprintf(stderr, "[APU] voice-lock skips %u (+%u), waits %u (+%u, longest %u us)\n", s_fe_lock_skips,
++                    s_fe_lock_skips - last, s_fe_lock_waits, s_fe_lock_waits - last_waits, s_fe_lock_wait_max_us);
+             last = s_fe_lock_skips;
++            last_waits = s_fe_lock_waits;
+         }
+     }
+     if (s_ring_on > 0 && ++s_ring_frames % 1500 == 0)
