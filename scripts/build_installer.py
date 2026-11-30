@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / 'build_release'
@@ -60,14 +60,130 @@ def set_rc_version(path, version):
         path.write_text(new, encoding='utf-8')
 
 
+# ---- the wizard's pictures, in the look of config.exe and the F1 menu (src/mvc2_ui.c) --------------------------------
+BG_TOP, BG_MID, BG_BOT = (20, 32, 96), (9, 15, 52), (3, 4, 16)
+WHITE, YELLOW, RED, TEXT = (246, 246, 252), (252, 228, 32), (222, 30, 36), (214, 222, 246)
+PANELS = ((250, 206, 24), (46, 150, 58), (206, 28, 120), (32, 96, 214), (226, 36, 40))
+
+
+def font(size, impact=False, bold=True):
+    names = ('impact.ttf', 'ariblk.ttf') if impact else ('bahnschrift.ttf', 'segoeuib.ttf' if bold else 'segoeui.ttf')
+    for name in names:
+        path = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts' / name
+        if path.is_file():
+            f = ImageFont.truetype(str(path), size)
+            if name == 'bahnschrift.ttf':
+                try:
+                    f.set_variation_by_name('Bold' if bold else 'Regular')
+                except Exception:
+                    pass
+            return f
+    return ImageFont.load_default()
+
+
+def mix(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def gradient(w, h):
+    img = Image.new('RGB', (w, h))
+    d = ImageDraw.Draw(img)
+    mid = h * 2 // 5
+    for y in range(h):
+        d.line([(0, y), (w, y)], fill=mix(BG_TOP, BG_MID, y / mid) if y < mid else mix(BG_MID, BG_BOT, (y - mid) / (h - mid)))
+    return img
+
+
+def halftone(d, box, color, cell, right=True, down=True):
+    x0, y0, x1, y1 = box
+    for row, y in enumerate(range(y0, y1, cell)):
+        for x in range(x0 + (cell // 2 if row % 2 else 0), x1, cell):
+            tx = (x - x0) / max(1, x1 - x0) if right else (x1 - x) / max(1, x1 - x0)
+            ty = (y - y0) / max(1, y1 - y0) if down else (y1 - y) / max(1, y1 - y0)
+            r = min(cell / 2, cell * (tx + ty) / 4)
+            if r >= 1:
+                d.ellipse([x - r, y - r, x + r, y + r], fill=color)
+
+
+def page_art(w, h):
+    """The page: gradient, the back cover's rings, speed lines, halftone corners (ui_background)."""
+    img = gradient(w, h)
+    d = ImageDraw.Draw(img)
+    big = max(w, h)
+    cx, cy = w - w // 8, h - h // 6
+    for i in range(1, 11):
+        r = big * i // 12
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=mix((44, 40, 140), BG_MID, i / 15), width=big // 160 + 2)
+    for i in range(7):
+        x0 = w * (8 + i * 13) // 100
+        d.line([(x0, 0), (x0 - h * 6 // 10, h)], fill=mix((52, 70, 170), BG_MID, (i % 4) / 6), width=big // 300 + 1 + i % 3)
+    halftone(d, (w - w * 30 // 100, 0, w, h * 30 // 100), (34, 48, 128), big // 70 + 4, True, False)
+    halftone(d, (0, h - h * 28 // 100, w * 28 // 100, h), (22, 30, 86), big // 80 + 4, False, True)
+    return img
+
+
+def comic_text(d, xy, text, f, fill, outline):
+    x, y = xy
+    d.text((x + outline * 1.5, y + outline * 1.5), text, font=f, fill=RED, stroke_width=outline, stroke_fill=(8, 6, 14))
+    d.text((x, y), text, font=f, fill=fill, stroke_width=outline, stroke_fill=(8, 6, 14))
+
+
+def cover_art(w, h, icon, name, lines):
+    """The art column (ui_art_panel): the cover's colour panels with halftone dots, the dark diamond with rings, the VS
+    badge, and the name on a dark plate."""
+    img = Image.new('RGB', (w, h), BG_MID)
+    slant = w // 3
+    for i, color in enumerate(PANELS):
+        y0 = -slant + (h + slant * 2) * i // 5
+        y1 = -slant + (h + slant * 2) * (i + 1) // 5
+        band = Image.new('RGB', (w, h), color)
+        bd = ImageDraw.Draw(band)
+        halftone(bd, (0, 0, w, h), mix(color, (0, 0, 0), 0.3), max(6, w // 45), i % 2 == 1, True)
+        mask = Image.new('L', (w, h), 0)
+        ImageDraw.Draw(mask).polygon([(-w, y0 + slant * 2), (2 * w, y0 - slant * 2), (2 * w, y1 - slant * 2),
+                                      (-w, y1 + slant * 2)], fill=255)
+        img.paste(band, (0, 0), mask)
+        ImageDraw.Draw(img).line([(-w, y0 + slant * 2), (2 * w, y0 - slant * 2)], fill=WHITE, width=max(3, w // 80))
+    d = ImageDraw.Draw(img)
+    cx, cy, dd = w // 2, h * 36 // 100, w * 62 // 100
+    diamond = [(cx, cy - dd), (cx + dd, cy), (cx, cy + dd), (cx - dd, cy)]
+    layer = Image.new('RGB', (w, h), (40, 22, 110))
+    ld = ImageDraw.Draw(layer)
+    for k in range(1, 8):
+        r = dd * k // 6
+        ld.ellipse([cx - r, cy - r, cx + r, cy + r], outline=mix((84, 56, 190), (40, 22, 110), k / 9), width=max(3, w // 90))
+    mask = Image.new('L', (w, h), 0)
+    ImageDraw.Draw(mask).polygon(diamond, fill=255)
+    img.paste(layer, (0, 0), mask)
+    d.line(diamond + [diamond[0]], fill=WHITE, width=max(4, w // 60), joint='curve')
+    size = w * 58 // 100
+    badge = icon.resize((size, size), Image.LANCZOS)
+    img.paste(badge, (cx - size // 2, cy - size // 2), badge)
+    # the name plate
+    top = h * 68 // 100
+    plate = [w // 14, top, w - w // 14, top + h * 9 // 100 + len(lines) * h // 30 + h // 50]
+    d.rounded_rectangle(plate, radius=w // 20, fill=(8, 8, 24), outline=WHITE, width=max(3, w // 90))
+    f = font(w // 9, impact=True)
+    tw = d.textlength(name, font=f)
+    comic_text(d, ((w - tw) / 2, top + h // 90), name, f, YELLOW, max(2, w // 130))
+    small = font(w // 18, bold=False)
+    for i, line in enumerate(lines):
+        lw = d.textlength(line, font=small)
+        d.text(((w - lw) / 2, top + h * 9 // 100 + i * h // 30), line, font=small, fill=TEXT)
+    return img
+
+
 def wizard_images():
-    """The picture at the top right of every wizard page is the game's icon, one file per screen scaling."""
+    """Setup's pictures (WizardStyle modern dark): behind every page, the Welcome and Finished pages' side picture, and
+    the icon at the top right of the inner pages. Generated, never committed."""
     icon = Image.open(ROOT / 'resources' / 'mvc2.png').convert('RGBA')
+    page_art(1491, 1080).save(INSTALLER / 'wizard_back.png')
+    cover_art(410, 785, icon, 'MvC2 RECOMP', ('Recompiled for Windows', 'from the original Xbox game')).save(
+        INSTALLER / 'wizard_image.png')
     for size in WIZARD_SIZES:
-        canvas = Image.new('RGBA', (size, size), (255, 255, 255, 255))
-        small = icon.resize((size, size), Image.LANCZOS)
-        canvas.alpha_composite(small)
-        canvas.convert('RGB').save(INSTALLER / f'wizard_small_{size}.bmp')
+        canvas = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+        canvas.alpha_composite(icon.resize((size, size), Image.LANCZOS))
+        canvas.save(INSTALLER / f'wizard_small_{size}.png')
 
 
 def keep_symbols(version):
@@ -109,6 +225,8 @@ def main():
             'mvc2_texture_download')
     keep_symbols(args.version)
     wizard_images()
+    import borders_art                        # the built-in borders, installed as <game>\borders
+    borders_art.make_all(INSTALLER / 'borders')
     OUTPUT.mkdir(exist_ok=True)
     run(ISCC, f'/DAppVersion={args.version}', INSTALLER / 'mvc2.iss')
     setup = OUTPUT / f'MvC2-Setup-{args.version}.exe'

@@ -1,5 +1,6 @@
 /*
- * The ESC "Do you want to quit?" prompt and the F1 settings menu, after NHL Hitz 2003's.
+ * The ESC "Do you want to quit?" prompt and the F1 settings menu, after NHL Hitz 2003's, drawn in the look of the
+ * game's manual and strategy guide (mvc2_ui.c, shared with config.exe).
  *
  * A layered, non-activating popup owned by the game window and sized to its client area: the last frame stays
  * underneath, dimmed. While it is up the keyboard and controller 1 go to the overlay and the game is paused: its
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "video/gpu_present.h"
+#include "mvc2_ui.h"
 
 extern HWND xbox_fb_window(void);
 extern int  xbox_fb_is_fullscreen(void);
@@ -34,6 +36,9 @@ extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
 extern int mvc2_rumble_strong_setting(void);
 extern void mvc2_rumble_strong_set(int on);
+extern int mvc2_border_count(void), mvc2_border_current(void);
+extern const char *mvc2_border_name(int i);
+extern void mvc2_border_select(int i), mvc2_border_rescan(void);
 /* Controller 1 as the game reads it (SDL3, toolkit patch 0024), before mapping: XINPUT_STATE layout, so any pad works. */
 extern DWORD xbox_InputHostState(DWORD port, void *state);
 
@@ -73,10 +78,10 @@ static void cfg_put(const char *key, int v)
 
 /* ---- the menu's lines ---------------------------------------------------- */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_CLOSE, IT_QUIT, SET_ITEMS };
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_CLOSE, IT_QUIT, SET_ITEMS };
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Close menu", "Quit game" };
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Close menu", "Quit game" };
 static const char *const SET_RES[3] = { "Original", "Medium", "High" };
 static const char *const SET_OFFON[2] = { "Off", "On" };
 static const char *const SET_SPRITE[4] = { "Off", "xBR", "OmniScale", "ScaleFX" };
@@ -91,6 +96,7 @@ static int set_count(int i)
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
     case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_RUMBLE: case IT_UNLOCK: return 2;
     case IT_HIRES: return mvc2_pack_count() ? 2 : 0;
+    case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     }
     return 0;
 }
@@ -109,6 +115,7 @@ static int set_get(int i)
     case IT_VSYNC: return s_vsync;
     case IT_RUMBLE: return mvc2_rumble_strong_setting();
     case IT_UNLOCK: return mvc2_unlocks_setting();
+    case IT_BORDER: return mvc2_border_current() + 1;
     }
     return 0;
 }
@@ -123,6 +130,7 @@ static const char *set_text(int i)
     case IT_STRETCH: return SET_STRETCH[v];
     case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
     case IT_HIRES: return mvc2_pack_count() ? SET_OFFON[v] : "Not installed";
+    case IT_BORDER: return s_stretch ? "Stretch image is on" : mvc2_border_name(v - 1);
     /* Applied when the game starts: say so until it has been restarted. */
     case IT_UNLOCK: return v == mvc2_unlocks_active() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
     }
@@ -143,6 +151,7 @@ static void set_put(int i, int v)
     case IT_HIRES: s_hires = v; cfg_put("hires_textures", v); break;
     case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
+    case IT_BORDER: mvc2_border_select(v - 1); break;
     }
     mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
 }
@@ -209,112 +218,132 @@ static void canvas_end(Canvas *c, int dx, int dy, int dw, int dh)
     ReleaseDC(NULL, c->sdc);
 }
 
-static void fill(HDC dc, const RECT *r, COLORREF col)
+/* The menus in the look of the manual and strategy guide (mvc2_ui.c, shared with config.exe). Laid out at a base
+ * size and scaled to the game window, so every line fits a 640x480 window too. */
+#define SET_BASE_W 790                   /* 600 of settings, the art column to their right */
+#define SET_CONTENT_W 600
+#define SET_BASE_H 636
+#define QUIT_BASE_W 640
+#define QUIT_CONTENT_W 470
+#define QUIT_BASE_H 236
+#define STRIP_TEXT "MARVEL VS. CAPCOM 2   RECOMP"
+
+static HICON badge(void)
 {
-    HBRUSH br = CreateSolidBrush(col);
-    FillRect(dc, r, br);
-    DeleteObject(br);
+    static HICON icon;
+    if (!icon) icon = (HICON)LoadImageA(GetModuleHandleA(NULL), MAKEINTRESOURCEA(1), IMAGE_ICON, 256, 256, 0);
+    return icon;
 }
 
-static HFONT font(int height, int weight, const char *face)
+static void art_column(Canvas *c, const UiFonts *f, int x, int top, int right, int bottom, int with_plate)
 {
-    return CreateFontA(-height, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, face);
+    static const char *const LINES[] = { "Recompiled for Windows" };
+    RECT art;
+    SetRect(&art, x, top, right, bottom);
+    ui_art_panel(c->mdc, f, &art, badge(), with_plate ? "MvC2 RECOMP" : NULL, LINES, with_plate ? 1 : 0);
+}
+
+static float fit_scale(const Canvas *c, int bw, int bh)
+{
+    float sx = c->cw * 0.95f / bw, sy = c->ch * 0.95f / bh;
+    return sx < sy ? sx : sy;
+}
+
+static int row_disabled(int i)
+{
+    return (i == IT_HIRES && !mvc2_pack_count()) || ((i == IT_SMOOTH || i == IT_SHARPEN) && !s_sprite)
+        || (i == IT_BORDER && s_stretch);
 }
 
 static void draw_settings(void)
 {
     Canvas c;
-    RECT rr, row;
-    int rh, dw, dh, dx, dy, i;
-    HFONT ft, fr, fh;
-    HGDIOBJ oldf;
+    UiFonts f;
+    RECT dr, band, row, hint, b0, b1;
+    int dw, dh, dx, dy, i, x0, x1;
+    float s;
 
     if (!canvas_begin(&c))
         return;
-    rh = c.ch * 7 / 100; if (rh < 22) rh = 22;
-    if (rh * (SET_ITEMS + 3) > c.ch * 96 / 100) rh = c.ch * 96 / 100 / (SET_ITEMS + 3);   /* every line fits a 480-line window */
-    dw = rh * 17;
-    if (dw > c.cw * 95 / 100) { dw = c.cw * 95 / 100; rh = dw / 17; }
-    dh = rh * (SET_ITEMS + 3) + rh * 3 / 10;
-    if (dh > c.ch) dh = c.ch;
+    s = fit_scale(&c, SET_BASE_W, SET_BASE_H);
+    ui_fonts_make(&f, s);
+    dw = ui_px(&f, SET_BASE_W); dh = ui_px(&f, SET_BASE_H);
     dx = (c.cw - dw) / 2; dy = (c.ch - dh) / 2;
-    SetRect(&rr, dx, dy, dx + dw, dy + dh);
-    fill(c.mdc, &rr, RGB(255, 122, 0));
-    InflateRect(&rr, -(dh / 40 + 2), -(dh / 40 + 2));
-    fill(c.mdc, &rr, RGB(14, 22, 40));
-
-    ft = font(rh * 80 / 100, FW_BOLD, "Impact");
-    fr = font(rh * 56 / 100, FW_NORMAL, "Bahnschrift SemiCondensed");
-    fh = font(rh * 38 / 100, FW_NORMAL, "Bahnschrift SemiCondensed");
-    oldf = SelectObject(c.mdc, ft);
-    SetTextColor(c.mdc, RGB(255, 255, 255));
-    SetRect(&rr, dx, dy + rh / 4, dx + dw, dy + rh * 13 / 10);
-    DrawTextA(c.mdc, "SETTINGS", -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(c.mdc, fr);
-    for (i = 0; i < SET_ITEMS; i++) {
-        int sel = i == s_sel, y = dy + rh * 14 / 10 + i * rh;
-        char buf[96];
-        SetRect(&row, dx + rh / 3, y, dx + dw - rh / 3, y + rh * 82 / 100);
-        fill(c.mdc, &row, sel ? RGB(255, 122, 0) : ((i == IT_HIRES && !mvc2_pack_count()) || ((i == IT_SMOOTH || i == IT_SHARPEN) && !s_sprite)) ? RGB(28, 34, 46) : RGB(52, 60, 78));
-        SetTextColor(c.mdc, sel ? RGB(10, 10, 14) : ((i == IT_HIRES && !mvc2_pack_count()) || ((i == IT_SMOOTH || i == IT_SHARPEN) && !s_sprite)) ? RGB(92, 100, 114) : RGB(200, 210, 225));
-        rr = row; rr.left += rh / 3;
-        DrawTextA(c.mdc, SET_LABEL[i], -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        rr = row; rr.right -= rh / 3;
-        if (set_count(i))
-            snprintf(buf, sizeof buf, "<  %s  >", set_text(i));
-        else if (i == IT_QUIT && s_armed)
-            snprintf(buf, sizeof buf, "press again to quit");
-        else if (i == IT_HIRES || i == IT_SMOOTH || i == IT_SHARPEN)
-            snprintf(buf, sizeof buf, "%s", set_text(i));
-        else
-            buf[0] = 0;
-        DrawTextA(c.mdc, buf, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    SetRect(&dr, dx, dy, dx + dw, dy + dh);
+    IntersectClipRect(c.mdc, dr.left, dr.top, dr.right, dr.bottom);
+    ui_background(c.mdc, &dr);
+    SetRect(&band, dx + ui_px(&f, 26), dy + ui_px(&f, 12), dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 18), dy + ui_px(&f, 86));
+    ui_header(c.mdc, &f, &band, STRIP_TEXT, "SETTINGS", NULL, 0, 0, -1, NULL);
+    x0 = dx + ui_px(&f, 26); x1 = dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 26);
+    for (i = 0; i < IT_CLOSE; i++) {
+        char val[64];
+        int y = dy + ui_px(&f, 98) + i * ui_px(&f, 35);
+        SetRect(&row, x0, y, x1, y + ui_px(&f, 30));
+        snprintf(val, sizeof val, "%s", set_count(i) || row_disabled(i) ? set_text(i) : "");
+        ui_option_row(c.mdc, &f, &row, SET_LABEL[i], val, i == s_sel, 0, row_disabled(i), NULL, NULL);
     }
-    SelectObject(c.mdc, fh);
-    SetTextColor(c.mdc, RGB(150, 162, 182));
-    SetRect(&rr, dx + rh / 3, dy + rh * 14 / 10 + SET_ITEMS * rh + rh / 6, dx + dw - rh / 3, dy + dh - rh / 8);
-    DrawTextA(c.mdc, "Up/Down choose, Left/Right change, Enter or A confirms. Saved automatically. Render scale, sprite "
-              "filters and hi-res textures apply when you close this; Unlock everything when the game next starts. F1, Esc or B closes.", -1, &rr, DT_LEFT | DT_WORDBREAK);
-    SelectObject(c.mdc, oldf);
-    DeleteObject(ft); DeleteObject(fr); DeleteObject(fh);
+    {
+        int y = dy + ui_px(&f, 98) + IT_CLOSE * ui_px(&f, 35) + ui_px(&f, 8), bw = (x1 - x0 - ui_px(&f, 12)) / 2;
+        SetRect(&b0, x0, y, x0 + bw, y + ui_px(&f, 38));
+        SetRect(&b1, x1 - bw, y, x1, y + ui_px(&f, 38));
+        ui_button(c.mdc, &f, &b0, "CLOSE MENU", 0, s_sel == IT_CLOSE, 0);
+        ui_button(c.mdc, &f, &b1, s_armed ? "PRESS AGAIN TO QUIT" : "QUIT GAME", 1, s_sel == IT_QUIT, 0);
+        SetRect(&hint, x0, b0.bottom + ui_px(&f, 6), x1, dy + dh - ui_px(&f, 4));
+    }
+    ui_text(c.mdc, f.fine, UI_TEXT, &hint,
+            "Up/Down choose, Left/Right change, Enter or A confirms. Saved at once. Render scale, sprite filters and hi-res "
+            "textures apply when you close this; Unlock everything when the game next starts. F1, Esc or B closes.",
+            DT_LEFT | DT_WORDBREAK);
+    art_column(&c, &f, dx + ui_px(&f, SET_CONTENT_W - 14), dy, dx + dw, dy + dh, 1);
+    {   /* the box's frame */
+        HPEN pen = CreatePen(PS_SOLID, ui_px(&f, 4), UI_WHITE);
+        HGDIOBJ op = SelectObject(c.mdc, pen), ob = SelectObject(c.mdc, GetStockObject(NULL_BRUSH));
+        Rectangle(c.mdc, dr.left + 1, dr.top + 1, dr.right - 1, dr.bottom - 1);
+        SelectObject(c.mdc, op); SelectObject(c.mdc, ob);
+        DeleteObject(pen);
+    }
+    SelectClipRgn(c.mdc, NULL);
+    ui_fonts_free(&f);
     canvas_end(&c, dx, dy, dw, dh);
 }
 
 static void draw_quit(void)
 {
     Canvas c;
-    RECT dr, btn[2];
+    UiFonts f;
+    RECT dr, band, t, btn[2];
     int dw, dh, dx, dy, bw, bh, by, i;
-    HFONT ft, fb;
-    HGDIOBJ oldf;
+    float s;
 
     if (!canvas_begin(&c))
         return;
-    dw = c.ch * 4 / 5; if (dw > c.cw * 9 / 10) dw = c.cw * 9 / 10;
-    dh = dw * 9 / 20;
+    s = fit_scale(&c, QUIT_BASE_W, QUIT_BASE_H) * 0.8f;   /* a smaller box than the settings */
+    if (s * QUIT_BASE_W < 300) s = fit_scale(&c, QUIT_BASE_W, QUIT_BASE_H);
+    ui_fonts_make(&f, s);
+    dw = ui_px(&f, QUIT_BASE_W); dh = ui_px(&f, QUIT_BASE_H);
     dx = (c.cw - dw) / 2; dy = (c.ch - dh) / 2;
     SetRect(&dr, dx, dy, dx + dw, dy + dh);
-    fill(c.mdc, &dr, RGB(255, 122, 0));
-    InflateRect(&dr, -dh / 40 - 2, -dh / 40 - 2);
-    fill(c.mdc, &dr, RGB(14, 22, 40));
-    bw = dw * 3 / 10; bh = dh * 28 / 100; by = dy + dh * 58 / 100;
-    SetRect(&btn[0], dx + dw / 2 - bw - dw / 25, by, dx + dw / 2 - dw / 25, by + bh);
-    SetRect(&btn[1], dx + dw / 2 + dw / 25, by, dx + dw / 2 + dw / 25 + bw, by + bh);
-    ft = font(dh * 17 / 100, FW_MEDIUM, "Bahnschrift SemiCondensed");
-    fb = font(dh * 15 / 100, FW_MEDIUM, "Bahnschrift SemiCondensed");
-    oldf = SelectObject(c.mdc, ft);
-    SetTextColor(c.mdc, RGB(255, 255, 255));
-    SetRect(&dr, dx, dy + dh * 12 / 100, dx + dw, dy + dh * 50 / 100);
-    DrawTextA(c.mdc, "Do you want to quit?", -1, &dr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(c.mdc, fb);
-    for (i = 0; i < 2; i++) {
-        int on = s_quit_yes == i;
-        fill(c.mdc, &btn[i], on ? RGB(255, 122, 0) : RGB(52, 60, 78));
-        SetTextColor(c.mdc, on ? RGB(10, 10, 14) : RGB(200, 210, 225));
-        DrawTextA(c.mdc, i ? "YES" : "NO", -1, &btn[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    IntersectClipRect(c.mdc, dr.left, dr.top, dr.right, dr.bottom);
+    ui_background(c.mdc, &dr);
+    SetRect(&band, dx + ui_px(&f, 26), dy + ui_px(&f, 12), dx + ui_px(&f, QUIT_CONTENT_W) - ui_px(&f, 18), dy + ui_px(&f, 86));
+    ui_header(c.mdc, &f, &band, "MvC2 RECOMP", "QUIT GAME?", NULL, 0, 0, -1, NULL);
+    SetRect(&t, dx + ui_px(&f, 28), dy + ui_px(&f, 92), dx + ui_px(&f, QUIT_CONTENT_W) - ui_px(&f, 28), dy + ui_px(&f, 128));
+    ui_text(c.mdc, f.body, UI_WHITE, &t, "Do you want to quit the game?", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    bw = ui_px(&f, 190); bh = ui_px(&f, 46);   /* in the left 470 */ by = dy + dh - bh - ui_px(&f, 26);
+    SetRect(&btn[0], dx + ui_px(&f, 28), by, dx + ui_px(&f, 28) + bw, by + bh);
+    SetRect(&btn[1], dx + ui_px(&f, QUIT_CONTENT_W) - ui_px(&f, 28) - bw, by, dx + ui_px(&f, QUIT_CONTENT_W) - ui_px(&f, 28), by + bh);
+    for (i = 0; i < 2; i++)
+        ui_button(c.mdc, &f, &btn[i], i ? "YES" : "NO", i == 1, s_quit_yes == i, 0);
+    art_column(&c, &f, dx + ui_px(&f, QUIT_CONTENT_W - 14), dy, dx + dw, dy + dh, 0);
+    {
+        HPEN pen = CreatePen(PS_SOLID, ui_px(&f, 4), UI_WHITE);
+        HGDIOBJ op = SelectObject(c.mdc, pen), ob = SelectObject(c.mdc, GetStockObject(NULL_BRUSH));
+        Rectangle(c.mdc, dr.left + 1, dr.top + 1, dr.right - 1, dr.bottom - 1);
+        SelectObject(c.mdc, op); SelectObject(c.mdc, ob);
+        DeleteObject(pen);
     }
-    SelectObject(c.mdc, oldf);
-    DeleteObject(ft); DeleteObject(fb);
+    SelectClipRgn(c.mdc, NULL);
+    ui_fonts_free(&f);
     canvas_end(&c, dx, dy, dw, dh);
 }
 
@@ -352,6 +381,7 @@ static void open_overlay(int settings)
     xbox_input_block = 1;
     s_unblock_wait = 0; s_pad_valid = 0;
     s_settings = settings; s_sel = 0; s_armed = 0; s_quit_yes = 0;
+    if (settings) mvc2_border_rescan();           /* pictures added to the borders folder since */
     xbox_apu_hold = 1;
     xa2_set_muted(1);
     s_active = 1;                                   /* the next flip waits */
@@ -417,7 +447,7 @@ static int key_hook(unsigned w, long l, int down)
         if (w == VK_ESCAPE) { if (!repeat) close_overlay(); }
         else if (w == VK_UP || w == VK_DOWN) {
             do s_sel = (s_sel + (w == VK_UP ? SET_ITEMS - 1 : 1)) % SET_ITEMS;
-            while ((s_sel == IT_HIRES && !mvc2_pack_count()) || ((s_sel == IT_SMOOTH || s_sel == IT_SHARPEN) && !s_sprite));   /* rows with nothing to change are skipped */
+            while (row_disabled(s_sel));               /* rows with nothing to change are skipped */
             s_armed = 0;
             draw();
         } else if (w == VK_LEFT) settings_change(s_sel, -1);

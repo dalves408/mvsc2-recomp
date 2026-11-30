@@ -20,6 +20,9 @@ DUMPS = [{'name': 'Marvel vs. Capcom 2: New Age of Heroes', 'size': 7825162240, 
 
 DATA = '{install}/data'        # data beside the game: settings.ini, SaveData, logs (the install is portable)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from borders_art import BORDERS, DEFAULT as DEFAULT_BORDER, make_all  # noqa: E402
+
 
 def manifest():
     def setting(identifier, label, key, choices, default, help_text=None):
@@ -49,6 +52,10 @@ def manifest():
                 [('1x 640x480', 1), ('2x 1280x960', 2), ('3x 1920x1440', 3), ('4x 2560x1920', 4)], 2,
                 'A size too large for your screen is reduced to fit.'),
         setting('stretch', 'Stretch image', 'display/stretch', [('Off (4:3)', 0), ('On (fills window)', 1)], 0),
+        setting('border', 'Border', 'display/border',
+                [('None', 'none')] + [(n[:-4], n) for n in BORDERS], DEFAULT_BORDER,
+                'A picture beside the 4:3 game on a wide screen. Your own pictures in the borders folder can be chosen '
+                "in the game's F1 menu or in config.exe."),
         setting('vsync', 'VSync', 'display/vsync', toggle, 1),
         setting('hires-textures', 'Hi-res textures', 'display/hires_textures', toggle, 1,
                 'Only has an effect when a texture pack is installed.'),
@@ -131,6 +138,8 @@ def main():
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as package:
         for name in ('mvc2_recomp.exe', 'SDL3.dll', 'mvc2_import.exe', 'config.exe'):
             package.write(args.build / name, name)
+        for picture in make_all(here / 'installer' / 'borders') + [here / 'installer' / 'borders' / 'README.txt']:
+            package.write(picture, f'borders/{picture.name}')
         package.writestr('recomplauncher.json', text)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n')

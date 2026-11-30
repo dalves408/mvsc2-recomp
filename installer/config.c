@@ -1,6 +1,9 @@
 /* config.exe -- the player's settings program, installed next to the game. Everything is kept in
  * data\settings.ini beside the game (the install is portable) and read when the game starts.
  *
+ * Drawn in the look of the game's manual and Prima's strategy guide (src/mvc2_ui.c, shared with the F1 menu): one
+ * owner-drawn window, after Halo 2 Recomp's settings program.
+ *
  * Video tab: the same options as the game's F1 menu, plus the window size; saved in [display].
  * Controls tab: a keyboard remapper. Each Xbox control has a key and an alternate key, saved in [keys]
  * (see src/mvc2_keymap.h).
@@ -9,22 +12,25 @@
  * Extras tab: Unlock everything ([game] unlock_all; the game applies it when it starts, src/mvc2_unlocks.c) and
  * Strong rumble ([input] rumble_strong, default on, src/mvc2_vibrate.c).
  * Report a problem: opens the logs folder (the game's own logs, data\logs) with the newest
- * selected, and a new GitHub issue filled in with the game version and the PC. */
+ * selected, and a new GitHub issue filled in with the game version and the PC.
+ *
+ * Mouse: click the arrows to change a setting, a key box to set a key (right-click clears it). Keyboard: Up/Down choose,
+ * Left/Right change, Enter sets a key, Delete clears one, Tab changes page, Ctrl+S saves, Esc closes. */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <commctrl.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mvc2_keymap.h"
-
-#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#include "mvc2_ui.h"
 
 #define TITLE "Marvel vs. Capcom 2 - Settings"
 #define TEX_URL "https://github.com/dalves408/mvsc2-recomp/releases/tag/textures-1"
+#define STRIP "MARVEL VS. CAPCOM 2   RECOMP"
 
 /* ---- keyboard actions (shared with the game through mvc2_keymap.h) ------------------------------ */
 static const char *const IDS[MVC2_KEYMAP_COUNT] = {
@@ -42,6 +48,28 @@ static const int DEFAULTS[MVC2_KEYMAP_COUNT][2] = {
     MVC2_KEYMAP(X)
 #undef X
 };
+/* The controls page's two columns, in the keymap's order numbers, and what each button does in a fight with the
+ * game's default Button Config (the manual, page 5). */
+static const int COL_ROWS[2][12] = {
+    { 0, 1, 2, 3, 4, 5, 10, 11, 8, 9, 12, 13 },          /* D-pad, Start, Back, X Y A B, White, Black */
+    { 14, 15, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 },    /* triggers, stick clicks, the sticks */
+};
+static const char *const COL_HEAD[2] = { "D-PAD & BUTTONS", "TRIGGERS & STICKS" };
+static const char *meaning(int i)
+{
+    switch (i) {
+    case 10: return "Light punch";
+    case 11: return "Heavy punch";
+    case 8: return "Light kick";
+    case 9: return "Heavy kick";
+    case 12: return "LP + HP";
+    case 13: return "LK + HK";
+    case 14: return "Partner A";
+    case 15: return "Partner B";
+    case 4: return "Pause";
+    }
+    return NULL;
+}
 
 /* ---- video options (the same as the game's F1 menu, and the window size) ------------------------ */
 typedef struct {
@@ -68,7 +96,7 @@ static const int V_WIN[] = { 1, 2, 3, 4 };
 #define NVIDEO 9
 enum { V_RENDER, V_UPSCALE, V_SPRITE_FILTER, V_SMOOTH, V_SHARPEN, V_FULLSCREEN, V_WINDOW, V_STRETCH, V_VSYNC };
 static const VideoOpt VIDEO[NVIDEO] = {
-    { "Render Scale",   "resolution_scale", 3, T_RES,     V_RES,    0 },
+    { "Render scale",   "resolution_scale", 3, T_RES,     V_RES,    0 },
     { "Upscaling",      "upscaling",        2, T_OFFON,   V_OFFON,  0 },
     { "Sprite filter",  "sprite_filter",    4, T_SPRITE,  V_SPRITE, 0 },
     { "Smoothing",      "sprite_smoothing", 3, T_LEVEL,   V_LEVEL,  0 },
@@ -79,28 +107,26 @@ static const VideoOpt VIDEO[NVIDEO] = {
     { "VSync",          "vsync",            2, T_OFFON,   V_OFFON,  1 },
 };
 
-enum { ID_TAB = 100, ID_LIST, ID_CHANGE, ID_ALT, ID_CLEAR, ID_RESET, ID_SAVE, ID_CLOSE, ID_STATUS, ID_VIDEO0 = 200,
-       ID_TEX_MASTER = 300, ID_TEX_DL = 320, ID_REPORT = 330, ID_UNLOCK = 340, ID_RUMBLE = 341 };
-enum { PAGE_VIDEO, PAGE_CONTROLS, PAGE_TEXTURES, PAGE_EXTRAS };
+enum { PAGE_VIDEO, PAGE_CONTROLS, PAGE_TEXTURES, PAGE_EXTRAS, PAGE_COUNT };
+static const char *const TABS[PAGE_COUNT] = { "VIDEO", "CONTROLS", "TEXTURES", "EXTRAS" };
+enum { B_RESET, B_REPORT, B_SAVE, B_CLOSE, B_COUNT };
+static const char *const B_TXT[B_COUNT] = { "RESET DEFAULTS", "REPORT A PROBLEM", "SAVE", "CLOSE" };
+static const int B_W[B_COUNT] = { 176, 204, 120, 120 };
+#define BASE_W 1140
+#define CONTENT_W 900                         /* the settings; the art column is to its right */
+#define BASE_H 652
 
 static int s_tex_on = 1, s_tex_installed;
-static HWND s_tpage[16], s_tmaster, s_tdl, s_tinfo;
-static int s_nt;
-/* Extras tab: Unlock everything ([game] unlock_all, read by the game when it starts: src/mvc2_unlocks.c) */
 static int s_unlock_on;
 static int s_rumble_on = 1;
-static HWND s_epage[10], s_eunlock, s_erumble;
-static int s_ne;
-
 static int s_key[MVC2_KEYMAP_COUNT][2];
 static int s_vsel[NVIDEO];                    /* chosen index of each video option */
 static int s_dirty;
-static int s_wait_row = -1, s_wait_slot;      /* waiting for a key press for this cell */
 static int s_page = PAGE_VIDEO;
-static HWND s_main, s_tab, s_list, s_status;
-static HWND s_vcombo[NVIDEO];
-static HWND s_vpage[24], s_cpage[16];         /* the controls shown on each tab */
-static int s_nv, s_nc;
+static HWND s_main;
+static float s_scale = 1.0f;
+static char s_status[320];
+static HICON s_badge;                         /* the VS icon, large, for the art column */
 
 static void key_name(int vk, char *out, size_t n)
 {
@@ -262,6 +288,77 @@ static int save_keys(void)
     return ok;
 }
 
+/* Borders ([display] border): the pictures in the borders folder beside this program, the same list as the game's F1
+ * menu (src/mvc2_borders.c): the built-in ones first, then the player's own alphabetically. -1 is None. */
+#define MAX_BORDERS 64
+#define DEFAULT_BORDER "Cover Panels.png"
+static char s_border[MAX_BORDERS][MAX_PATH];
+static int s_nborder, s_bsel = -1;
+
+static void borders_dir(char *out, size_t n)
+{
+    char *sl;
+    if (!GetModuleFileNameA(NULL, out, (DWORD)n - 16) || (sl = strrchr(out, '\\')) == NULL)
+        snprintf(out, n, ".\\borders");
+    else
+        strcpy(sl, "\\borders");
+}
+
+static int border_cmp(const void *a, const void *b) { return _stricmp((const char *)a, (const char *)b); }
+
+static void load_borders(void)
+{
+    static const char *const BUILTIN[] = { "Cover Panels.png", "Back Cover Rings.png", "Strategy Guide.png",
+                                           "Hyper Combo.png", "Arcade Night.png" };
+    char dir[MAX_PATH], pat[MAX_PATH + 8], path[MAX_PATH], want[MAX_PATH], own[MAX_BORDERS][MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    int i, nown = 0;
+    s_nborder = 0;
+    borders_dir(dir, sizeof dir);
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    if ((h = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            const char *e = strrchr(fd.cFileName, '.');
+            int builtin = 0;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !e
+                || (_stricmp(e, ".png") && _stricmp(e, ".jpg") && _stricmp(e, ".jpeg") && _stricmp(e, ".bmp")))
+                continue;
+            for (i = 0; i < 5; i++) if (!_stricmp(fd.cFileName, BUILTIN[i])) builtin = 1;
+            if (!builtin && nown < MAX_BORDERS) snprintf(own[nown++], MAX_PATH, "%s", fd.cFileName);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    for (i = 0; i < 5; i++) {
+        char p2[MAX_PATH * 2];
+        snprintf(p2, sizeof p2, "%s\\%s", dir, BUILTIN[i]);
+        if (GetFileAttributesA(p2) != INVALID_FILE_ATTRIBUTES) snprintf(s_border[s_nborder++], MAX_PATH, "%s", BUILTIN[i]);
+    }
+    qsort(own, (size_t)nown, MAX_PATH, border_cmp);
+    for (i = 0; i < nown && s_nborder < MAX_BORDERS; i++) snprintf(s_border[s_nborder++], MAX_PATH, "%s", own[i]);
+    ini_path(path, sizeof path, 0);
+    GetPrivateProfileStringA("display", "border", DEFAULT_BORDER, want, sizeof want, path);
+    s_bsel = -1;
+    for (i = 0; i < s_nborder; i++) if (!_stricmp(s_border[i], want)) s_bsel = i;
+}
+
+static const char *border_shown(void)
+{
+    static char t[MAX_PATH];
+    char *dot;
+    if (s_bsel < 0) return "None";
+    snprintf(t, sizeof t, "%s", s_border[s_bsel]);
+    if ((dot = strrchr(t, '.')) != NULL) *dot = 0;
+    return t;
+}
+
+static int border_default(void)
+{
+    int i;
+    for (i = 0; i < s_nborder; i++) if (!_stricmp(s_border[i], DEFAULT_BORDER)) return i;
+    return -1;
+}
+
 static int save_video(void)
 {
     char path[MAX_PATH], val[16];
@@ -271,130 +368,187 @@ static int save_video(void)
         snprintf(val, sizeof val, "%d", VIDEO[i].value[s_vsel[i]]);
         ok &= WritePrivateProfileStringA("display", VIDEO[i].key, val, path);
     }
+    ok &= WritePrivateProfileStringA("display", "border", s_bsel < 0 ? "none" : s_border[s_bsel], path);
     return ok;
 }
 
-/* ---- the Controls tab -------------------------------------------------------------------------- */
-static void refresh_row(int i)
+
+/* ---- the window's state ------------------------------------------------------------------------- */
+static int s_sel = -1;                        /* the selected row on this page (-1: none) */
+static int s_sel_col;                         /* controls page: 0 key, 1 alternate key */
+static int s_listen;                          /* controls page: waiting for a key for s_sel / s_sel_col */
+static int s_hover_row = -1, s_hover_col = -1, s_hover_btn = -1, s_hover_tab = -1, s_hover_dl;
+
+enum { H_PREV, H_NEXT, H_SLOT, H_ROW };
+typedef struct { int kind, row, col; RECT r; } Hit;
+static Hit s_hits[96];
+static int s_nhits;
+static RECT s_tab_r[PAGE_COUNT], s_btn_r[B_COUNT], s_dl_r;
+
+static void status(const char *s) { snprintf(s_status, sizeof s_status, "%s", s); }
+static void refresh(void) { if (s_main) InvalidateRect(s_main, NULL, FALSE); }
+static int px(int v) { return (int)(v * s_scale + 0.5f); }
+
+/* ---- the rows of the settings pages --------------------------------------------------------------- */
+enum { X_UNLOCK, X_RUMBLE };
+
+static int row_count(int page)
 {
-    char t[64];
-    key_name(s_key[i][0], t, sizeof t);
-    ListView_SetItemText(s_list, i, 1, t);
-    key_name(s_key[i][1], t, sizeof t);
-    ListView_SetItemText(s_list, i, 2, t);
+    switch (page) {
+    case PAGE_VIDEO: return NVIDEO + 1;           /* the options, then Border */
+    case PAGE_CONTROLS: return MVC2_KEYMAP_COUNT;
+    case PAGE_TEXTURES: return 1;
+    case PAGE_EXTRAS: return 2;
+    }
+    return 0;
 }
 
-static void refresh_all(void)
+static int row_disabled(int page, int row)
 {
-    int i;
-    for (i = 0; i < MVC2_KEYMAP_COUNT; i++) refresh_row(i);
+    if (page == PAGE_TEXTURES) return !s_tex_installed;
+    if (page == PAGE_VIDEO && (row == V_SMOOTH || row == V_SHARPEN)) return s_vsel[V_SPRITE_FILTER] == 0;
+    if (page == PAGE_VIDEO && row == NVIDEO) return s_vsel[V_STRETCH] != 0;
+    return 0;
 }
 
-static void status(const char *s) { SetWindowTextA(s_status, s); }
+static const char *row_value(int page, int row)
+{
+    switch (page) {
+    case PAGE_VIDEO:
+        if (row == NVIDEO) return s_vsel[V_STRETCH] ? "Stretch image is on" : border_shown();
+        if ((row == V_SMOOTH || row == V_SHARPEN) && s_vsel[V_SPRITE_FILTER] == 0) return "Needs a sprite filter";
+        return VIDEO[row].text[s_vsel[row]];
+    case PAGE_TEXTURES: return s_tex_installed ? T_OFFON[s_tex_on] : "Not installed";
+    case PAGE_EXTRAS: return T_OFFON[row == X_UNLOCK ? s_unlock_on : s_rumble_on];
+    }
+    return "";
+}
 
-static void begin_wait(int slot)
+static void row_step(int page, int row, int dir)
+{
+    if (row < 0 || row >= row_count(page) || row_disabled(page, row)) return;
+    switch (page) {
+    case PAGE_VIDEO:
+        if (row == NVIDEO)                        /* None, then each picture */
+            s_bsel = (s_bsel + 1 + dir + s_nborder + 1) % (s_nborder + 1) - 1;
+        else
+            s_vsel[row] = (s_vsel[row] + dir + VIDEO[row].count) % VIDEO[row].count;
+        status("Changed. Click Save to keep it; it applies the next time the game starts.");
+        break;
+    case PAGE_TEXTURES:
+        s_tex_on = !s_tex_on;
+        status("Changed. Click Save to keep it; it applies the next time the game starts.");
+        break;
+    case PAGE_EXTRAS:
+        if (row == X_UNLOCK) s_unlock_on = !s_unlock_on; else s_rumble_on = !s_rumble_on;
+        status(row == X_UNLOCK ? "Changed. Click Save to keep it; it applies the next time the game starts."
+                               : "Changed. Click Save to keep it.");
+        break;
+    default:
+        return;
+    }
+    s_dirty = 1;
+}
+
+static void page_hint(void)
+{
+    switch (s_page) {
+    case PAGE_VIDEO: status("These are also in the game's F1 menu. Changes apply the next time the game starts."); break;
+    case PAGE_CONTROLS: status("Click a box, then press the key you want. Right-click a box (or Delete) clears it."); break;
+    case PAGE_TEXTURES:
+        status(s_tex_installed ? "The hi-res pack is installed. Changes apply the next time the game starts."
+                               : "The hi-res texture pack is not installed.");
+        break;
+    case PAGE_EXTRAS: status("Unlock everything applies the next time the game starts; Strong rumble at once in the F1 menu."); break;
+    }
+}
+
+static void set_page(int page)
+{
+    s_page = (page + PAGE_COUNT) % PAGE_COUNT;
+    s_sel = -1; s_sel_col = 0; s_listen = 0;
+    s_hover_row = s_hover_col = -1;
+    page_hint();
+    refresh();
+}
+
+/* ---- the controls page ------------------------------------------------------------------------------ */
+static void begin_listen(int row, int col)
 {
     char m[160];
-    int row = ListView_GetNextItem(s_list, -1, LVNI_SELECTED);
-    if (row < 0) { status("Select an action in the list first."); return; }
-    s_wait_row = row; s_wait_slot = slot;
-    snprintf(m, sizeof m, "Press the new %s for \"%s\"  (Esc cancels).", slot ? "alternate key" : "key", LABELS[row]);
+    s_sel = row; s_sel_col = col; s_listen = 1;
+    snprintf(m, sizeof m, "Press the new %s for \"%s\". Esc cancels, Delete clears it.", col ? "alternate key" : "key",
+             LABELS[row]);
     status(m);
-    SetFocus(s_main);                  /* the key goes to this window, not a button */
+    SetFocus(s_main);
 }
 
 static void assign(int vk)
 {
     char m[220], n[64];
-    int i, s, moved = 0;
-    if (vk == VK_ESCAPE) { s_wait_row = -1; status("Cancelled."); return; }
-    if (vk == VK_F11 || vk == VK_F1 || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) {
+    int i, s, moved = 0, row = s_sel, slot = s_sel_col;
+    if (vk == VK_ESCAPE) { s_listen = 0; status("Cancelled."); return; }
+    if (vk == VK_DELETE) {
+        s_key[row][slot] = 0;
+        s_listen = 0;
+        s_dirty = 1;
+        status("Cleared. That action has no key until you set one.");
+        return;
+    }
+    if (vk == VK_F11 || vk == VK_F1 || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS) {
         key_name(vk, n, sizeof n);
-        snprintf(m, sizeof m, "%s is used by the game itself (F1 settings, F11 or Alt+Enter fullscreen, Esc quit) and can't be assigned. "
+        snprintf(m, sizeof m, "%s is used by the game itself (F1 settings, F11 or Alt+Enter fullscreen, Esc quit) and can't be set. "
                               "Press another key.", vk == VK_F11 ? "F11" : vk == VK_F1 ? "F1" : n);
         status(m);
         return;
     }
     for (i = 0; i < MVC2_KEYMAP_COUNT; i++)          /* a key drives one action: take it from the old one */
         for (s = 0; s < 2; s++)
-            if (s_key[i][s] == vk && !(i == s_wait_row && s == s_wait_slot)) {
+            if (s_key[i][s] == vk && !(i == row && s == slot)) {
                 s_key[i][s] = 0;
-                refresh_row(i);
                 key_name(vk, n, sizeof n);
                 snprintf(m, sizeof m, "%s was moved here from \"%s\".", n, LABELS[i]);
                 status(m);
                 moved = 1;
             }
-    s_key[s_wait_row][s_wait_slot] = vk;
-    refresh_row(s_wait_row);
+    s_key[row][slot] = vk;
     if (!moved) {
         key_name(vk, n, sizeof n);
-        snprintf(m, sizeof m, "\"%s\" is now %s.", LABELS[s_wait_row], n);
+        snprintf(m, sizeof m, "\"%s\" is now %s.", LABELS[row], n);
         status(m);
     }
-    s_wait_row = -1;
+    s_listen = 0;
     s_dirty = 1;
 }
 
-/* ---- tabs, reset, save ------------------------------------------------------------------------- */
-static void tex_sync(void);
-
-static void show_page(int page)
+/* Where a keymap row sits on the page: column and line. */
+static void ctl_pos(int row, int *col, int *line)
 {
-    int i;
-    s_page = page;
-    s_wait_row = -1;
-    for (i = 0; i < s_nv; i++) ShowWindow(s_vpage[i], page == PAGE_VIDEO ? SW_SHOW : SW_HIDE);
-    for (i = 0; i < s_nc; i++) ShowWindow(s_cpage[i], page == PAGE_CONTROLS ? SW_SHOW : SW_HIDE);
-    for (i = 0; i < s_nt; i++) ShowWindow(s_tpage[i], page == PAGE_TEXTURES ? SW_SHOW : SW_HIDE);
-    for (i = 0; i < s_ne; i++) ShowWindow(s_epage[i], page == PAGE_EXTRAS ? SW_SHOW : SW_HIDE);
-    if (page == PAGE_EXTRAS) {
-        status("Extras: changes apply the next time the game starts.");
-        return;
-    }
-    if (page == PAGE_TEXTURES) {
-        status(s_tex_installed
-               ? "Textures: the hi-res pack is installed. Changes apply the next time the game starts."
-               : "Textures: the hi-res texture pack is not installed. Download it with the button, run its installer, then open this program again.");
-        tex_sync();
-        return;
-    }
-    status(page == PAGE_VIDEO
-           ? "Video: these are also in the game's F1 menu. Changes apply the next time the game starts."
-           : "Controls: select an action, click Change key (or double-click it), then press the key you want.");
+    int c, l;
+    for (c = 0; c < 2; c++)
+        for (l = 0; l < 12; l++)
+            if (COL_ROWS[c][l] == row) { *col = c; *line = l; return; }
+    *col = 0; *line = 0;
 }
 
-/* The switch shows the stored choice; it is greyed out, with the download button shown, when there is no pack */
-static void tex_sync(void)
-{
-    SendMessageA(s_tmaster, BM_SETCHECK, s_tex_on ? BST_CHECKED : BST_UNCHECKED, 0);
-    EnableWindow(s_tmaster, s_tex_installed);
-    ShowWindow(s_tdl, (s_page == PAGE_TEXTURES && !s_tex_installed) ? SW_SHOW : SW_HIDE);
-}
-
+/* ---- reset, save ------------------------------------------------------------------------------------- */
 static void do_reset(void)
 {
     int i;
+    s_listen = 0;
     if (s_page == PAGE_VIDEO) {
-        for (i = 0; i < NVIDEO; i++) {
-            s_vsel[i] = VIDEO[i].def;
-            SendMessageA(s_vcombo[i], CB_SETCURSEL, (WPARAM)s_vsel[i], 0);
-        }
+        for (i = 0; i < NVIDEO; i++) s_vsel[i] = VIDEO[i].def;
+        s_bsel = border_default();
         status("Default video settings restored. Click Save to keep them.");
     } else if (s_page == PAGE_EXTRAS) {
         s_unlock_on = 0;
-        SendMessageA(s_eunlock, BM_SETCHECK, BST_UNCHECKED, 0);
         s_rumble_on = 1;
-        SendMessageA(s_erumble, BM_SETCHECK, BST_CHECKED, 0);
         status("Unlock everything off, Strong rumble on. Click Save to keep it.");
     } else if (s_page == PAGE_TEXTURES) {
         s_tex_on = 1;
-        tex_sync();
         status("Hi-res textures switched on. Click Save to keep it.");
     } else {
         for (i = 0; i < MVC2_KEYMAP_COUNT; i++) { s_key[i][0] = DEFAULTS[i][0]; s_key[i][1] = DEFAULTS[i][1]; }
-        refresh_all();
-        s_wait_row = -1;
         status("Default keys restored. Click Save to keep them.");
     }
     s_dirty = 1;
@@ -411,118 +565,163 @@ static int do_save(void)
     return 1;
 }
 
-/* ---- window ----------------------------------------------------------------------------------- */
-static HWND mk(const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id, HFONT f)
+/* ---- drawing ------------------------------------------------------------------------------------------ */
+static void add_hit(int kind, int row, int col, const RECT *r)
 {
-    HWND c = CreateWindowExA(0, cls, text, WS_CHILD | style, x, y, w, h, s_main, (HMENU)(INT_PTR)id, NULL, NULL);
-    if (f) SendMessageA(c, WM_SETFONT, (WPARAM)f, TRUE);
-    return c;
+    if (s_nhits < (int)(sizeof s_hits / sizeof s_hits[0]) && !IsRectEmpty(r)) {
+        s_hits[s_nhits].kind = kind; s_hits[s_nhits].row = row; s_hits[s_nhits].col = col; s_hits[s_nhits].r = *r;
+        s_nhits++;
+    }
 }
 
-static void make_ui(HWND h)
+static void option_row(HDC dc, const UiFonts *f, int x0, int x1, int y, int h, int row, const char *label)
 {
-    LVCOLUMNA c;
-    LVITEMA it;
-    TCITEMA ti;
-    int i;
-    HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    struct { int id; const char *t; int x; int w; } cb[] = {
-        { ID_CHANGE, "Change key", 20, 100 }, { ID_ALT, "Change alternate", 126, 120 }, { ID_CLEAR, "Clear", 252, 70 } };
-    struct { int id; const char *t; int x; int w; } bb[] = {
-        { ID_RESET, "Reset to defaults", 10, 130 }, { ID_REPORT, "Report a problem...", 150, 140 },
-        { ID_SAVE, "Save", 444, 70 }, { ID_CLOSE, "Close", 520, 70 } };
+    RECT r, l, rr;
+    SetRect(&r, x0, y, x1, y + h);
+    ui_option_row(dc, f, &r, label, row_value(s_page, row), s_sel == row, s_hover_row == row,
+                  row_disabled(s_page, row), &l, &rr);
+    add_hit(H_ROW, row, 0, &r);
+    add_hit(H_PREV, row, 0, &l);
+    add_hit(H_NEXT, row, 0, &rr);
+}
 
-    s_tab = CreateWindowExA(0, WC_TABCONTROLA, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
-                            10, 10, 580, 540, h, (HMENU)(INT_PTR)ID_TAB, NULL, NULL);
-    SendMessageA(s_tab, WM_SETFONT, (WPARAM)f, TRUE);
-    memset(&ti, 0, sizeof ti);
-    ti.mask = TCIF_TEXT;
-    ti.pszText = "Video";    SendMessageA(s_tab, TCM_INSERTITEMA, 0, (LPARAM)&ti);
-    ti.pszText = "Controls"; SendMessageA(s_tab, TCM_INSERTITEMA, 1, (LPARAM)&ti);
-    ti.pszText = "Textures"; SendMessageA(s_tab, TCM_INSERTITEMA, 2, (LPARAM)&ti);
-    ti.pszText = "Extras";   SendMessageA(s_tab, TCM_INSERTITEMA, 3, (LPARAM)&ti);
+static void draw_video(HDC dc, const UiFonts *f, int w)
+{
+    RECT sec;
+    int i, x0 = px(44), x1 = w - px(44);
+    SetRect(&sec, x0, px(124), x1, px(154));
+    ui_section(dc, f, &sec, "DISPLAY");
+    SetRect(&s_dl_r, x1 - px(250), px(124), x1, px(154));
+    ui_button(dc, f, &s_dl_r, "OPEN BORDERS FOLDER", 0, 0, s_hover_dl);
+    for (i = 0; i < NVIDEO; i++)
+        option_row(dc, f, x0, x1, px(162) + i * px(38), px(33), i, VIDEO[i].label);
+    option_row(dc, f, x0, x1, px(162) + NVIDEO * px(38), px(33), NVIDEO, "Border (beside the 4:3 picture)");
+}
 
-    /* Video tab: a name and a drop-down for each option */
-    s_vpage[s_nv++] = mk("STATIC", "Video options. These are the same as the game's F1 menu, plus the window size; set them here before "
-                                   "you start the game.", SS_LEFT, 30, 48, 540, 36, 0, f);
-    for (i = 0; i < NVIDEO; i++) {
-        int y = 90 + i * 38, j;
-        s_vpage[s_nv++] = mk("STATIC", VIDEO[i].label, SS_LEFT, 40, y + 4, 180, 22, 0, f);
-        s_vcombo[i] = mk("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 230, y, 320, 200, ID_VIDEO0 + i, f);
-        for (j = 0; j < VIDEO[i].count; j++)
-            SendMessageA(s_vcombo[i], CB_ADDSTRING, 0, (LPARAM)VIDEO[i].text[j]);
-        SendMessageA(s_vcombo[i], CB_SETCURSEL, (WPARAM)s_vsel[i], 0);
-        s_vpage[s_nv++] = s_vcombo[i];
+static void draw_controls(HDC dc, const UiFonts *f, int w)
+{
+    int c, l, gap = px(28), x0 = px(44), cw = (w - px(88) - gap) / 2;
+    for (c = 0; c < 2; c++) {
+        int cx = x0 + c * (cw + gap), labw = cw * 46 / 100, sw = (cw - labw - px(8)) / 2;
+        RECT sec, t;
+        SetRect(&sec, cx, px(124), cx + cw, px(154));
+        ui_section(dc, f, &sec, COL_HEAD[c]);
+        SetRect(&t, cx + labw, px(158), cx + labw + sw, px(176));
+        ui_text(dc, f->fine, UI_DIM, &t, "KEY", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        OffsetRect(&t, sw + px(8), 0);
+        ui_text(dc, f->fine, UI_DIM, &t, "ALTERNATE", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        for (l = 0; l < 12; l++) {
+            int row = COL_ROWS[c][l], y = px(180) + l * px(32), s, sel = s_sel == row;
+            const char *mean = meaning(row);
+            RECT rr, lab;
+            SetRect(&rr, cx, y, cx + cw, y + px(28));
+            if (sel || s_hover_row == row)
+                ui_round(dc, &rr, px(8), sel ? UI_BOX_HOT : RGB(11, 15, 42), sel ? UI_EDGE : RGB(11, 15, 42), 1);
+            SetRect(&lab, cx + px(12), y, cx + labw - px(6), y + px(28));
+            ui_text(dc, f->body, sel ? UI_WHITE : UI_TEXT, &lab, LABELS[row], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if (mean) {
+                lab.left += ui_text_w(dc, f->body, LABELS[row]) + px(8);
+                ui_text(dc, f->fine, UI_YELLOW, &lab, mean, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            for (s = 0; s < 2; s++) {
+                RECT sr;
+                char name[64] = "";
+                int sx = cx + labw + s * (sw + px(8));
+                SetRect(&sr, sx, y + px(2), sx + sw, y + px(26));
+                if (s_key[row][s]) key_name(s_key[row][s], name, sizeof name);
+                ui_key_slot(dc, f, &sr, name, sel && s_sel_col == s, sel && s_sel_col == s && s_listen,
+                            s_hover_row == row && s_hover_col == s);
+                add_hit(H_SLOT, row, s, &sr);
+            }
+        }
     }
-    s_vpage[s_nv++] = mk("STATIC", "Render Scale draws the game larger: Original is the Xbox's 640x480, Medium twice that, High three times. "
-                                   "Upscaling sharpens the picture when it is shown larger than it is drawn. The sprite filter smooths the "
-                                   "characters, with its own Smoothing and Sharpen. Fullscreen starts in a borderless full-screen window; "
-                                   "Window size is the window's size otherwise. Stretch image fills the window instead of keeping the 4:3 shape.",
-                         SS_LEFT, 30, 436, 540, 100, 0, f);
+}
 
-    /* Controls tab: the key list and its buttons */
-    s_list = CreateWindowExA(WS_EX_CLIENTEDGE, WC_LISTVIEWA, "", WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                             20, 48, 560, 440, h, (HMENU)(INT_PTR)ID_LIST, NULL, NULL);
-    SendMessageA(s_list, WM_SETFONT, (WPARAM)f, TRUE);
-    ListView_SetExtendedListViewStyle(s_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-    memset(&c, 0, sizeof c);
-    c.mask = LVCF_TEXT | LVCF_WIDTH;
-    c.pszText = "Action"; c.cx = 210; SendMessageA(s_list, LVM_INSERTCOLUMNA, 0, (LPARAM)&c);
-    c.pszText = "Key"; c.cx = 165; SendMessageA(s_list, LVM_INSERTCOLUMNA, 1, (LPARAM)&c);
-    c.pszText = "Alternate key"; c.cx = 165; SendMessageA(s_list, LVM_INSERTCOLUMNA, 2, (LPARAM)&c);
-    for (i = 0; i < MVC2_KEYMAP_COUNT; i++) {
-        memset(&it, 0, sizeof it);
-        it.mask = LVIF_TEXT; it.iItem = i; it.pszText = (char *)LABELS[i];
-        SendMessageA(s_list, LVM_INSERTITEMA, 0, (LPARAM)&it);
+static void draw_textures(HDC dc, const UiFonts *f, int w)
+{
+    RECT sec, box;
+    int x0 = px(44), x1 = w - px(44), y;
+    SetRect(&sec, x0, px(124), x1, px(154));
+    ui_section(dc, f, &sec, "HI-RES TEXTURES");
+    SetRect(&box, x0, px(166), x1, px(400));
+    y = box.top + ui_note_box(dc, f, &box, s_tex_installed
+        ? "The hi-res texture pack is installed. It replaces the game's menus, backgrounds, stages and other art with "
+          "sharper versions. Switch it on or off here; the F1 menu in the game has the same switch."
+        : "The hi-res texture pack replaces the game's menus, backgrounds, stages and other art with sharper versions "
+          "(a 635 MB download). It is not installed: download it with the button below, run its installer, then open "
+          "this program again.") + px(14);
+    option_row(dc, f, x0, x1, y, px(36), 0, "Use the hi-res textures");
+    y += px(56);
+    SetRectEmpty(&s_dl_r);
+    if (!s_tex_installed) {
+        SetRect(&s_dl_r, x0, y, x0 + px(300), y + px(40));
+        ui_button(dc, f, &s_dl_r, "DOWNLOAD THE PACK", 0, 0, s_hover_dl);
     }
-    refresh_all();
-    ListView_SetItemState(s_list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-    s_cpage[s_nc++] = s_list;
-    for (i = 0; i < 3; i++)
-        s_cpage[s_nc++] = mk("BUTTON", cb[i].t, WS_TABSTOP | BS_PUSHBUTTON, cb[i].x, 498, cb[i].w, 28, cb[i].id, f);
+}
 
-    /* Textures tab: the switch, and the download button when there is no pack */
-    s_tinfo = mk("STATIC", s_tex_installed
-                 ? "The hi-res texture pack is installed. Switch it on or off here."
-                 : "The hi-res texture pack is not installed. It replaces the game's menus, backgrounds and other art with sharper "
-                   "versions (a 635 MB download). Click the button to open its download page; after installing it, open this program again.",
-                 SS_LEFT, 30, 52, 540, 52, 0, f);
-    s_tpage[s_nt++] = s_tinfo;
-    s_tmaster = mk("BUTTON", "Use the hi-res textures", WS_TABSTOP | BS_AUTOCHECKBOX, 40, 116, 400, 24, ID_TEX_MASTER, f);
-    s_tpage[s_nt++] = s_tmaster;
-    s_tdl = mk("BUTTON", "Download the texture pack...", WS_TABSTOP | BS_PUSHBUTTON, 40, 160, 220, 32, ID_TEX_DL, f);
-    s_tpage[s_nt++] = s_tdl;
-    s_tpage[s_nt++] = mk("STATIC", "The F1 menu in the game has the same switch, Hi-res textures, to turn the pack on or off while you play.",
-                         SS_LEFT, 30, 470, 540, 40, 0, f);
-    tex_sync();
+static void draw_extras(HDC dc, const UiFonts *f, int w)
+{
+    RECT sec, box;
+    int x0 = px(44), x1 = w - px(44), y;
+    SetRect(&sec, x0, px(124), x1, px(154));
+    ui_section(dc, f, &sec, "SECRET FACTOR");
+    SetRect(&box, x0, px(164), x1, px(400));
+    y = box.top + ui_note_box(dc, f, &box,
+        "Everything the Secret Factor shop sells, without spending points: all 56 characters, every extra color, all "
+        "stages and every gallery artwork. Your save is not changed: switching it off brings back your own progress.")
+        + px(10);
+    option_row(dc, f, x0, x1, y, px(36), X_UNLOCK, "Unlock everything");
+    y += px(52);
+    SetRect(&sec, x0, y, x1, y + px(30));
+    ui_section(dc, f, &sec, "RUMBLE");
+    SetRect(&box, x0, y + px(40), x1, y + px(300));
+    y = box.top + ui_note_box(dc, f, &box,
+        "The game was made for the original Xbox controller and runs mostly its big motor, which feels faint on "
+        "today's controllers. Strong rumble runs both motors. Rumble itself is VIBRATE in the game's Button Config.")
+        + px(10);
+    option_row(dc, f, x0, x1, y, px(36), X_RUMBLE, "Strong rumble");
+}
 
-    /* Extras tab: Unlock everything */
-    s_epage[s_ne++] = mk("STATIC", "Unlock everything the Secret Factor shop sells, without spending points: all 56 characters, "
-                                   "every extra color, all stages and every gallery artwork. With all characters and colors "
-                                   "unlocked you can also pick the same character three times on one team.",
-                         SS_LEFT, 30, 52, 540, 70, 0, f);
-    s_eunlock = mk("BUTTON", "Unlock everything", WS_TABSTOP | BS_AUTOCHECKBOX, 40, 128, 400, 24, ID_UNLOCK, f);
-    SendMessageA(s_eunlock, BM_SETCHECK, s_unlock_on ? BST_CHECKED : BST_UNCHECKED, 0);
-    s_epage[s_ne++] = s_eunlock;
-    s_epage[s_ne++] = mk("STATIC", "Your own progress is kept: your save is not changed, and switching this off brings back exactly "
-                                   "what you had unlocked and your points. The game's F1 menu has the same switch; either way it "
-                                   "takes effect the next time the game starts.",
-                         SS_LEFT, 30, 168, 540, 70, 0, f);
-
-    /* Extras tab: Strong rumble */
-    s_erumble = mk("BUTTON", "Strong rumble", WS_TABSTOP | BS_AUTOCHECKBOX, 40, 260, 400, 24, ID_RUMBLE, f);
-    SendMessageA(s_erumble, BM_SETCHECK, s_rumble_on ? BST_CHECKED : BST_UNCHECKED, 0);
-    s_epage[s_ne++] = s_erumble;
-    s_epage[s_ne++] = mk("STATIC", "The game was made for the original Xbox controller and runs mostly its big motor, which feels "
-                                   "faint on today's controllers. Strong rumble runs both motors. Rumble itself is the game's "
-                                   "VIBRATE switch in Button Config, which is kept from one start to the next.",
-                         SS_LEFT, 30, 290, 540, 70, 0, f);
-
-    /* below the tabs: status line and the buttons for every page */
-    s_status = mk("STATIC", "", SS_LEFT | WS_VISIBLE, 10, 558, 580, 34, ID_STATUS, f);
-    for (i = 0; i < 4; i++)
-        mk("BUTTON", bb[i].t, WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, bb[i].x, 596, bb[i].w, 28, bb[i].id, f);
-    show_page(PAGE_VIDEO);
+static void draw(HDC dc, int w, int h)
+{
+    UiFonts f;
+    RECT r, band, st;
+    int i, bx, by, full_w;
+    ui_fonts_make(&f, s_scale);
+    SetRect(&r, 0, 0, w, h);
+    ui_background(dc, &r);
+    full_w = w;
+    w = px(CONTENT_W);
+    SetRect(&band, px(44), px(18), w - px(44), px(106));
+    ui_header(dc, &f, &band, STRIP, "SETTINGS", TABS, PAGE_COUNT, s_page, s_hover_tab, s_tab_r);
+    s_nhits = 0;
+    SetRectEmpty(&s_dl_r);                        /* each page that has a button sets it */
+    switch (s_page) {
+    case PAGE_VIDEO: draw_video(dc, &f, w); break;
+    case PAGE_CONTROLS: draw_controls(dc, &f, w); break;
+    case PAGE_TEXTURES: draw_textures(dc, &f, w); break;
+    case PAGE_EXTRAS: draw_extras(dc, &f, w); break;
+    }
+    /* the status line and the buttons */
+    SetRect(&st, px(44), h - px(92), w - px(44), h - px(64));
+    ui_text(dc, f.fine, s_listen ? UI_YELLOW : UI_TEXT, &st, s_status, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    bx = w - px(44); by = h - px(56);
+    for (i = B_COUNT - 1; i >= 0; i--) {
+        SetRect(&s_btn_r[i], bx - px(B_W[i]), by, bx, by + px(40));
+        bx -= px(B_W[i]) + px(10);
+    }
+    /* Reset and Report at the left, Save and Close at the right */
+    OffsetRect(&s_btn_r[B_REPORT], -(s_btn_r[B_REPORT].left - (px(44) + px(B_W[B_RESET]) + px(10))), 0);
+    OffsetRect(&s_btn_r[B_RESET], -(s_btn_r[B_RESET].left - px(44)), 0);
+    for (i = 0; i < B_COUNT; i++)
+        ui_button(dc, &f, &s_btn_r[i], B_TXT[i], i == B_SAVE, 0, s_hover_btn == i);
+    {   /* the art column, over the strip's right end */
+        static const char *const ART_LINES[] = { "Recompiled for Windows", "from the original Xbox game" };
+        RECT art;
+        SetRect(&art, px(CONTENT_W - 30), 0, full_w, h);
+        ui_art_panel(dc, &f, &art, s_badge, "MvC2 RECOMP", ART_LINES, 2);
+    }
+    ui_fonts_free(&f);
 }
 
 /* ---- Report a problem ------------------------------------------------------------------------------------------------
@@ -632,94 +831,183 @@ static void do_report(HWND h)
     status("The logs folder and the problem report page opened.");
 }
 
+/* ---- input -------------------------------------------------------------------------------------------- */
+static const Hit *hit_at(int x, int y)
+{
+    POINT p;
+    int i;
+    p.x = x; p.y = y;
+    for (i = s_nhits - 1; i >= 0; i--)          /* the arrows and slots were added after their rows */
+        if (PtInRect(&s_hits[i].r, p)) return &s_hits[i];
+    return NULL;
+}
+
+static void do_button(HWND h, int b)
+{
+    switch (b) {
+    case B_RESET: do_reset(); break;
+    case B_REPORT: do_report(h); break;
+    case B_SAVE: do_save(); break;
+    case B_CLOSE: PostMessageA(h, WM_CLOSE, 0, 0); break;
+    }
+}
+
+static void key_nav(HWND h, int vk)
+{
+    int n = row_count(s_page);
+    if (s_page == PAGE_CONTROLS) {
+        int c, l;
+        if (s_sel < 0) { s_sel = COL_ROWS[0][0]; s_sel_col = 0; return; }
+        ctl_pos(s_sel, &c, &l);
+        if (vk == VK_UP) l = (l + 11) % 12;
+        else if (vk == VK_DOWN) l = (l + 1) % 12;
+        else if (vk == VK_LEFT) { if (s_sel_col) s_sel_col = 0; else { c = !c; s_sel_col = 1; } }
+        else if (vk == VK_RIGHT) { if (!s_sel_col) s_sel_col = 1; else { c = !c; s_sel_col = 0; } }
+        else if (vk == VK_RETURN || vk == VK_SPACE) { begin_listen(s_sel, s_sel_col); return; }
+        else if (vk == VK_DELETE || vk == VK_BACK) {
+            s_key[s_sel][s_sel_col] = 0; s_dirty = 1;
+            status("Cleared. That action has no key until you set one.");
+            return;
+        }
+        s_sel = COL_ROWS[c][l];
+        return;
+    }
+    (void)h;
+    if (vk == VK_UP) s_sel = s_sel < 0 ? 0 : (s_sel + n - 1) % n;
+    else if (vk == VK_DOWN) s_sel = s_sel < 0 ? 0 : (s_sel + 1) % n;
+    else if (s_sel >= 0 && (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_RETURN || vk == VK_SPACE))
+        row_step(s_page, s_sel, vk == VK_LEFT ? -1 : 1);
+    else if (s_page == PAGE_TEXTURES && !s_tex_installed && vk == VK_RETURN) {
+        ShellExecuteA(s_main, "open", TEX_URL, NULL, NULL, SW_SHOWNORMAL);
+        status("The download page opened in your browser.");
+    }
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_CREATE:
         s_main = h;
-        make_ui(h);
+        page_hint();
         return 0;
-    case WM_COMMAND:
-        if (LOWORD(w) >= ID_VIDEO0 && LOWORD(w) < ID_VIDEO0 + NVIDEO) {
-            if (HIWORD(w) == CBN_SELCHANGE) {
-                int i = LOWORD(w) - ID_VIDEO0;
-                s_vsel[i] = (int)SendMessageA(s_vcombo[i], CB_GETCURSEL, 0, 0);
-                s_dirty = 1;
-                status("Changed. Click Save to keep it.");
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT cr;
+        HDC dc = BeginPaint(h, &ps), mem;
+        HBITMAP bm;
+        HGDIOBJ old;
+        GetClientRect(h, &cr);
+        mem = CreateCompatibleDC(dc);
+        bm = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
+        old = SelectObject(mem, bm);
+        draw(mem, cr.right, cr.bottom);
+        BitBlt(dc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bm);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l), row = -1, col = -1, b = -1, t = -1, i, dl;
+        const Hit *ht = hit_at(x, y);
+        POINT p;
+        TRACKMOUSEEVENT tme;
+        p.x = x; p.y = y;
+        if (ht) { row = ht->row; col = ht->kind == H_SLOT ? ht->col : -1; }
+        for (i = 0; i < B_COUNT; i++) if (PtInRect(&s_btn_r[i], p)) b = i;
+        for (i = 0; i < PAGE_COUNT; i++) if (PtInRect(&s_tab_r[i], p)) t = i;
+        dl = PtInRect(&s_dl_r, p);
+        if (row != s_hover_row || col != s_hover_col || b != s_hover_btn || t != s_hover_tab || dl != s_hover_dl) {
+            s_hover_row = row; s_hover_col = col; s_hover_btn = b; s_hover_tab = t; s_hover_dl = dl;
+            refresh();
+        }
+        memset(&tme, 0, sizeof tme);
+        tme.cbSize = sizeof tme; tme.dwFlags = TME_LEAVE; tme.hwndTrack = h;
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        s_hover_row = s_hover_col = s_hover_btn = s_hover_tab = -1;
+        s_hover_dl = 0;
+        refresh();
+        return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: {
+        int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l), i;
+        const Hit *ht;
+        POINT p;
+        p.x = x; p.y = y;
+        SetFocus(h);
+        if (s_listen) { s_listen = 0; status("Cancelled."); }
+        if (m == WM_LBUTTONDOWN) {
+            for (i = 0; i < PAGE_COUNT; i++)
+                if (PtInRect(&s_tab_r[i], p)) { if (i != s_page) set_page(i); return 0; }
+            for (i = 0; i < B_COUNT; i++)
+                if (PtInRect(&s_btn_r[i], p)) { do_button(h, i); refresh(); return 0; }
+            if (PtInRect(&s_dl_r, p) && s_page == PAGE_VIDEO) {
+                char dir[MAX_PATH];
+                borders_dir(dir, sizeof dir);
+                CreateDirectoryA(dir, NULL);
+                ShellExecuteA(h, "open", dir, NULL, NULL, SW_SHOWNORMAL);
+                status("Put a PNG, JPG or BMP in the borders folder (1920x1080; the game covers the middle 1440). "
+                       "Reopen this program to see it.");
+                refresh();
+                return 0;
             }
-            return 0;
-        }
-        if (LOWORD(w) == ID_UNLOCK) {
-            if (HIWORD(w) == BN_CLICKED) {
-                s_unlock_on = SendMessageA(s_eunlock, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                s_dirty = 1;
-                status("Changed. Click Save to keep it; it applies the next time the game starts.");
-            }
-            return 0;
-        }
-        if (LOWORD(w) == ID_RUMBLE) {
-            if (HIWORD(w) == BN_CLICKED) {
-                s_rumble_on = SendMessageA(s_erumble, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                s_dirty = 1;
-                status("Changed. Click Save to keep it.");
-            }
-            return 0;
-        }
-        if (LOWORD(w) == ID_TEX_MASTER) {
-            if (HIWORD(w) == BN_CLICKED) {
-                s_tex_on = SendMessageA(s_tmaster, BM_GETCHECK, 0, 0) == BST_CHECKED;
-                tex_sync();
-                s_dirty = 1;
-                status("Changed. Click Save to keep it.");
-            }
-            return 0;
-        }
-        switch (LOWORD(w)) {
-        case ID_TEX_DL:
-            ShellExecuteA(h, "open", TEX_URL, NULL, NULL, SW_SHOWNORMAL);
-            status("The download page opened in your browser.");
-            return 0;
-        case ID_CHANGE: begin_wait(0); return 0;
-        case ID_ALT:    begin_wait(1); return 0;
-        case ID_CLEAR: {
-            int row = ListView_GetNextItem(s_list, -1, LVNI_SELECTED);
-            if (row < 0) { status("Select an action in the list first."); return 0; }
-            s_key[row][0] = s_key[row][1] = 0;
-            refresh_row(row);
-            s_dirty = 1;
-            status("Cleared. That action has no key until you assign one.");
-            return 0;
-        }
-        case ID_REPORT: do_report(h); return 0;
-        case ID_RESET: do_reset(); return 0;
-        case ID_SAVE:  do_save(); return 0;
-        case ID_CLOSE: PostMessageA(h, WM_CLOSE, 0, 0); return 0;
-        }
-        break;
-    case WM_NOTIFY:
-        if (((NMHDR *)l)->idFrom == ID_TAB && ((NMHDR *)l)->code == TCN_SELCHANGE) {
-            show_page((int)SendMessageA(s_tab, TCM_GETCURSEL, 0, 0));
-        } else if (((NMHDR *)l)->idFrom == ID_LIST && ((NMHDR *)l)->code == NM_DBLCLK) {
-            NMITEMACTIVATE *a = (NMITEMACTIVATE *)l;
-            LVHITTESTINFO ht;
-            memset(&ht, 0, sizeof ht);
-            ht.pt = a->ptAction;
-            if (ListView_SubItemHitTest(s_list, &ht) >= 0 && ht.iItem >= 0) {
-                ListView_SetItemState(s_list, ht.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                begin_wait(ht.iSubItem == 2 ? 1 : 0);
+            if (PtInRect(&s_dl_r, p)) {
+                ShellExecuteA(h, "open", TEX_URL, NULL, NULL, SW_SHOWNORMAL);
+                status("The download page opened in your browser.");
+                refresh();
+                return 0;
             }
         }
-        break;
+        ht = hit_at(x, y);
+        if (ht) {
+            if (ht->kind == H_SLOT) {
+                if (m == WM_LBUTTONDOWN) begin_listen(ht->row, ht->col);
+                else {
+                    s_sel = ht->row; s_sel_col = ht->col;
+                    s_key[ht->row][ht->col] = 0;
+                    s_dirty = 1;
+                    status("Cleared. That action has no key until you set one.");
+                }
+            } else if (m == WM_LBUTTONDOWN) {
+                s_sel = ht->row;
+                if (ht->kind == H_PREV || ht->kind == H_NEXT) row_step(s_page, ht->row, ht->kind == H_NEXT ? 1 : -1);
+            }
+        }
+        refresh();
+        return 0;
+    }
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
-        if (s_wait_row >= 0) {
+        if (s_listen) {
             if (!(l & (1L << 30)))
                 assign((int)w);
+            refresh();
             return 0;                       /* no beeps, no menu keys, nothing leaks through */
         }
-        break;
+        if (w == VK_ESCAPE) { PostMessageA(h, WM_CLOSE, 0, 0); return 0; }
+        if (m == WM_SYSKEYDOWN) break;
+        if (w == VK_TAB) { set_page(s_page + ((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1)); return 0; }
+        if (w == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)) { do_save(); refresh(); return 0; }
+        key_nav(h, (int)w);
+        refresh();
+        return 0;
     case WM_KEYUP: case WM_SYSKEYUP:
-        if (s_wait_row >= 0) return 0;
+        if (s_listen) return 0;
         break;
+    case WM_SYSCHAR:
+        if (s_listen) return 0;
+        break;
+    case WM_DPICHANGED: {
+        const RECT *r = (const RECT *)l;
+        s_scale = HIWORD(w) / 96.0f;
+        SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        refresh();
+        return 0;
+    }
     case WM_CLOSE:
         if (s_dirty) {
             int r = MessageBoxA(h, "Save your changes before closing?", TITLE, MB_YESNOCANCEL | MB_ICONQUESTION);
@@ -739,30 +1027,36 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
     WNDCLASSA wc;
     MSG msg;
-    INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES };
-    RECT r = { 0, 0, 600, 636 };
+    RECT r;
+    HDC dc;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     (void)prev; (void)cmd;
 
-    InitCommonControlsEx(&ic);
+    SetProcessDPIAware();
+    dc = GetDC(NULL);
+    s_scale = GetDeviceCaps(dc, LOGPIXELSY) / 96.0f;
+    ReleaseDC(NULL, dc);
     load_keys();
     load_video();
     load_textures();
     load_extras();
+    load_borders();
+    s_badge = (HICON)LoadImageA(inst, MAKEINTRESOURCEA(1), IMAGE_ICON, 256, 256, 0);
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.hIcon = LoadIconA(inst, MAKEINTRESOURCEA(1));
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = "MvC2Config";
     RegisterClassA(&wc);
-    AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    CreateWindowExA(0, wc.lpszClassName, TITLE,
-                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-                    CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    SetRect(&r, 0, 0, px(BASE_W), px(BASE_H));
+    AdjustWindowRect(&r, style, FALSE);
+    if (!CreateWindowExA(0, wc.lpszClassName, TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT,
+                         r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL))
+        return 1;
     ShowWindow(s_main, show);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
-        if (s_wait_row < 0 && IsDialogMessageA(s_main, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }

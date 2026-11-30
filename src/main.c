@@ -485,7 +485,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     { extern void mvc2_keymap_init(void); mvc2_keymap_init(); }     /* the player's keys from config.exe */
     { extern void mvc2_unlocks_init(void); mvc2_unlocks_init(); }   /* "Unlock everything", read once (mvc2_unlocks.c) */
     { extern void mvc2_vibrate_init(void); mvc2_vibrate_init(); }   /* VIBRATE kept between runs, strong rumble (mvc2_vibrate.c) */
-    { extern void mvc2_overlay_init(void); mvc2_overlay_init(); }   /* ESC quit prompt, F1 settings */
+    { extern void mvc2_overlay_init(void); mvc2_overlay_init(); }
+    { extern void mvc2_border_init(void); mvc2_border_init(); }     /* the picture beside the 4:3 game (mvc2_borders.c) */   /* ESC quit prompt, F1 settings */
     { extern void xbox_set_vblank_hz(unsigned hz); const char *hz = getenv("RECOMP_VBLANK_HZ"); if (hz) xbox_set_vblank_hz((unsigned)atoi(hz)); }
     { const char *sdv = getenv("RECOMP_STALL_DUMP");
       if (sdv && atoi(sdv) > 0) mvc2_diag_start((unsigned)atoi(sdv), 1);

@@ -70,6 +70,7 @@ Thumbs.db
 build_release/
 installer/Output/
 installer/wizard_small_*.bmp
+installer/wizard_*.png
 scripts/__pycache__/
 build_nv.log
 build_release.log
@@ -88,8 +89,10 @@ build_release.log
 !/scripts/recomplauncher_manifest.py
 !/scripts/build_texture_pack.py
 !/scripts/symbolize_log.py
+!/scripts/borders_art.py
 /src/mvc2_debug.c
 /src/mvc2_watch.c
 *.log
 !/resources/mvc2.png
 texture_pack/
+installer/borders/

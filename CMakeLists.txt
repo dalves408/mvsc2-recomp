@@ -78,10 +78,12 @@ set(GAME_SOURCES
     src/recomp_manual.c
     src/gpu_backend.c
     src/mvc2_overlay.c
+    src/mvc2_ui.c
     src/mvc2_keymap.c
     src/mvc2_diag.c
     src/mvc2_unlocks.c
     src/mvc2_vibrate.c
+    src/mvc2_borders.c
     src/mvc2_paths.c
     src/sprite_filter.c
     # Add game-specific sources here, e.g.:
@@ -191,7 +193,7 @@ if(MVC2_RELEASE)
     endif()
     add_executable(mvc2_import installer/mvc2_import.c)
     target_link_libraries(mvc2_import PRIVATE bcrypt shell32)
-    add_executable(mvc2_config WIN32 installer/config.c resources/config.rc)
+    add_executable(mvc2_config WIN32 installer/config.c src/mvc2_ui.c resources/config.rc)
     target_include_directories(mvc2_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(mvc2_config PRIVATE comctl32 user32 gdi32 shell32 version advapi32)
     set_target_properties(mvc2_config PROPERTIES OUTPUT_NAME config)

@@ -1,0 +1,146 @@
+diff --git a/src/video/gpu_present.c b/src/video/gpu_present.c
+index d1b22ee..1591d63 100644
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -83,6 +83,108 @@ void gpu_present_set_vsync(int on) { s_vsync = on != 0; }
+ void gpu_present_set_stretch(int on) { s_stretch = on != 0; }
+ void gpu_present_set_upscale(int on) { s_upscale = on != 0; }
+ 
++/* Border-occupying decorations (gpu_present.h): the picture is handed over under a lock and becomes a texture on the
++ * presenting thread at its next frame. */
++static SRWLOCK                   s_border_lock = SRWLOCK_INIT;
++static uint32_t                 *s_border_px;
++static uint32_t                  s_border_w, s_border_h;
++static volatile LONG             s_border_gen;
++static LONG                      s_border_made;
++static ID3D11Texture2D          *s_btex;
++static ID3D11ShaderResourceView *s_bsrv;
++static uint32_t                  s_btw, s_bth;
++static ID3D11PixelShader        *s_bps;
++static int                       s_bps_fail;
++static const char s_border_hlsl[] =
++    "Texture2D t : register(t0); SamplerState s : register(s0);\n"
++    "struct V { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n"
++    "float4 pb(V i) : SV_Target { float4 c = t.Sample(s, i.uv); return float4(c.rgb * c.a, 1); }\n";
++
++void gpu_present_set_border(const uint32_t *bgra, uint32_t w, uint32_t h)
++{
++    uint32_t *copy = NULL;
++    if (bgra && w && h && w <= 16384 && h <= 16384) {
++        copy = (uint32_t *)malloc((size_t)w * h * 4);
++        if (copy) memcpy(copy, bgra, (size_t)w * h * 4);
++    }
++    AcquireSRWLockExclusive(&s_border_lock);
++    free(s_border_px);
++    s_border_px = copy;
++    s_border_w = copy ? w : 0;
++    s_border_h = copy ? h : 0;
++    InterlockedIncrement(&s_border_gen);
++    ReleaseSRWLockExclusive(&s_border_lock);
++}
++
++static void border_release(void)
++{
++    if (s_bsrv) { ID3D11ShaderResourceView_Release(s_bsrv); s_bsrv = NULL; }
++    if (s_btex) { ID3D11Texture2D_Release(s_btex); s_btex = NULL; }
++}
++
++/* On the presenting thread: the texture for the latest picture handed over. */
++static void border_follow(void)
++{
++    LONG gen = s_border_gen;
++    if (gen == s_border_made)
++        return;
++    s_border_made = gen;
++    border_release();
++    if (!s_bps && !s_bps_fail) {
++        ID3DBlob *b = NULL;
++        D3DCompile(s_border_hlsl, sizeof s_border_hlsl - 1, "border", NULL, NULL, "pb", "ps_4_0", 0, 0, &b, NULL);
++        if (!b || FAILED(ID3D11Device_CreatePixelShader(s_dev, ID3D10Blob_GetBufferPointer(b),
++                                                        ID3D10Blob_GetBufferSize(b), NULL, &s_bps))) {
++            s_bps_fail = 1;
++            fprintf(stderr, "  [D3D] border shader failed; no border\n");
++        }
++        if (b) ID3D10Blob_Release(b);
++    }
++    AcquireSRWLockShared(&s_border_lock);
++    if (s_border_px && s_bps) {
++        D3D11_TEXTURE2D_DESC td;
++        D3D11_SUBRESOURCE_DATA sd;
++        ZeroMemory(&td, sizeof td);
++        td.Width = s_border_w; td.Height = s_border_h; td.MipLevels = 1; td.ArraySize = 1;
++        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
++        td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++        sd.pSysMem = s_border_px; sd.SysMemPitch = s_border_w * 4; sd.SysMemSlicePitch = 0;
++        if (SUCCEEDED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &s_btex))
++            && SUCCEEDED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)s_btex, NULL, &s_bsrv))) {
++            s_btw = s_border_w; s_bth = s_border_h;
++        } else {
++            border_release();
++        }
++    }
++    ReleaseSRWLockShared(&s_border_lock);
++}
++
++/* The border, scaled to cover the back buffer and centred; the frame is drawn over its middle. */
++static void border_draw(void)
++{
++    D3D11_VIEWPORT bv;
++    float sc;
++    ID3D11ShaderResourceView *none = NULL;
++    border_follow();
++    if (!s_bsrv || s_stretch || !s_btw || !s_bth)
++        return;
++    sc = (float)s_bw / (float)s_btw;
++    if ((float)s_bh / (float)s_bth > sc) sc = (float)s_bh / (float)s_bth;
++    bv.Width = (float)s_btw * sc; bv.Height = (float)s_bth * sc;
++    bv.TopLeftX = ((float)s_bw - bv.Width) * 0.5f;
++    bv.TopLeftY = ((float)s_bh - bv.Height) * 0.5f;
++    bv.MinDepth = 0; bv.MaxDepth = 1;
++    ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &bv);
++    ID3D11DeviceContext_IASetPrimitiveTopology(s_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    ID3D11DeviceContext_IASetInputLayout(s_ctx, NULL);
++    ID3D11DeviceContext_VSSetShader(s_ctx, s_vs, NULL, 0);
++    ID3D11DeviceContext_PSSetShader(s_ctx, s_bps, NULL, 0);
++    ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &s_samp);
++    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &s_bsrv);
++    ID3D11DeviceContext_Draw(s_ctx, 3, 0);
++    ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &none);
++}
++
+ /* Upscaling: when the frame is shown larger than it was drawn, a Lanczos-3 resample (overshoot clamped to the
+  * neighbouring pixels) followed by contrast-adaptive sharpening, instead of a bilinear stretch. Two passes: the resample
+  * into a viewport-sized texture, then the sharpening into the back buffer. src = size, 1 / size. */
+@@ -416,6 +518,7 @@ int gpu_present_frame(const uint32_t *pixels)
+     fh = use_src ? s_src_th : s_h;
+     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_rtv, NULL);
+     ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_rtv, black);
++    border_draw();
+     /* The largest rectangle of the frame's shape that fits, centred. */
+     sx = (float)s_bw / (float)fw;
+     sy = (float)s_bh / (float)fh;
+@@ -478,6 +581,9 @@ void gpu_present_shutdown(void)
+ {
+     source_close();
+     up_release_target();
++    border_release();
++    if (s_bps)   { ID3D11PixelShader_Release(s_bps);          s_bps = NULL; }
++    s_border_made = -1;
+     if (s_cas_ps) { ID3D11PixelShader_Release(s_cas_ps);      s_cas_ps = NULL; }
+     if (s_up_ps) { ID3D11PixelShader_Release(s_up_ps);        s_up_ps = NULL; }
+     if (s_cb)    { ID3D11Buffer_Release(s_cb);                s_cb = NULL; }
+diff --git a/src/video/gpu_present.h b/src/video/gpu_present.h
+index 2aae54b..f66f84f 100644
+--- a/src/video/gpu_present.h
++++ b/src/video/gpu_present.h
+@@ -18,6 +18,10 @@ void gpu_present_frame_ready(void);
+ void gpu_present_set_vsync(int on);
+ void gpu_present_set_stretch(int on);       /* fill the window instead of keeping the frame's shape */
+ void gpu_present_set_upscale(int on);       /* Lanczos and sharpening when the frame is shown larger than drawn */
++/* A border: a picture (B8G8R8A8, w x h, straight alpha over black) filling the window behind the frame, scaled to
++ * cover it and centred, so it shows in the bars beside or above a frame kept at its shape. Copied; NULL removes it.
++ * Not drawn with stretch on. Any thread. */
++void gpu_present_set_border(const uint32_t *bgra, uint32_t w, uint32_t h);
+ int  gpu_present_idle_ms(void);             /* how long the window loop waits when nothing was shown */
+ void gpu_present_shutdown(void);
+ #endif

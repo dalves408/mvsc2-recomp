@@ -38,12 +38,17 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 SetupIconFile=..\resources\mvc2.ico
-; the picture at the top right of every wizard page is the same icon (the sizes are for different screen scalings)
-WizardSmallImageFile=wizard_small_55.bmp,wizard_small_64.bmp,wizard_small_80.bmp,wizard_small_96.bmp,wizard_small_128.bmp
+; The look of config.exe and the F1 menu (src/mvc2_ui.c), after the manual and Prima's guide: dark navy pages over the
+; menus' rings and halftone, the cover's colour panels with the VS badge on the first and last pages, the icon at the top
+; right, and the menus' font. scripts/build_installer.py draws the pictures.
+WizardBackImageFile=wizard_back.png
+WizardImageFile=wizard_image.png
+WizardSmallImageFile=wizard_small_55.png,wizard_small_64.png,wizard_small_80.png,wizard_small_96.png,wizard_small_128.png
+DefaultDialogFontName=Bahnschrift
 OutputBaseFilename=MvC2-Setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dark polar hidebevels
 ExtraDiskSpaceRequired=300000000
 ArchiveExtraction=enhanced/nopassword
 
@@ -55,6 +60,9 @@ Source: "{#BuildDir}\mvc2_recomp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\config.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; controllers (SDL3, zlib license): the game needs it beside mvc2_recomp.exe
 Source: "{#BuildDir}\SDL3.dll"; DestDir: "{app}"; Flags: ignoreversion
+; the built-in borders beside the 4:3 picture (scripts/borders_art.py) and how to add your own; the player's own pictures
+; in that folder are left alone
+Source: "borders\*"; DestDir: "{app}\borders"; Flags: ignoreversion
 ; the import tool only runs during setup; it is not installed
 Source: "{#BuildDir}\mvc2_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 ; the hi-res texture pack's download helper, run from Setup's temp folder when the texture task is chosen

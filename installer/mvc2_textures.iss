@@ -28,12 +28,18 @@ MinVersion=10.0
 CloseApplications=yes
 CloseApplicationsFilter=mvc2_recomp.exe,config.exe
 SetupIconFile=..\resources\mvc2.ico
-WizardSmallImageFile=wizard_small_55.bmp,wizard_small_64.bmp,wizard_small_80.bmp,wizard_small_96.bmp,wizard_small_128.bmp
+; The look of config.exe and the F1 menu (src/mvc2_ui.c), after the manual and Prima's guide: dark navy pages over the
+; menus' rings and halftone, the cover's colour panels with the VS badge on the first and last pages, the icon at the top
+; right, and the menus' font. scripts/build_installer.py draws the pictures.
+WizardBackImageFile=wizard_back.png
+WizardImageFile=wizard_image.png
+WizardSmallImageFile=wizard_small_55.png,wizard_small_64.png,wizard_small_80.png,wizard_small_96.png,wizard_small_128.png
+DefaultDialogFontName=Bahnschrift
 OutputBaseFilename=MvC2-HiRes-Textures-{#TextureVersion}-Setup
 ArchiveExtraction=enhanced/nopassword
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dark polar hidebevels
 
 [Messages]
 WelcomeLabel2=Add the hi-res textures to Marvel vs. Capcom 2.%n%nSetup uses the texture-*.bin file beside this EXE if it is there; otherwise it downloads it (about {#TextureDownloadBytes / 1000000} MB). An interrupted download resumes when you run Setup again.%n%nRequires game version 1.0.0 or newer.
