@@ -1,0 +1,99 @@
+diff --git a/src/input/sdl3_pad.c b/src/input/sdl3_pad.c
+index e42444b..290afe9 100644
+--- a/src/input/sdl3_pad.c
++++ b/src/input/sdl3_pad.c
+@@ -195,6 +195,21 @@ DWORD sdl3pad_get_state(DWORD port, XINPUT_STATE *st)
+     return rc;
+ }
+ 
++/* Shortest rumble, in ms (sdl3pad_set_rumble_min_ms; 0 = as the title sends
++ * it). A title that pulses its motors for a frame or two -- MvC2 starts a
++ * hit's rumble and stops it one report later, NHL Hitz a few frames later --
++ * ends before a modern pad's motor has spun up, so the hit is not felt. A
++ * stop that comes sooner than this after the start becomes a timed rumble at
++ * the level that was playing, which SDL ends by itself. */
++static volatile LONG s_min_ms;
++static Uint64        s_on_at[NPADS];
++static Uint16        s_on_lo[NPADS], s_on_hi[NPADS];
++
++void sdl3pad_set_rumble_min_ms(int ms)
++{
++    InterlockedExchange(&s_min_ms, ms > 0 ? ms : 0);
++}
++
+ DWORD sdl3pad_set_state(DWORD port, XINPUT_VIBRATION *vib)
+ {
+     DWORD rc = ERROR_DEVICE_NOT_CONNECTED;
+@@ -204,7 +219,23 @@ DWORD sdl3pad_set_state(DWORD port, XINPUT_VIBRATION *vib)
+     /* XInput holds a level until told otherwise; SDL wants a time. The game
+      * sends a new level whenever it changes, so a long one is the same. */
+     if (ready_locked() && s_pad[port]) {
+-        SDL_RumbleGamepad(s_pad[port], vib->wLeftMotorSpeed, vib->wRightMotorSpeed, 60000);
++        Uint16 lo = vib->wLeftMotorSpeed, hi = vib->wRightMotorSpeed;
++        Uint32 ms = 60000;
++        Uint64 now = SDL_GetTicks();
++        LONG min_ms = s_min_ms;
++        if (lo || hi) {
++            s_on_at[port] = now ? now : 1;
++            s_on_lo[port] = lo;
++            s_on_hi[port] = hi;
++        } else if (s_on_at[port] && min_ms && now - s_on_at[port] < (Uint64)min_ms) {
++            ms = (Uint32)(min_ms - (LONG)(now - s_on_at[port]));
++            lo = s_on_lo[port];
++            hi = s_on_hi[port];
++            s_on_at[port] = 0;
++        } else {
++            s_on_at[port] = 0;
++        }
++        SDL_RumbleGamepad(s_pad[port], lo, hi, ms);
+         rc = ERROR_SUCCESS;
+     }
+     ReleaseSRWLockExclusive(&s_lock);
+diff --git a/src/input/sdl3_pad.h b/src/input/sdl3_pad.h
+index 1ee04ae..b308a82 100644
+--- a/src/input/sdl3_pad.h
++++ b/src/input/sdl3_pad.h
+@@ -28,6 +28,8 @@ extern "C" {
+ 
+ DWORD sdl3pad_get_state(DWORD port, XINPUT_STATE *st);
+ DWORD sdl3pad_set_state(DWORD port, XINPUT_VIBRATION *vib);
++/* Shortest rumble in ms; a sooner stop is held to it (0 = off, the default). */
++void sdl3pad_set_rumble_min_ms(int ms);
+ DWORD sdl3pad_get_caps(DWORD port, DWORD flags, XINPUT_CAPABILITIES *caps);
+ 
+ #ifdef __cplusplus
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index fe2af60..7c3b79f 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -396,6 +396,17 @@ void xbox_InputSetRumbleStrong(int on)
+     InterlockedExchange(&s_rumble_strong, on ? 1 : 0);
+ }
+ 
++/* Shortest rumble pulse in ms (sdl3_pad.c says why). SDL3 builds only; the
++ * XInput path has no timer to end a held pulse. */
++void xbox_InputSetRumbleMinMs(int ms)
++{
++#if defined(XBOX_INPUT_SDL3)
++    sdl3pad_set_rumble_min_ms(ms);
++#else
++    (void)ms;
++#endif
++}
++
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ {
+     XINPUT_VIBRATION xi_vib;
+diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
+index b48fb6d..d140920 100644
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -100,6 +100,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration);
+ /* Both motors at the stronger level (xinput_device.c). */
+ void xbox_InputSetRumbleStrong(int on);
++/* Shortest rumble pulse in ms, 0 = as the title sends it (SDL3 builds). */
++void xbox_InputSetRumbleMinMs(int ms);
+ 
+ /**
+  * Check if a controller is connected.

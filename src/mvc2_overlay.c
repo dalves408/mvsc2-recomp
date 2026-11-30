@@ -32,6 +32,8 @@ extern void mvc2_video_request(int scale, int hires, int sprite_filter, int smoo
 extern int mvc2_pack_count(void);
 extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
+extern int mvc2_rumble_strong_setting(void);
+extern void mvc2_rumble_strong_set(int on);
 /* Controller 1 as the game reads it (SDL3, toolkit patch 0024), before mapping: XINPUT_STATE layout, so any pad works. */
 extern DWORD xbox_InputHostState(DWORD port, void *state);
 
@@ -71,10 +73,10 @@ static void cfg_put(const char *key, int v)
 
 /* ---- the menu's lines ---------------------------------------------------- */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_VSYNC, IT_HIRES, IT_UNLOCK, IT_CLOSE, IT_QUIT, SET_ITEMS };
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_CLOSE, IT_QUIT, SET_ITEMS };
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "VSync", "Hi-res textures", "Unlock everything", "Close menu", "Quit game" };
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Close menu", "Quit game" };
 static const char *const SET_RES[3] = { "Original", "Medium", "High" };
 static const char *const SET_OFFON[2] = { "Off", "On" };
 static const char *const SET_SPRITE[4] = { "Off", "xBR", "OmniScale", "ScaleFX" };
@@ -87,7 +89,7 @@ static int set_count(int i)
     case IT_RES: return 3;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_UNLOCK: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_RUMBLE: case IT_UNLOCK: return 2;
     case IT_HIRES: return mvc2_pack_count() ? 2 : 0;
     }
     return 0;
@@ -105,6 +107,7 @@ static int set_get(int i)
     case IT_FS: return xbox_fb_is_fullscreen() ? 1 : 0;
     case IT_STRETCH: return s_stretch;
     case IT_VSYNC: return s_vsync;
+    case IT_RUMBLE: return mvc2_rumble_strong_setting();
     case IT_UNLOCK: return mvc2_unlocks_setting();
     }
     return 0;
@@ -118,7 +121,7 @@ static const char *set_text(int i)
     case IT_SPRITE: return SET_SPRITE[v];
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? SET_LEVEL[v] : "Needs a sprite filter";
     case IT_STRETCH: return SET_STRETCH[v];
-    case IT_UP: case IT_FS: case IT_VSYNC: return SET_OFFON[v];
+    case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
     case IT_HIRES: return mvc2_pack_count() ? SET_OFFON[v] : "Not installed";
     /* Applied when the game starts: say so until it has been restarted. */
     case IT_UNLOCK: return v == mvc2_unlocks_active() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
@@ -138,6 +141,7 @@ static void set_put(int i, int v)
     case IT_STRETCH: s_stretch = v; cfg_put("stretch", v); gpu_present_set_stretch(v); break;
     case IT_VSYNC: s_vsync = v; cfg_put("vsync", v); gpu_present_set_vsync(v); break;
     case IT_HIRES: s_hires = v; cfg_put("hires_textures", v); break;
+    case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     }
     mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);

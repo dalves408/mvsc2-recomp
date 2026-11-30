@@ -6,7 +6,8 @@
  * (see src/mvc2_keymap.h).
  * Textures tab: the hi-res texture pack's on/off switch ([display] hires_textures, the F1 menu's Hi-res textures),
  * greyed out with a download button when the pack is not installed.
- * Extras tab: Unlock everything ([game] unlock_all; the game applies it when it starts, src/mvc2_unlocks.c).
+ * Extras tab: Unlock everything ([game] unlock_all; the game applies it when it starts, src/mvc2_unlocks.c) and
+ * Strong rumble ([input] rumble_strong, default on, src/mvc2_vibrate.c).
  * Report a problem: opens the logs folder (the game's own logs, data\logs) with the newest
  * selected, and a new GitHub issue filled in with the game version and the PC. */
 #ifndef WIN32_LEAN_AND_MEAN
@@ -79,7 +80,7 @@ static const VideoOpt VIDEO[NVIDEO] = {
 };
 
 enum { ID_TAB = 100, ID_LIST, ID_CHANGE, ID_ALT, ID_CLEAR, ID_RESET, ID_SAVE, ID_CLOSE, ID_STATUS, ID_VIDEO0 = 200,
-       ID_TEX_MASTER = 300, ID_TEX_DL = 320, ID_REPORT = 330, ID_UNLOCK = 340 };
+       ID_TEX_MASTER = 300, ID_TEX_DL = 320, ID_REPORT = 330, ID_UNLOCK = 340, ID_RUMBLE = 341 };
 enum { PAGE_VIDEO, PAGE_CONTROLS, PAGE_TEXTURES, PAGE_EXTRAS };
 
 static int s_tex_on = 1, s_tex_installed;
@@ -87,7 +88,8 @@ static HWND s_tpage[16], s_tmaster, s_tdl, s_tinfo;
 static int s_nt;
 /* Extras tab: Unlock everything ([game] unlock_all, read by the game when it starts: src/mvc2_unlocks.c) */
 static int s_unlock_on;
-static HWND s_epage[8], s_eunlock;
+static int s_rumble_on = 1;
+static HWND s_epage[10], s_eunlock, s_erumble;
 static int s_ne;
 
 static int s_key[MVC2_KEYMAP_COUNT][2];
@@ -226,13 +228,15 @@ static void load_extras(void)
     char path[MAX_PATH];
     ini_path(path, sizeof path, 0);
     s_unlock_on = GetPrivateProfileIntA("game", "unlock_all", 0, path) != 0;
+    s_rumble_on = GetPrivateProfileIntA("input", "rumble_strong", 1, path) != 0;
 }
 
 static int save_extras(void)
 {
     char path[MAX_PATH];
     ini_path(path, sizeof path, 1);
-    return WritePrivateProfileStringA("game", "unlock_all", s_unlock_on ? "1" : "0", path);
+    return WritePrivateProfileStringA("game", "unlock_all", s_unlock_on ? "1" : "0", path)
+        && WritePrivateProfileStringA("input", "rumble_strong", s_rumble_on ? "1" : "0", path);
 }
 
 static int save_textures(void)
@@ -380,7 +384,9 @@ static void do_reset(void)
     } else if (s_page == PAGE_EXTRAS) {
         s_unlock_on = 0;
         SendMessageA(s_eunlock, BM_SETCHECK, BST_UNCHECKED, 0);
-        status("Unlock everything switched off. Click Save to keep it.");
+        s_rumble_on = 1;
+        SendMessageA(s_erumble, BM_SETCHECK, BST_CHECKED, 0);
+        status("Unlock everything off, Strong rumble on. Click Save to keep it.");
     } else if (s_page == PAGE_TEXTURES) {
         s_tex_on = 1;
         tex_sync();
@@ -502,6 +508,15 @@ static void make_ui(HWND h)
                                    "what you had unlocked and your points. The game's F1 menu has the same switch; either way it "
                                    "takes effect the next time the game starts.",
                          SS_LEFT, 30, 168, 540, 70, 0, f);
+
+    /* Extras tab: Strong rumble */
+    s_erumble = mk("BUTTON", "Strong rumble", WS_TABSTOP | BS_AUTOCHECKBOX, 40, 260, 400, 24, ID_RUMBLE, f);
+    SendMessageA(s_erumble, BM_SETCHECK, s_rumble_on ? BST_CHECKED : BST_UNCHECKED, 0);
+    s_epage[s_ne++] = s_erumble;
+    s_epage[s_ne++] = mk("STATIC", "The game was made for the original Xbox controller and runs mostly its big motor, which feels "
+                                   "faint on today's controllers. Strong rumble runs both motors. Rumble itself is the game's "
+                                   "VIBRATE switch in Button Config, which is kept from one start to the next.",
+                         SS_LEFT, 30, 290, 540, 70, 0, f);
 
     /* below the tabs: status line and the buttons for every page */
     s_status = mk("STATIC", "", SS_LEFT | WS_VISIBLE, 10, 558, 580, 34, ID_STATUS, f);
@@ -639,6 +654,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 s_unlock_on = SendMessageA(s_eunlock, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 s_dirty = 1;
                 status("Changed. Click Save to keep it; it applies the next time the game starts.");
+            }
+            return 0;
+        }
+        if (LOWORD(w) == ID_RUMBLE) {
+            if (HIWORD(w) == BN_CLICKED) {
+                s_rumble_on = SendMessageA(s_erumble, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                s_dirty = 1;
+                status("Changed. Click Save to keep it.");
             }
             return 0;
         }

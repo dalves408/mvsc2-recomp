@@ -80,6 +80,20 @@ Edit-Sub 'sub_001E04D0' 'mvc2_unlocks_after_load' {
   param($c)
   return (Sub1 $c '(    PUSH32\(esp, 0x001E0695u\); RECOMP_ABI_CALL\(0x001DFB40u, sub_001DFB40\); /\* call 0x001DFB40 \*/\r?\n)' ('$1    { extern void mvc2_unlocks_after_load(void); mvc2_unlocks_after_load(); }' + "`n") 'unlocks load')
 }
+# VIBRATE kept between runs (src/mvc2_vibrate.c, settings.ini [input] vibrate): put back right after the Unlock
+# everything hooks above, and remembered whenever the game packs its Button Config flags (sub_001DC3D0).
+Edit-Sub 'sub_001DEBA0' 'mvc2_vibrate_after_load' {
+  param($c)
+  return (Sub1 $c '(    \{ extern void mvc2_unlocks_after_load\(void\); mvc2_unlocks_after_load\(\); \}\r?\n)' ('$1    { extern void mvc2_vibrate_after_load(void); mvc2_vibrate_after_load(); }' + "`n") 'vibrate defaults')
+}
+Edit-Sub 'sub_001E04D0' 'mvc2_vibrate_after_load' {
+  param($c)
+  return (Sub1 $c '(    \{ extern void mvc2_unlocks_after_load\(void\); mvc2_unlocks_after_load\(\); \}\r?\n)' ('$1    { extern void mvc2_vibrate_after_load(void); mvc2_vibrate_after_load(); }' + "`n") 'vibrate load')
+}
+Edit-Sub 'sub_001DC3D0' 'mvc2_vibrate_packed' {
+  param($c)
+  return (Sub1 $c '(loc_001DC489: ;\r?\n)' ('$1    { extern void mvc2_vibrate_packed(void); mvc2_vibrate_packed(); }' + "`n") 'vibrate pack')
+}
 Edit-Sub 'sub_001E06B0' 'mvc2_unlocks_before_save' {
   param($c)
   return (Sub1 $c '(loc_001E0CA2: ;\r?\n)' ('$1    { extern void mvc2_unlocks_before_save(void); mvc2_unlocks_before_save(); }' + "`n") 'unlocks save')

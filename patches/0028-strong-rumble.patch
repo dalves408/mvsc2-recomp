@@ -1,0 +1,48 @@
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index db898a1..fe2af60 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -384,6 +384,18 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+     return ERROR_SUCCESS;
+ }
+ 
++/* Strong rumble: both motors run at the stronger of the two levels. A title
++ * written for the Duke drives mostly its big motor (MvC2 sends 65535 / 257 on
++ * a heavy hit), which a modern pad's smaller motors or a DualSense's
++ * actuators render as a faint buzz. Off by default; the title's host program
++ * switches it (xbox_InputSetRumbleStrong). */
++static volatile LONG s_rumble_strong;
++
++void xbox_InputSetRumbleStrong(int on)
++{
++    InterlockedExchange(&s_rumble_strong, on ? 1 : 0);
++}
++
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ {
+     XINPUT_VIBRATION xi_vib;
+@@ -395,6 +407,11 @@ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ 
+     xi_vib.wLeftMotorSpeed = pVibration->wLeftMotorSpeed;
+     xi_vib.wRightMotorSpeed = pVibration->wRightMotorSpeed;
++    if (s_rumble_strong) {
++        WORD m = xi_vib.wLeftMotorSpeed > xi_vib.wRightMotorSpeed
++               ? xi_vib.wLeftMotorSpeed : xi_vib.wRightMotorSpeed;
++        xi_vib.wLeftMotorSpeed = xi_vib.wRightMotorSpeed = m;
++    }
+     return XInputSetState(dwPort, &xi_vib);
+ }
+ 
+diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
+index 40bd961..b48fb6d 100644
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -98,6 +98,8 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState);
+  * Set controller vibration.
+  */
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration);
++/* Both motors at the stronger level (xinput_device.c). */
++void xbox_InputSetRumbleStrong(int on);
+ 
+ /**
+  * Check if a controller is connected.
