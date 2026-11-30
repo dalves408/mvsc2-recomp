@@ -25,8 +25,10 @@ static volatile LONG cancelled, phase;
 static volatile LONG64 progress;
 static PVOID volatile active_request;
 static const char *error_text = "Download failed. Saved progress can be resumed by running Setup again.";
-enum { CHECKING, WAITING, DOWNLOADING, RESUMING, VERIFYING, RESTARTING };
-static const char *phases[] = { "CHECKING", "WAITING", "DOWNLOADING", "RESUMING", "VERIFYING", "RESTARTING" };
+enum { CHECKING, WAITING, DOWNLOADING, RESUMING, VERIFYING, RESTARTING, EXTRACTING, INSTALLING };
+static const char *phases[] = { "CHECKING", "WAITING", "DOWNLOADING", "RESUMING", "VERIFYING", "RESTARTING",
+                                "EXTRACTING", "INSTALLING" };
+static volatile LONG64 progress_total;   /* the PROGRESS line's total: the download's size, then the unpacked size */
 static int ready_local;
 
 static int stopped(void)
@@ -281,9 +283,152 @@ done:
     return (DWORD)result;
 }
 
+/* ---- --install <game folder>: the whole job, for config.exe and the game's F1 menu --------------------------------
+ * The pack pinned at build time (texture_payload.h, from installer/texture_payload.iss) is downloaded into the game's
+ * data\Downloads\<SHA-256> (resumable), checked, unpacked into a staging folder beside texture_pack
+ * (texture_unpack.c), checked against its pinned manifest, and swapped in; then the download is deleted. The same
+ * steps and checks as Setup's (texture_download_code.iss). A texture_pack that is not a known copy of this pack is kept
+ * as texture_pack.previous-<n>. */
+#include "texture_payload.h"
+#include "texture_unpack.h"
+
+static wchar_t game[CAP];
+static int install_current;   /* the pack was already there */
+
+static int file_sha256(const wchar_t *path, wchar_t hex[65])
+{
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    unsigned char buf[65536], out[32];
+    DWORD got;
+    int ok = 0;
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) >= 0 &&
+        BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) >= 0) {
+        ok = 1;
+        while (ok && ReadFile(f, buf, sizeof buf, &got, NULL) && got)
+            ok = BCryptHashData(hash, buf, got, 0) >= 0;
+        ok = ok && BCryptFinishHash(hash, out, 32, 0) >= 0;
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(f);
+    if (ok) for (int i = 0; i < 32; ++i) swprintf_s(hex + i * 2, 65 - i * 2, L"%02x", out[i]);
+    return ok;
+}
+
+/* dir holds this pack (its manifest.txt is the pinned one). */
+static int pack_is_current(const wchar_t *dir)
+{
+    wchar_t path[CAP], hex[65];
+    if (swprintf_s(path, CAP, L"%s\\manifest.txt", dir) < 0 || !file_sha256(path, hex)) return 0;
+    return !_wcsicmp(hex, TP_MANIFEST_SHA256);
+}
+
+static void del_tree(const wchar_t *dir)
+{
+    wchar_t pat[CAP], sub[CAP];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    if (swprintf_s(pat, CAP, L"%s\\*", dir) < 0) return;
+    h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            if (swprintf_s(sub, CAP, L"%s\\%s", dir, fd.cFileName) < 0) continue;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                del_tree(sub);
+            else {
+                SetFileAttributesW(sub, FILE_ATTRIBUTE_NORMAL);
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(sub); else DeleteFileW(sub);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir);
+}
+
+static int stopped_cb(void) { return stopped(); }
+
+static DWORD WINAPI run_install(void *unused)
+{
+    wchar_t pack[CAP], stage[CAP], staged[CAP], backup[CAP];
+    const char *err = NULL;
+    HANDLE lock;
+    DWORD code;
+    int old_moved = 0, known = 0;
+    (void)unused;
+
+    lock = CreateMutexW(NULL, TRUE, L"Local\\MvC2RecompTextureInstall");
+    if (!lock) return 3;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(lock);
+        error_text = "The texture pack is already being installed.";
+        return 3;
+    }
+    swprintf_s(pack, CAP, L"%s\\texture_pack", game);
+    if (pack_is_current(pack)) { install_current = 1; code = 0; goto out; }
+
+    code = run_download(NULL);
+    if (code) goto out;
+
+    swprintf_s(stage, CAP, L"%s\\.texture-stage-%lu", game, GetCurrentProcessId());
+    swprintf_s(staged, CAP, L"%s\\texture_pack", stage);
+    swprintf_s(backup, CAP, L"%s.previous-%lu", pack, GetCurrentProcessId());
+    del_tree(stage);
+    if (!CreateDirectoryW(stage, NULL)) { error_text = "The game folder could not be written to."; code = 3; goto out; }
+    InterlockedExchange64(&progress_total, (LONG64)TP_EXTRACTED_BYTES);
+    status(EXTRACTING, 0);
+    if (!tex_unpack(complete, stage, &progress, NULL, stopped_cb, &err)) {
+        del_tree(stage);
+        if (stopped()) { code = 2; goto out; }
+        error_text = err ? err : "The texture pack could not be unpacked.";
+        code = 4;
+        goto out;
+    }
+    status(INSTALLING, 0);
+    if (!pack_is_current(staged)) {
+        del_tree(stage);
+        error_text = "The unpacked texture pack failed its check.";
+        code = 4;
+        goto out;
+    }
+    if (GetFileAttributesW(pack) != INVALID_FILE_ATTRIBUTES) {
+        known = pack_is_current(pack);      /* an earlier, unfinished copy is not "known": it is kept */
+        if (!MoveFileW(pack, backup)) {
+            del_tree(stage);
+            error_text = "The old texture_pack folder could not be moved (is a file in it open?).";
+            code = 3;
+            goto out;
+        }
+        old_moved = 1;
+    }
+    if (!MoveFileW(staged, pack)) {
+        if (old_moved) MoveFileW(backup, pack);
+        del_tree(stage);
+        error_text = "The texture pack could not be moved into the game folder.";
+        code = 3;
+        goto out;
+    }
+    del_tree(stage);
+    if (old_moved && known) del_tree(backup);
+    /* The download is not needed any more (Setup's default too). */
+    DeleteFileW(complete);
+    DeleteFileW(partial);
+    DeleteFileW(validator);
+    RemoveDirectoryW(cache);
+    code = 0;
+out:
+    ReleaseMutex(lock);
+    CloseHandle(lock);
+    return code;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     DWORD parent_id = 0, code;
+    int install = 0;
     for (int i = 1; i < argc; ++i) {
         if (i + 1 >= argc) return 6;
         wchar_t *value = argv[++i];
@@ -294,7 +439,17 @@ int wmain(int argc, wchar_t **argv)
         else if (!wcscmp(argv[i-1], L"--sha256")) { if (wcscpy_s(expected_hash, 65, value)) return 6; }
         else if (!wcscmp(argv[i-1], L"--bytes")) expected_size = _wcstoui64(value, NULL, 10);
         else if (!wcscmp(argv[i-1], L"--parent")) parent_id = wcstoul(value, NULL, 10);
+        else if (!wcscmp(argv[i-1], L"--install")) { if (wcscpy_s(game, CAP, value)) return 6; install = 1; }
         else return 6;
+    }
+    if (install) {
+        size_t n = wcslen(game);
+        while (n > 3 && (game[n - 1] == L'\\' || game[n - 1] == L'/')) game[--n] = 0;
+        if (!n) return 6;
+        wcscpy_s(url, CAP, TP_URL);
+        wcscpy_s(expected_hash, 65, TP_SHA256);
+        expected_size = TP_DOWNLOAD_BYTES;
+        if (swprintf_s(cache, CAP, L"%s\\data\\Downloads\\%s", game, expected_hash) < 0) return 6;
     }
     if (!url[0] || !cache[0] || !expected_size || wcslen(expected_hash) != 64) return 6;
     for (int i = 0; i < 64; ++i) if (!iswxdigit(expected_hash[i])) return 6;
@@ -305,19 +460,21 @@ int wmain(int argc, wchar_t **argv)
         parent = OpenProcess(SYNCHRONIZE, FALSE, parent_id);
         if (!parent) return 2;
     }
+    progress_total = (LONG64)expected_size;
     setvbuf(stdout, NULL, _IONBF, 0);
-    HANDLE worker = CreateThread(NULL, 0, run_download, NULL, 0, NULL);
+    HANDLE worker = CreateThread(NULL, 0, install ? run_install : run_download, NULL, 0, NULL);
     if (!worker) return 3;
     while (WaitForSingleObject(worker, 250) == WAIT_TIMEOUT) {
         if (stopped()) close_request();
         LONG p = InterlockedCompareExchange(&phase, 0, 0);
         printf("PROGRESS %llu %llu %s\n", (unsigned long long)InterlockedCompareExchange64(&progress,0,0),
-               (unsigned long long)expected_size, phases[p]);
+               (unsigned long long)InterlockedCompareExchange64(&progress_total,0,0), phases[p]);
     }
     GetExitCodeThread(worker, &code);
     CloseHandle(worker);
     if (parent) CloseHandle(parent);
-    if (!code) printf("READY %s\n", ready_local ? "local" : "cache");
+    if (!code && install) printf("DONE %s\n", install_current ? "current" : "installed");
+    else if (!code) printf("READY %s\n", ready_local ? "local" : "cache");
     else if (code == 2) printf("ERROR Download stopped. Saved progress will be resumed next time.\n");
     else printf("ERROR %s\n", error_text);
     return (int)code;

@@ -32,7 +32,7 @@ CreateUninstallRegKey=no
 DirExistsWarning=no
 ; a running game or settings program is closed so its exe can be replaced
 CloseApplications=yes
-CloseApplicationsFilter=mvc2_recomp.exe,config.exe
+CloseApplicationsFilter=mvc2_recomp.exe,config.exe,mvc2_texture_download.exe
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -67,6 +67,8 @@ Source: "borders\*"; DestDir: "{app}\borders"; Flags: ignoreversion
 Source: "{#BuildDir}\mvc2_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 ; the hi-res texture pack's download helper, run from Setup's temp folder when the texture task is chosen
 Source: "{#BuildDir}\mvc2_texture_download.exe"; Flags: dontcopy
+; and beside the game, where config.exe and the F1 menu run it to download and install the pack
+Source: "{#BuildDir}\mvc2_texture_download.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 ; an empty folder the game needs for its sound effects and voices; here too so Repair and updates fix an older install

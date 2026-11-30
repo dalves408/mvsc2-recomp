@@ -26,7 +26,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 CloseApplications=yes
-CloseApplicationsFilter=mvc2_recomp.exe,config.exe
+CloseApplicationsFilter=mvc2_recomp.exe,config.exe,mvc2_texture_download.exe
 SetupIconFile=..\resources\mvc2.ico
 ; The look of config.exe and the F1 menu (src/mvc2_ui.c), after the manual and Prima's guide: dark navy pages over the
 ; menus' rings and halftone, the cover's colour panels with the VS badge on the first and last pages, the icon at the top
@@ -53,6 +53,8 @@ FinishedLabel=Hi-res textures are on unless you switched them off. To change it,
 
 [Files]
 Source: "{#BuildDir}\mvc2_texture_download.exe"; Flags: dontcopy
+; and beside the game, where config.exe and the F1 menu run it to download and install the pack
+Source: "{#BuildDir}\mvc2_texture_download.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\config.exe"; DestDir: "{app}"; Flags: replacesameversion
 
 [Code]

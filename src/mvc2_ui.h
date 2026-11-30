@@ -61,6 +61,9 @@ void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const cha
 void ui_art_panel(HDC dc, const UiFonts *f, const RECT *r, HICON icon, const char *name, const char *const *lines,
                   int nlines);
 
+/* A progress bar: a dark box filled in red to permille/1000 (none when permille < 0), text centred on it. */
+void ui_progress(HDC dc, const UiFonts *f, const RECT *r, int permille, const char *text);
+
 /* A section name on a blue tab, with a line after it (the guide's "SPECIAL MOVES"). */
 void ui_section(HDC dc, const UiFonts *f, const RECT *row, const char *text);
 

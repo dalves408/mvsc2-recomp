@@ -493,6 +493,21 @@ void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int pr
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, ex);
 }
 
+void ui_progress(HDC dc, const UiFonts *f, const RECT *r, int permille, const char *text)
+{
+    RECT fill_r = *r, t = *r;
+    ui_round(dc, r, ui_px(f, 8), UI_BOX, UI_EDGE, ui_px(f, 2));
+    if (permille > 0) {
+        int inner = ui_px(f, 3);
+        InflateRect(&fill_r, -inner, -inner);
+        fill_r.right = fill_r.left + (int)((long long)(fill_r.right - fill_r.left) * (permille > 1000 ? 1000 : permille) / 1000);
+        if (fill_r.right > fill_r.left + ui_px(f, 6))
+            ui_round(dc, &fill_r, ui_px(f, 6), UI_RED, UI_RED, 0);
+    }
+    InflateRect(&t, -ui_px(f, 12), 0);
+    ui_text(dc, f->body, UI_WHITE, &t, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
 int ui_note_box(HDC dc, const UiFonts *f, const RECT *r, const char *text)
 {
     RECT t = *r, m;

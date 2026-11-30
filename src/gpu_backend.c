@@ -731,11 +731,9 @@ static int pack_cmp(const void *a, const void *b)
     }
 }
 
-int mvc2_pack_count(void)
+static void pack_scan_all(void)
 {
-    if (!s_pack_scanned) {
         char dir[MAX_PATH], *sl;
-        s_pack_scanned = 1;
         { extern const char *mvc2_data_dir(void);
           if (strlen(mvc2_data_dir()) < MAX_PATH - 20) {
               snprintf(dir, sizeof dir, "%s\\texture_pack", mvc2_data_dir());
@@ -753,8 +751,29 @@ int mvc2_pack_count(void)
             s_npack = wr;
         }
         fprintf(stderr, "[GPUBE] hi-res texture pack: %d files\n", s_npack);
+}
+
+int mvc2_pack_count(void)
+{
+    if (!s_pack_scanned) {
+        s_pack_scanned = 1;
+        pack_scan_all();
     }
     return s_npack;
+}
+
+/* The pack was just installed (the F1 menu's download, installer/texture_job.c): read the folder again. Asked for from
+ * any thread; done on the render thread, the one that uses the list, before its next texture. Textures already made
+ * stay as they are; new ones (the next stage or menu) come from the pack. */
+static volatile LONG s_pack_rescan;
+void mvc2_pack_rescan(void) { InterlockedExchange(&s_pack_rescan, 1); }
+
+static void pack_take_rescan(void)
+{
+    if (!s_pack_rescan || !InterlockedExchange(&s_pack_rescan, 0)) return;
+    s_pack_scanned = 1;
+    s_npack = 0;
+    pack_scan_all();
 }
 
 /* Every pixel's colour, position-dependent. Hot only while textures change, and quick next to decoding them. */
@@ -939,6 +958,7 @@ decode:
         if (!nv2a_backend_decode_texture(t, argb)) { fprintf(stderr, "[GPUTR] decode FAILED fmt=%02X %ux%u\n", t->color, t->width, t->height); free(argb); e->tex = NULL; return s_white_srv; }
         q1 = qpc_us(); st_dec_us += q1 - q0;
         /* A slot rewritten this often is a sprite sheet, which no pack can hold: not worth hashing every version. */
+        pack_take_rescan();
         if (s_hires && e->redecodes < 64 && mvc2_pack_count() && pack_make(pixel_hash(argb, t->width, t->height), alpha_hash(argb, t->width, t->height), e)) { free(argb); e->from_pack = 1; goto made; }
         e->from_pack = 0;
         memset(&td, 0, sizeof td);

@@ -8,7 +8,8 @@
  * Controls tab: a keyboard remapper. Each Xbox control has a key and an alternate key, saved in [keys]
  * (see src/mvc2_keymap.h).
  * Textures tab: the hi-res texture pack's on/off switch ([display] hires_textures, the F1 menu's Hi-res textures),
- * greyed out with a download button when the pack is not installed.
+ * greyed out when the pack is not installed; then a button downloads and installs it (texture_job.c, which runs
+ * mvc2_texture_download.exe --install beside this program).
  * Extras tab: Unlock everything ([game] unlock_all; the game applies it when it starts, src/mvc2_unlocks.c) and
  * Strong rumble ([input] rumble_strong, default on, src/mvc2_vibrate.c).
  * Report a problem: opens the logs folder (the game's own logs, data\logs) with the newest
@@ -27,6 +28,7 @@
 #include <string.h>
 #include "mvc2_keymap.h"
 #include "mvc2_ui.h"
+#include "texture_job.h"
 
 #define TITLE "Marvel vs. Capcom 2 - Settings"
 #define TEX_URL "https://github.com/dalves408/mvsc2-recomp/releases/tag/textures-1"
@@ -647,16 +649,56 @@ static void draw_textures(HDC dc, const UiFonts *f, int w)
     y = box.top + ui_note_box(dc, f, &box, s_tex_installed
         ? "The hi-res texture pack is installed. It replaces the game's menus, backgrounds, stages and other art with "
           "sharper versions. Switch it on or off here; the F1 menu in the game has the same switch."
-        : "The hi-res texture pack replaces the game's menus, backgrounds, stages and other art with sharper versions "
-          "(a 635 MB download). It is not installed: download it with the button below, run its installer, then open "
-          "this program again.") + px(14);
+        : "The hi-res texture pack replaces the game's menus, backgrounds, stages and other art with sharper versions. "
+          "It is not installed. The button below downloads it (635 MB) and installs it into the game folder (1.3 GB); "
+          "if it stops, the next run resumes the download. The game's F1 menu can do the same.") + px(14);
     option_row(dc, f, x0, x1, y, px(36), 0, "Use the hi-res textures");
     y += px(56);
     SetRectEmpty(&s_dl_r);
     if (!s_tex_installed) {
+        int st = tj_state();
+        char line[200];
+        RECT bar;
         SetRect(&s_dl_r, x0, y, x0 + px(300), y + px(40));
-        ui_button(dc, f, &s_dl_r, "DOWNLOAD THE PACK", 0, 0, s_hover_dl);
+        ui_button(dc, f, &s_dl_r, st == TJ_RUNNING ? "STOP" : "DOWNLOAD AND INSTALL", st != TJ_RUNNING, 0, s_hover_dl);
+        if (st != TJ_IDLE) {
+            tj_text(line, sizeof line);
+            SetRect(&bar, s_dl_r.right + px(16), y, x1, y + px(40));
+            ui_progress(dc, f, &bar, tj_permille(), line);
+        }
     }
+}
+
+/* The download runs: repaint its progress, and pick the pack up when it is in. */
+static void tex_job_tick(HWND h)
+{
+    int st = tj_state();
+    if (st == TJ_RUNNING) { if (s_page == PAGE_TEXTURES) refresh(); return; }
+    KillTimer(h, 7);
+    if (st == TJ_DONE) {
+        s_tex_installed = pack_installed();
+        status(s_tex_installed ? "The hi-res texture pack is installed. The game uses it the next time it starts "
+                                 "(or from the next stage if it is running)."
+                               : "The pack was installed, but no textures were found in the game folder.");
+    } else if (st == TJ_FAILED || st == TJ_STOPPED) {
+        char line[220];
+        tj_text(line, sizeof line);
+        status(line);
+    }
+    refresh();
+}
+
+static void tex_job_toggle(HWND h)
+{
+    if (tj_state() == TJ_RUNNING) {
+        tj_stop();
+        status("Stopping. The download so far is kept.");
+    } else {
+        tj_start();
+        SetTimer(h, 7, 250, NULL);
+        status("Downloading the hi-res texture pack. You can keep changing settings meanwhile.");
+    }
+    refresh();
 }
 
 static void draw_extras(HDC dc, const UiFonts *f, int w)
@@ -877,10 +919,8 @@ static void key_nav(HWND h, int vk)
     else if (vk == VK_DOWN) s_sel = s_sel < 0 ? 0 : (s_sel + 1) % n;
     else if (s_sel >= 0 && (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_RETURN || vk == VK_SPACE))
         row_step(s_page, s_sel, vk == VK_LEFT ? -1 : 1);
-    else if (s_page == PAGE_TEXTURES && !s_tex_installed && vk == VK_RETURN) {
-        ShellExecuteA(s_main, "open", TEX_URL, NULL, NULL, SW_SHOWNORMAL);
-        status("The download page opened in your browser.");
-    }
+    else if (s_page == PAGE_TEXTURES && !s_tex_installed && vk == VK_RETURN)
+        tex_job_toggle(s_main);
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -957,9 +997,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 return 0;
             }
             if (PtInRect(&s_dl_r, p)) {
-                ShellExecuteA(h, "open", TEX_URL, NULL, NULL, SW_SHOWNORMAL);
-                status("The download page opened in your browser.");
-                refresh();
+                tex_job_toggle(h);
                 return 0;
             }
         }
@@ -1008,7 +1046,15 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         refresh();
         return 0;
     }
+    case WM_TIMER:
+        if (w == 7) tex_job_tick(h);
+        return 0;
     case WM_CLOSE:
+        if (tj_state() == TJ_RUNNING
+            && MessageBoxA(h, "The hi-res texture pack is still downloading or installing. Close anyway?\n\n"
+                              "The download so far is kept; the next run resumes it.", TITLE,
+                           MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return 0;
         if (s_dirty) {
             int r = MessageBoxA(h, "Save your changes before closing?", TITLE, MB_YESNOCANCEL | MB_ICONQUESTION);
             if (r == IDCANCEL) return 0;

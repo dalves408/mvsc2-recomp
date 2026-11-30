@@ -9,6 +9,9 @@
  * Choices are saved at once in data\settings.ini beside the game (mvc2_paths.c), [display]. Render scale and hi-res textures
  * apply when the game resumes; the others at once.
  *
+ * Hi-res textures without the pack installed: Enter or A downloads and installs it in the background
+ * (installer/texture_job.c) and the row shows how far it is; the game uses it from the next stage or menu.
+ *
  * Keys: F1 settings, Esc quit prompt. In them: Up/Down choose, Left/Right change, Enter confirms, Esc closes; Y and N in
  * the prompt. Controller 1: Back + Start opens settings, D-pad or left stick moves, A confirms, B or Start closes.
  */
@@ -20,6 +23,7 @@
 #include <string.h>
 #include "video/gpu_present.h"
 #include "mvc2_ui.h"
+#include "texture_job.h"
 
 extern HWND xbox_fb_window(void);
 extern int  xbox_fb_is_fullscreen(void);
@@ -32,6 +36,10 @@ extern void xa2_set_muted(int muted);
 extern volatile int xbox_input_block, xbox_input_back_start, xbox_apu_hold;
 extern void mvc2_video_request(int scale, int hires, int sprite_filter, int smooth, int sharpen);
 extern int mvc2_pack_count(void);
+extern void mvc2_pack_rescan(void);
+
+/* The pack is there: found by the renderer, or just installed from this menu (the renderer picks it up next). */
+static int pack_ok(void) { return mvc2_pack_count() || tj_state() == TJ_DONE; }
 extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
 extern int mvc2_rumble_strong_setting(void);
@@ -95,7 +103,7 @@ static int set_count(int i)
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
     case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_RUMBLE: case IT_UNLOCK: return 2;
-    case IT_HIRES: return mvc2_pack_count() ? 2 : 0;
+    case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     }
     return 0;
@@ -129,7 +137,17 @@ static const char *set_text(int i)
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? SET_LEVEL[v] : "Needs a sprite filter";
     case IT_STRETCH: return SET_STRETCH[v];
     case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
-    case IT_HIRES: return mvc2_pack_count() ? SET_OFFON[v] : "Not installed";
+    case IT_HIRES:
+        if (pack_ok()) return SET_OFFON[v];
+        {   /* short enough for the row; the hint under the menu has the whole line */
+            static char t[48];
+            int st = tj_state();
+            if (st == TJ_RUNNING) {
+                tj_short(t, sizeof t);
+                return t;
+            }
+            return st == TJ_FAILED ? "Retry download" : st == TJ_STOPPED ? "Resume download" : "Download";
+        }
     case IT_BORDER: return s_stretch ? "Stretch image is on" : mvc2_border_name(v - 1);
     /* Applied when the game starts: say so until it has been restarted. */
     case IT_UNLOCK: return v == mvc2_unlocks_active() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
@@ -251,7 +269,7 @@ static float fit_scale(const Canvas *c, int bw, int bh)
 
 static int row_disabled(int i)
 {
-    return (i == IT_HIRES && !mvc2_pack_count()) || ((i == IT_SMOOTH || i == IT_SHARPEN) && !s_sprite)
+    return ((i == IT_SMOOTH || i == IT_SHARPEN) && !s_sprite)
         || (i == IT_BORDER && s_stretch);
 }
 
@@ -279,7 +297,7 @@ static void draw_settings(void)
         char val[64];
         int y = dy + ui_px(&f, 98) + i * ui_px(&f, 35);
         SetRect(&row, x0, y, x1, y + ui_px(&f, 30));
-        snprintf(val, sizeof val, "%s", set_count(i) || row_disabled(i) ? set_text(i) : "");
+        snprintf(val, sizeof val, "%s", set_count(i) || row_disabled(i) || i == IT_HIRES ? set_text(i) : "");
         ui_option_row(c.mdc, &f, &row, SET_LABEL[i], val, i == s_sel, 0, row_disabled(i), NULL, NULL);
     }
     {
@@ -290,10 +308,22 @@ static void draw_settings(void)
         ui_button(c.mdc, &f, &b1, s_armed ? "PRESS AGAIN TO QUIT" : "QUIT GAME", 1, s_sel == IT_QUIT, 0);
         SetRect(&hint, x0, b0.bottom + ui_px(&f, 6), x1, dy + dh - ui_px(&f, 4));
     }
-    ui_text(c.mdc, f.fine, UI_TEXT, &hint,
-            "Up/Down choose, Left/Right change, Enter or A confirms. Saved at once. Render scale, sprite filters and hi-res "
-            "textures apply when you close this; Unlock everything when the game next starts. F1, Esc or B closes.",
-            DT_LEFT | DT_WORDBREAK);
+    if (s_sel == IT_HIRES && !pack_ok()) {
+        char line[200], msg[400];
+        int st = tj_state();
+        tj_text(line, sizeof line);
+        snprintf(msg, sizeof msg, st == TJ_IDLE
+                 ? "The hi-res texture pack is not installed. Enter or A downloads it (635 MB) and installs it while you "
+                   "play; the game uses it from the next stage or menu."
+                 : st == TJ_RUNNING ? "Hi-res texture pack: %s. It carries on while you play; Enter or A stops it (the "
+                                      "download so far is kept)."
+                                    : "Hi-res texture pack: %s", line);
+        ui_text(c.mdc, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+    } else
+        ui_text(c.mdc, f.fine, UI_TEXT, &hint,
+                "Up/Down choose, Left/Right change, Enter or A confirms. Saved at once. Render scale, sprite filters and hi-res "
+                "textures apply when you close this; Unlock everything when the game next starts. F1, Esc or B closes.",
+                DT_LEFT | DT_WORDBREAK);
     art_column(&c, &f, dx + ui_px(&f, SET_CONTENT_W - 14), dy, dx + dw, dy + dh, 1);
     {   /* the box's frame */
         HPEN pen = CreatePen(PS_SOLID, ui_px(&f, 4), UI_WHITE);
@@ -415,6 +445,14 @@ static void quit_game(void)
 static void settings_change(int i, int dir)
 {
     int n = set_count(i);
+    if (i == IT_HIRES && !n) {                      /* no pack: Enter / A starts or stops its download */
+        if (dir == 0) {
+            if (tj_state() == TJ_RUNNING) tj_stop(); else tj_start();
+            fprintf(stderr, "[TEXTURES] download %s from the F1 menu\n", tj_state() == TJ_RUNNING ? "started" : "stopping");
+        }
+        draw();
+        return;
+    }
     if (n) {
         int v = (set_get(i) + dir + n) % n;
         set_put(i, v);
@@ -512,8 +550,28 @@ static void pad_overlay_poll(void)
     prev = b;
 }
 
+/* The texture download: the renderer reads the pack again once it is in; the open menu shows its progress. */
+static void tex_job_watch(void)
+{
+    static int last = TJ_IDLE;
+    static DWORD drawn;
+    int st = tj_state();
+    if (st != last) {
+        char line[220];
+        tj_text(line, sizeof line);
+        fprintf(stderr, "[TEXTURES] %s\n", line);
+        if (st == TJ_DONE) mvc2_pack_rescan();
+        last = st;
+        if (s_active && s_settings) draw();
+    } else if (st == TJ_RUNNING && s_active && s_settings && GetTickCount() - drawn >= 250) {
+        drawn = GetTickCount();
+        draw();
+    }
+}
+
 static void tick(void)
 {
+    tex_job_watch();
     if (s_active) {
         HWND game = xbox_fb_window();
         RECT cr;

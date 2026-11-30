@@ -104,7 +104,8 @@ def manifest():
             {'id': 'open-data', 'label': 'Open the settings folder', 'open': 'data',
              'help': 'settings.ini: the video options and your keyboard keys ([keys]), also set by config.exe.'},
             {'id': 'open-textures', 'label': 'Open the hi-res texture folder', 'open': 'textures',
-             'help': 'Where the texture pack installers put the hi-res textures.'},
+             'help': 'Where the hi-res textures go. To install them, open the Textures tab in config.exe, or press F1 in '
+                     'the game and choose Hi-res textures.'},
             {'id': 'open-logs', 'label': 'Open the logs folder', 'open': 'logs',
              'help': 'One log per run, the last three kept. Attach the newest to a problem report.'},
             {'id': 'clear-downloads', 'label': 'Delete saved texture downloads', 'clear': 'data/Downloads',
@@ -136,7 +137,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     archive = args.out / f'MvC2-v{args.version}-Windows-x64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as package:
-        for name in ('mvc2_recomp.exe', 'SDL3.dll', 'mvc2_import.exe', 'config.exe'):
+        for name in ('mvc2_recomp.exe', 'SDL3.dll', 'mvc2_import.exe', 'config.exe', 'mvc2_texture_download.exe'):
             package.write(args.build / name, name)
         for picture in make_all(here / 'installer' / 'borders') + [here / 'installer' / 'borders' / 'README.txt']:
             package.write(picture, f'borders/{picture.name}')
