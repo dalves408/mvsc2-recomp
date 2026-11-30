@@ -1,0 +1,37 @@
+diff --git a/src/input/sdl3_pad.c b/src/input/sdl3_pad.c
+index 290afe9..e8d4129 100644
+--- a/src/input/sdl3_pad.c
++++ b/src/input/sdl3_pad.c
+@@ -112,6 +112,9 @@ static void scan_locked(void)
+                 slot, SDL_GetGamepadName(gp) ? SDL_GetGamepadName(gp) : "?",
+                 SDL_GetGamepadStringForType(SDL_GetGamepadType(gp)) ?
+                     SDL_GetGamepadStringForType(SDL_GetGamepadType(gp)) : "unknown", slot + 1);
++        fprintf(stderr, "  [PAD] host pad %d rumble: %s\n", slot,
++                SDL_GetBooleanProperty(SDL_GetGamepadProperties(gp), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)
++                    ? "yes" : "not reported by the pad");
+     }
+     SDL_free(ids);
+     /* Gamepad and joystick events are off; drop anything else SDL queued. */
+@@ -235,7 +238,21 @@ DWORD sdl3pad_set_state(DWORD port, XINPUT_VIBRATION *vib)
+         } else {
+             s_on_at[port] = 0;
+         }
+-        SDL_RumbleGamepad(s_pad[port], lo, hi, ms);
++        {
++            /* For a report of no rumble: whether the title sends any, and whether the pad takes it. The first few
++             * starts of each pad, every failure, and a count every 100 starts. */
++            static unsigned starts[NPADS], fails[NPADS];
++            bool ok = SDL_RumbleGamepad(s_pad[port], lo, hi, ms);
++            if (vib->wLeftMotorSpeed || vib->wRightMotorSpeed) {
++                starts[port]++;
++                if (starts[port] <= 3 || starts[port] % 100 == 0)
++                    fprintf(stderr, "  [RUMBLE] pad %lu: rumble #%u, motors %u/%u (sent %u/%u for %u ms)%s%s\n",
++                            (unsigned long)port, starts[port], vib->wLeftMotorSpeed, vib->wRightMotorSpeed, lo, hi,
++                            (unsigned)ms, ok ? "" : ", FAILED: ", ok ? "" : SDL_GetError());
++            }
++            if (!ok && ++fails[port] <= 3)
++                fprintf(stderr, "  [RUMBLE] pad %lu: SDL refused rumble: %s\n", (unsigned long)port, SDL_GetError());
++        }
+         rc = ERROR_SUCCESS;
+     }
+     ReleaseSRWLockExclusive(&s_lock);

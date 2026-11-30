@@ -603,6 +603,10 @@ static void perf_line(double secs, uint32_t frames)
                               100.0 * (double)(a->dpc.QuadPart - b->dpc.QuadPart) / tot,
                               100.0 * (double)(a->isr.QuadPart - b->isr.QuadPart) / tot);
         }
+        {
+            extern unsigned long long xbox_FilePreloadServed(void);
+            n += snprintf(line + n, sizeof line - n, " | game files read from memory %llu MB", xbox_FilePreloadServed() >> 20);
+        }
         n += snprintf(line + n, sizeof line - n, " | busiest threads (%% of one core):");
         for (j = 0; j < 5 && top[j].d && n < (int)sizeof line - 200; j++) {
             mvc2_diag_where(top[j].start, where, sizeof where);

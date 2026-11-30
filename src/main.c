@@ -577,6 +577,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #else
         xbox_path_init(YOUR_GAME_DIR, NULL);
 #endif
+        /* The game files in memory: on a slow or network drive one read stalled the game for 10 s and more (issue #12). */
+        { extern void xbox_FilePreload(const char *dir); xbox_FilePreload(YOUR_GAME_DIR); }
     }
 
     /* Step 5: Initialize kernel bridge (thunk table in Xbox memory) */

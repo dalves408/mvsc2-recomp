@@ -53,12 +53,21 @@ static int saved_mask(void)
 /* After the game has set its defaults, and again after it loaded the save. */
 void mvc2_vibrate_after_load(void)
 {
-    int m = saved_mask(), p;
-    if (m < 0 || !g_xbox_mem_offset)
+    static int s_logged = -1;
+    int m = saved_mask(), p, live;
+    if (!g_xbox_mem_offset)
         return;
-    G8(VIB_MASK) = (uint8_t)((G8(VIB_MASK) & ~3u) | (unsigned)m);
-    for (p = 0; p < PLAYERS; p++)
-        G8(VIB_LIVE + 16u * p) = (uint8_t)((m >> p) & 1);
+    if (m >= 0) {
+        G8(VIB_MASK) = (uint8_t)((G8(VIB_MASK) & ~3u) | (unsigned)m);
+        for (p = 0; p < PLAYERS; p++)
+            G8(VIB_LIVE + 16u * p) = (uint8_t)((m >> p) & 1);
+    }
+    /* What the game will actually use (its default or save, or the setting above): a report of no rumble starts here. */
+    live = (G8(VIB_LIVE) ? 1 : 0) | (G8(VIB_LIVE + 16u) ? 2 : 0);
+    if (live != s_logged) {
+        s_logged = live;
+        fprintf(stderr, "[VIBRATE] in the game: P1 %s, P2 %s\n", (live & 1) ? "on" : "off", (live & 2) ? "on" : "off");
+    }
 }
 
 /* The game just packed the live flags (a toggle in Button Config, or leaving it). */
