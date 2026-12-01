@@ -1,0 +1,152 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index f7450f0..050d85c 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2225,7 +2225,10 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
+  * the title does reads it back, so a float buffer per zeta offset is enough. */
+ #define NV_ZBUF_W 1280   /* 640x480 at 2x2 anti-aliasing */
+ #define NV_ZBUF_H 1024
+-static struct { uint32_t offset; float *z; } s_zbufs[4];
++/* A clear is only noted (pending/pv) and the 5 MB buffer filled when the software rasteriser next asks for it:
++ * with a D3D11 back end drawing, nothing reads these, and filling one per Z clear (several a frame) was about a
++ * quarter of the pushbuffer thread's time, the most of it on a laptop CPU. */
++static struct { uint32_t offset; float *z; int pending; float pv; } s_zbufs[4];
+ static int s_ftrace;            /* frame trace: 0 idle, 2 tracing, 3 done */
+ static int s_zbuf_next;
+ 
+@@ -2237,34 +2240,50 @@ static float zclear_value(void)
+                    : (float)(s_gpu.zstencil_clear >> 8);
+ }
+ 
+-static float *zbuf_current(int create)
++/* The slot for the current zeta surface, made (cleared to "far", lazily) when create is set; -1 if none. */
++static int zbuf_slot(int create)
+ {
+     int i;
+-    size_t k;
+ 
+     for (i = 0; i < 4; i++)
+         if (s_zbufs[i].z && s_zbufs[i].offset == s_gpu.zeta_offset)
+-            return s_zbufs[i].z;
++            return i;
+     if (!create)
+-        return NULL;
++        return -1;
+     i = s_zbuf_next++ & 3;
+     if (!s_zbufs[i].z)
+         s_zbufs[i].z = (float *)malloc(sizeof(float) * NV_ZBUF_W * NV_ZBUF_H);
+     if (!s_zbufs[i].z)
+-        return NULL;
++        return -1;
+     s_zbufs[i].offset = s_gpu.zeta_offset;
+-    for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
+-        s_zbufs[i].z[k] = 3.4e38f;
+-    return s_zbufs[i].z;
++    s_zbufs[i].pending = 1;
++    s_zbufs[i].pv = 3.4e38f;
++    return i;
+ }
+ 
+-static void zbuf_clear(void)
++static float *zbuf_current(int create)
+ {
+-    float *z = zbuf_current(1), v = zclear_value();
++    int i = zbuf_slot(create);
+     size_t k;
+-    if (z)
++
++    if (i < 0)
++        return NULL;
++    if (s_zbufs[i].pending) {
++        float v = s_zbufs[i].pv, *z = s_zbufs[i].z;
+         for (k = 0; k < (size_t)NV_ZBUF_W * NV_ZBUF_H; k++)
+             z[k] = v;
++        s_zbufs[i].pending = 0;
++    }
++    return s_zbufs[i].z;
++}
++
++static void zbuf_clear(void)
++{
++    int i = zbuf_slot(1);
++    if (i >= 0) {
++        s_zbufs[i].pending = 1;
++        s_zbufs[i].pv = zclear_value();
++    }
+ }
+ 
+ static int depth_pass(float z, float stored)
+@@ -3004,9 +3023,14 @@ static int transform_vertex(uint32_t index, Nv2aVshOutput *out)
+             fetch_attr(&s_gpu.attr[a], index, in[a]);   /* absent: 0,0,0,1 */
+     }
+     {
+-        unsigned long long t0 = pb_ticks();
+-        int ok = nv2a_vsh_run((const float (*)[4])in, out);
+-        g_pb_t_vsh += pb_ticks() - t0;
++        /* Timed only for RECOMP_GPU_STATS: two clock reads a vertex add up on a slow CPU. */
++        static int timed = -1;
++        unsigned long long t0 = 0;
++        int ok;
++        if (timed < 0) timed = getenv("RECOMP_GPU_STATS") != NULL;
++        if (timed) t0 = pb_ticks();
++        ok = nv2a_vsh_run((const float (*)[4])in, out);
++        if (timed) g_pb_t_vsh += pb_ticks() - t0;
+         if (!ok)
+             return 0;
+     }
+diff --git a/src/video/fb_present.c b/src/video/fb_present.c
+index b484ab3..1cbe806 100644
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -169,6 +169,14 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
+         if (!s_present[next])
+             return;
+     }
++    /* A D3D11 back end hands its frame to the window as a shared texture, and
++     * the window then never looks at these pixels: publish the flip, skip the
++     * 1.2 MB copy (a few % of the pushbuffer thread), and the window thread its
++ * copy into s_rgb. The RECOMP_FB_DUMP window dump then shows an older frame. */
++    if (gpu_present_from_source()) {
++        InterlockedExchange(&s_present_idx, next);
++        return;
++    }
+     bpp = pitch / s_fb_width;
+     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
+     for (y = 0; y < s_fb_height; y++) {
+@@ -594,7 +602,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
+              * the dump path and GDI see one consistent image even if the
+              * next flip lands mid-blit. */
+             LONG idx = s_present_idx;
+-            if (s_present[idx])
++            if (s_present[idx] && !gpu_present_from_source())
+                 memcpy(s_rgb, s_present[idx],
+                        (size_t)s_fb_width * s_fb_height * 4);
+             if (!fb_pinned)
+diff --git a/src/video/gpu_present.c b/src/video/gpu_present.c
+index 1591d63..16a26c2 100644
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -602,4 +602,9 @@ int gpu_present_active(void)
+ {
+     return s_rtv != NULL;
+ }
++
++int gpu_present_from_source(void)
++{
++    return s_rtv != NULL && s_src_handle != NULL && s_src_srv != NULL;
++}
+ #endif
+diff --git a/src/video/gpu_present.h b/src/video/gpu_present.h
+index f66f84f..00682de 100644
+--- a/src/video/gpu_present.h
++++ b/src/video/gpu_present.h
+@@ -15,6 +15,9 @@ int  gpu_present_active(void);
+  * uploading the pixels given to gpu_present_frame. Any thread. */
+ void gpu_present_set_source(void *shared_handle, uint32_t width, uint32_t height);
+ void gpu_present_frame_ready(void);
++/* 1 while frames are shown from that shared texture: the pixels given to gpu_present_frame are then not looked at,
++ * so the window need not copy the guest framebuffer each flip. Any thread. */
++int  gpu_present_from_source(void);
+ void gpu_present_set_vsync(int on);
+ void gpu_present_set_stretch(int on);       /* fill the window instead of keeping the frame's shape */
+ void gpu_present_set_upscale(int on);       /* Lanczos and sharpening when the frame is shown larger than drawn */

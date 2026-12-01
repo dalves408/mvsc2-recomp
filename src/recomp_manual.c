@@ -162,6 +162,36 @@ static void kickoff_fast(void)
     g_esp += 8;   /* pop the saved ecx, then ret */
 }
 
+/* ---- KickOff's flush wait without a tight spin (sub_002893C0, loc_00289400) ----
+ *
+ * The generated KickOff sets the PFB flush bit and re-reads it in a bare loop until the pushbuffer thread clears
+ * it, which it does when it is done with the previous segment, or when a held flip's vblank has passed (up to a
+ * frame). That loop never yields: on a 2-core/4-thread laptop it took the core the guest threads are pinned to
+ * (so the title's other threads, audio among them, waited for its quantum to end) and slowed the pushbuffer thread
+ * on the other half of the same physical core. Same wait here, called just before the loop (patch_gen.ps1
+ * 'mvc2_kick_flush_wait'), so the generated test then finds the bit clear: a few pauses for the usual short
+ * acknowledgement, then a yield per pass, so whatever else is ready on this core runs. */
+unsigned long long g_kick_wait_ticks;   /* QPC ticks the title spent in this wait (RECOMP_GPU_STATS) */
+unsigned g_kick_waits, g_kick_long_waits;
+void mvc2_kick_flush_wait(uint32_t regs)
+{
+    volatile uint32_t *fl = &KM32(regs + 0x100410u);
+    unsigned n = 0;
+    LARGE_INTEGER a, b;
+    static int spin = -1;
+    if (spin < 0) spin = getenv("RECOMP_KICK_SPIN") != NULL;   /* the old bare loop, to compare */
+    if (spin || !(*fl & 0x10000u)) return;
+    QueryPerformanceCounter(&a);
+    while (*fl & 0x10000u) {
+        if (++n < 64u) YieldProcessor();
+        else if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); }
+    }
+    QueryPerformanceCounter(&b);
+    g_kick_wait_ticks += (unsigned long long)(b.QuadPart - a.QuadPart);
+    g_kick_waits++;
+    if (n >= 64u) g_kick_long_waits++;
+}
+
 /* ---- Flip drain: the frame is drawn before the title starts the next one ----
  *
  * MvC2 writes its sprite tiles with the CPU into a few shared 128x128 P8 pages and draws them
