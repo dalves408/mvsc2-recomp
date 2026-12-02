@@ -141,6 +141,7 @@ def main():
             package.write(args.build / name, name)
         for picture in make_all(here / 'installer' / 'borders') + [here / 'installer' / 'borders' / 'README.txt']:
             package.write(picture, f'borders/{picture.name}')
+        package.write(here / 'installer' / 'music' / 'README.txt', 'music/README.txt')   # custom music: how to add songs
         package.writestr('recomplauncher.json', text)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix('.zip.sha256').write_text(f'{digest}  {archive.name}\n')

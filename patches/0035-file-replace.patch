@@ -1,0 +1,247 @@
+diff --git a/src/kernel/kernel.h b/src/kernel/kernel.h
+index abb9399..0679ebf 100644
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -705,6 +705,8 @@ NTSTATUS __stdcall xbox_NtWriteFile(
+ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle);
+ void xbox_FilePreload(const char *dir);            /* game files kept in memory (Windows) */
+ unsigned long long xbox_FilePreloadServed(void);
++int xbox_FileReplace(const char *path, const void *data, unsigned long long size); /* serve other contents for a file */
++long long xbox_FileLastRead(const char *path);   /* offset of the last read served from memory, -1 unknown */
+ void xbox_dir_context_drop(HANDLE FileHandle);
+ 
+ NTSTATUS __stdcall xbox_NtDeleteFile(PXBOX_OBJECT_ATTRIBUTES ObjectAttributes);
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+index f38ee8c..5693e32 100644
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -255,6 +255,7 @@ typedef struct {
+     LONGLONG size;
+     uint8_t *data;
+     volatile LONG ready;                /* data, size and identity are set before this */
++    volatile LONGLONG last_read;        /* offset of the last read served (xbox_FileLastRead); -1 none */
+     WCHAR path[MAX_PATH];
+ } rc_file;
+ 
+@@ -267,10 +268,47 @@ static SRWLOCK s_rc_lock = SRWLOCK_INIT;
+ static volatile LONG64 s_rc_hit_bytes;
+ static WCHAR s_rc_dir[MAX_PATH];
+ 
++/* Files a game replaces with its own contents (xbox_FileReplace), e.g. a music archive rebuilt with the player's songs.
++ * They are served like the preloaded files, but from the first read on, with their own size, and are checked first. */
++#define RP_FILES        8
++static rc_file s_rp[RP_FILES];
++static LONG s_rp_count;
++#define RC_ANY()        (s_rc_count || s_rp_count)
++
++static rc_file *rp_match(DWORD vol, DWORD hi, DWORD lo)
++{
++    LONG i;
++    for (i = 0; i < s_rp_count; i++)
++        if (s_rp[i].vol == vol && s_rp[i].hi == hi && s_rp[i].lo == lo) return &s_rp[i];
++    return NULL;
++}
++
++/* The replacement for an open handle, or NULL. */
++static rc_file *rp_for_handle(HANDLE h)
++{
++    BY_HANDLE_FILE_INFORMATION bi;
++    if (!s_rp_count || !GetFileInformationByHandle(h, &bi)) return NULL;
++    return rp_match(bi.dwVolumeSerialNumber, bi.nFileIndexHigh, bi.nFileIndexLow);
++}
++
++/* The replacement for a path, or NULL. */
++static rc_file *rp_for_path(const WCHAR *path)
++{
++    rc_file *f;
++    HANDLE h;
++    if (!s_rp_count) return NULL;
++    h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
++                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
++    if (h == INVALID_HANDLE_VALUE) return NULL;
++    f = rp_for_handle(h);
++    CloseHandle(h);
++    return f;
++}
++
+ static void rc_forget(HANDLE h)
+ {
+     int i;
+-    if (!s_rc_count) return;
++    if (!RC_ANY()) return;
+     AcquireSRWLockExclusive(&s_rc_lock);
+     for (i = 0; i < RC_HANDLES; i++)
+         if (s_rc_open[i].h == h) memset(&s_rc_open[i], 0, sizeof s_rc_open[i]);
+@@ -282,7 +320,7 @@ static void rc_opened(HANDLE h, DWORD access)
+ {
+     BY_HANDLE_FILE_INFORMATION bi;
+     int i;
+-    if (!s_rc_count) return;
++    if (!RC_ANY()) return;
+     rc_forget(h);                       /* a reused handle value */
+     if (access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA)) return;
+     if (!GetFileInformationByHandle(h, &bi) || (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+@@ -304,13 +342,23 @@ static rc_file *rc_lookup(HANDLE h)
+     rc_handle e = {0};
+     LONG i;
+     int found = 0;
+-    if (!s_rc_count) return NULL;
++    if (!RC_ANY()) return NULL;
+     AcquireSRWLockShared(&s_rc_lock);
+     for (i = 0; i < RC_HANDLES; i++)
+         if (s_rc_open[i].h == h) { e = s_rc_open[i]; found = 1; break; }
+     ReleaseSRWLockShared(&s_rc_lock);
+     if (!found) return NULL;
+     if (e.f) return e.f;
++    {
++        rc_file *r = rp_match(e.vol, e.hi, e.lo);
++        if (r) {
++            AcquireSRWLockExclusive(&s_rc_lock);
++            for (found = 0; found < RC_HANDLES; found++)
++                if (s_rc_open[found].h == h) s_rc_open[found].f = r;
++            ReleaseSRWLockExclusive(&s_rc_lock);
++            return r;
++        }
++    }
+     for (i = 0; i < s_rc_count; i++) {
+         rc_file *f = &s_rc[i];
+         if (InterlockedCompareExchange(&f->ready, 1, 1) && f->vol == e.vol && f->hi == e.hi && f->lo == e.lo) {
+@@ -357,9 +405,15 @@ static int rc_read(HANDLE h, void *buf, ULONG len, PLARGE_INTEGER at, DWORD *got
+     n = off.QuadPart >= f->size ? 0 : f->size - off.QuadPart;
+     if (n > (LONGLONG)len) n = len;
+     if (n && !rc_copy(buf, f->data + off.QuadPart, (size_t)n)) return 0;
++    if (f >= s_rp && f < s_rp + RP_FILES) {    /* RECOMP_REPLACE_TRACE: reads of replaced files, to see what a title loads when */
++        static int tr = -1;
++        if (tr < 0) tr = getenv("RECOMP_REPLACE_TRACE") != NULL;
++        if (tr) fprintf(stderr, "[REPLACE] t=%lu read %lld +%lld\n", GetTickCount(), (long long)off.QuadPart, (long long)n);
++    }
+     end.QuadPart = off.QuadPart + n;    /* a read moves the file pointer, with an offset or without */
+     SetFilePointerEx(h, end, NULL, FILE_BEGIN);
+     InterlockedAdd64(&s_rc_hit_bytes, n);
++    if (n) InterlockedExchange64(&f->last_read, off.QuadPart);
+     *got = (DWORD)n;
+     return 1;
+ }
+@@ -384,6 +438,7 @@ static void rc_scan(const WCHAR *dir, ULONGLONG *total)
+         if (!sz || sz > RC_FILE_MAX || *total + sz > RC_TOTAL_MAX || s_rc_count >= RC_FILES) continue;
+         *total += sz;
+         s_rc[s_rc_count].size = (LONGLONG)sz;
++        s_rc[s_rc_count].last_read = -1;
+         wcsncpy(s_rc[s_rc_count].path, p, MAX_PATH - 1);
+         s_rc_count++;
+     } while (FindNextFileW(fh, &fd));
+@@ -406,6 +461,10 @@ static DWORD WINAPI rc_thread(LPVOID unused)
+         LONGLONG got = 0;
+         if (h == INVALID_HANDLE_VALUE) continue;
+         mem = GetFileInformationByHandle(h, &bi) ? (uint8_t *)malloc((size_t)f->size) : NULL;
++        if (mem && rp_match(bi.dwVolumeSerialNumber, bi.nFileIndexHigh, bi.nFileIndexLow)) {
++            free(mem);                  /* replaced: its own contents are served */
++            mem = NULL;
++        }
+         while (mem && got < f->size) {
+             DWORD want = (DWORD)(f->size - got > (8 << 20) ? (8 << 20) : f->size - got), r = 0, t = GetTickCount();
+             slow_drive();
+@@ -457,6 +516,67 @@ void xbox_FilePreload(const char *dir)
+     }
+ }
+ 
++/* Serve the file at path (any path form the title uses reaches it) with data instead of its contents, from the next
++ * read on; size is the new length, larger or smaller than the file. data stays the caller's and must live as long as the
++ * process. Call before the title opens the file. 1 when registered. */
++int xbox_FileReplace(const char *path, const void *data, unsigned long long size)
++{
++    WCHAR wp[MAX_PATH];
++    BY_HANDLE_FILE_INFORMATION bi;
++    HANDLE h;
++    rc_file *f;
++    if (!path || !data || s_rp_count >= RP_FILES) return 0;
++    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wp, MAX_PATH)) return 0;
++    h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
++    if (h == INVALID_HANDLE_VALUE) return 0;
++    if (!GetFileInformationByHandle(h, &bi)) { CloseHandle(h); return 0; }
++    CloseHandle(h);
++    f = rp_match(bi.dwVolumeSerialNumber, bi.nFileIndexHigh, bi.nFileIndexLow);
++    if (!f) f = &s_rp[s_rp_count];
++    f->vol = bi.dwVolumeSerialNumber;
++    f->hi = bi.nFileIndexHigh;
++    f->lo = bi.nFileIndexLow;
++    f->size = (LONGLONG)size;
++    f->data = (uint8_t *)data;
++    f->last_read = -1;
++    wcsncpy(f->path, wp, MAX_PATH - 1);
++    f->ready = 1;
++    if (f == &s_rp[s_rp_count]) InterlockedIncrement(&s_rp_count);
++    return 1;
++}
++
++/* Where the title last read the file at path, of the reads served from memory (a preloaded or replaced file): e.g.
++ * which track of a music archive is playing. -1 when unknown. The path's identity is looked up once. */
++long long xbox_FileLastRead(const char *path)
++{
++    static char last_path[MAX_PATH];
++    static DWORD vol, hi, lo;
++    static int known;
++    LONG i;
++    if (!path) return -1;
++    if (strcmp(path, last_path)) {
++        WCHAR wp[MAX_PATH];
++        BY_HANDLE_FILE_INFORMATION bi;
++        HANDLE h;
++        strncpy(last_path, path, MAX_PATH - 1);
++        known = 0;
++        if (MultiByteToWideChar(CP_ACP, 0, path, -1, wp, MAX_PATH)
++            && (h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL)) != INVALID_HANDLE_VALUE) {
++            if (GetFileInformationByHandle(h, &bi)) { vol = bi.dwVolumeSerialNumber; hi = bi.nFileIndexHigh; lo = bi.nFileIndexLow; known = 1; }
++            CloseHandle(h);
++        }
++    }
++    if (!known) return -1;
++    {
++        rc_file *r = rp_match(vol, hi, lo);
++        if (r) return r->last_read;
++    }
++    for (i = 0; i < s_rc_count; i++)
++        if (InterlockedCompareExchange(&s_rc[i].ready, 1, 1) && s_rc[i].vol == vol && s_rc[i].hi == hi && s_rc[i].lo == lo)
++            return s_rc[i].last_read;
++    return -1;
++}
++
+ /* Bytes served from memory so far. */
+ unsigned long long xbox_FilePreloadServed(void)
+ {
+@@ -742,8 +862,9 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
+             if (!GetFileInformationByHandle(FileHandle, &fi))
+                 return STATUS_UNSUCCESSFUL;
+             info->AllocationSize.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
++            { rc_file *r = rp_match(fi.dwVolumeSerialNumber, fi.nFileIndexHigh, fi.nFileIndexLow); if (r) info->AllocationSize.QuadPart = r->size; }
++            info->EndOfFile.QuadPart = info->AllocationSize.QuadPart;
+             info->AllocationSize.QuadPart = (info->AllocationSize.QuadPart + 4095) & ~4095LL;
+-            info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
+             info->NumberOfLinks = fi.nNumberOfLinks;
+             info->DeletePending = FALSE;
+             info->Directory = (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? TRUE : FALSE;
+@@ -775,6 +896,7 @@ NTSTATUS __stdcall xbox_NtQueryInformationFile(
+             info->LastWriteTime.HighPart  = fi.ftLastWriteTime.dwHighDateTime;
+             info->ChangeTime = info->LastWriteTime;
+             info->EndOfFile.QuadPart = ((LONGLONG)fi.nFileSizeHigh << 32) | fi.nFileSizeLow;
++            { rc_file *r = rp_match(fi.dwVolumeSerialNumber, fi.nFileIndexHigh, fi.nFileIndexLow); if (r) info->EndOfFile.QuadPart = r->size; }
+             info->AllocationSize.QuadPart = (info->EndOfFile.QuadPart + 4095) & ~4095LL;
+             info->FileAttributes = fi.dwFileAttributes;
+             IoStatusBlock->Status = STATUS_SUCCESS;
+@@ -962,6 +1084,7 @@ NTSTATUS __stdcall xbox_NtQueryFullAttributesFile(
+     FileInformation->LastWriteTime.HighPart  = fad.ftLastWriteTime.dwHighDateTime;
+     FileInformation->ChangeTime = FileInformation->LastWriteTime;
+     FileInformation->EndOfFile.QuadPart = ((LONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
++    { rc_file *r = rp_for_path(win_path); if (r) FileInformation->EndOfFile.QuadPart = r->size; }
+     FileInformation->AllocationSize.QuadPart = (FileInformation->EndOfFile.QuadPart + 4095) & ~4095LL;
+     FileInformation->FileAttributes = fad.dwFileAttributes;
+     return STATUS_SUCCESS;
+@@ -1967,6 +2090,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
+ 
+ /* Windows only: the files stay on the drive here. */
+ void xbox_FilePreload(const char *dir) { (void)dir; }
++int xbox_FileReplace(const char *path, const void *data, unsigned long long size) { (void)path; (void)data; (void)size; return 0; }
++long long xbox_FileLastRead(const char *path) { (void)path; return -1; }
+ unsigned long long xbox_FilePreloadServed(void) { return 0; }
+ 
+ #endif /* _WIN32 */

@@ -524,6 +524,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     mvc2_diag_install_crash_filter();
     mvc2_diag_build_line();
 
+#ifdef MVC2_RELEASE
+    /* The portable ZIP (by hand or Decomp Buddy): copy the game files from the player's disc on the first start. */
+    { extern int mvc2_first_run(void); if (!mvc2_first_run()) return 1; }
+#endif
     /* Step 1: Load XBE */
     if (!load_xbe(YOUR_GAME_XBE_PATH, &xbe_data, &xbe_size)) {
         MessageBoxA(NULL, "Failed to load default.xbe.\n"
@@ -578,6 +582,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         xbox_path_init(YOUR_GAME_DIR, NULL);
 #endif
         /* The game files in memory: on a slow or network drive one read stalled the game for 10 s and more (issue #12). */
+        /* Custom music (issue #14): the music archive rebuilt with the player's songs, before the preload reads the game folder. */
+        { extern void mvc2_music_init(const char *game_dir); mvc2_music_init(YOUR_GAME_DIR); }
         { extern void xbox_FilePreload(const char *dir); xbox_FilePreload(YOUR_GAME_DIR); }
     }
 

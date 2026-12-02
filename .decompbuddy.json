@@ -1,0 +1,6 @@
+{
+  "title": "Marvel vs. Capcom 2",
+  "description": "A static recompilation of Marvel vs. Capcom 2 (Original Xbox, NTSC-U) to a native Windows x64 program. Direct3D 11 with render scales and sprite filters, an optional hi-res texture pack, custom music, SDL3 controllers with rumble for up to 4 players, and Unlock everything. Not an emulator: the game's code runs directly on your CPU.",
+  "art": "resources/mvc2.png",
+  "install_notes": "Use the Windows ZIP (the MvC2-v...-Windows-x64.zip file on each release) and start mvc2_recomp.exe. You need your own copy of the Original Xbox game, NTSC-U, serial CC-007: a disc image (.iso or .xiso) or a folder with its files. Put it in the Game Files folder, or choose it when the game asks on its first start; the game files are copied out of it once, and the image itself is not changed. Saves, settings and logs stay in the data folder beside the game. F1 opens the settings menu in game, and config.exe has the same settings plus controls."
+}

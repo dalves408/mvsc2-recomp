@@ -291,7 +291,13 @@ static void draw_settings(void)
     IntersectClipRect(c.mdc, dr.left, dr.top, dr.right, dr.bottom);
     ui_background(c.mdc, &dr);
     SetRect(&band, dx + ui_px(&f, 26), dy + ui_px(&f, 12), dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 18), dy + ui_px(&f, 86));
-    ui_header(c.mdc, &f, &band, STRIP_TEXT, "SETTINGS", NULL, 0, 0, -1, NULL);
+    {   /* the strip names the music track playing, the name a custom song takes (music\README.txt) */
+        extern const char *mvc2_music_now(char *buf, size_t n);
+        char now[48], strip[80];
+        const char *m = mvc2_music_now(now, sizeof now);
+        if (m) { snprintf(strip, sizeof strip, "MUSIC: %s", m); CharUpperA(strip); }
+        ui_header(c.mdc, &f, &band, m ? strip : STRIP_TEXT, "SETTINGS", NULL, 0, 0, -1, NULL);
+    }
     x0 = dx + ui_px(&f, 26); x1 = dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 26);
     for (i = 0; i < IT_CLOSE; i++) {
         char val[64];

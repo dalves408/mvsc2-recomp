@@ -63,6 +63,8 @@ Source: "{#BuildDir}\SDL3.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; the built-in borders beside the 4:3 picture (scripts/borders_art.py) and how to add your own; the player's own pictures
 ; in that folder are left alone
 Source: "borders\*"; DestDir: "{app}\borders"; Flags: ignoreversion
+; custom music: how to add your own songs; the songs and music.ini in that folder are the player's and are left alone
+Source: "music\README.txt"; DestDir: "{app}\music"; Flags: ignoreversion
 ; the import tool only runs during setup; it is not installed
 Source: "{#BuildDir}\mvc2_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 ; the hi-res texture pack's download helper, run from Setup's temp folder when the texture task is chosen
