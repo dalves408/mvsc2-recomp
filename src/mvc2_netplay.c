@@ -10,6 +10,7 @@
  *   sub_001EC1F0  mvc2_net_pad_hook() after sub_001F6570: reads the local pad, then writes the frame's inputs
  *   sub_00285ED0  (D3D BlockUntilVerticalBlank) returns at once while frames are being re-simulated
  *   sub_002893C0  (D3D KickOff) does not wait for the write-combine flush while frames are being re-simulated
+ *   sub_001F03E0  (sound command push) mvc2_net_snd_push(): a re-run frame does not queue its sounds again
  * Runtime patches: 0034 (xbox_nv2a_skip_draws: the GPU skips drawing), 0035 (file operations counted: loading),
  * 0036 (xbox_fb_title_note: the netplay state after the window title).
  *
@@ -26,8 +27,8 @@
  *   MVC2_NET_DRAWRESIM=1      draw re-simulated frames too (diagnosis)
  *   MVC2_NET_DUMP=<dir>, MVC2_NET_DUMP_EVERY=<n>   write the state every n frames (compare two runs or two PCs)
  *   Tests on one PC: MVC2_NET_SIMLAG=<ms>[:<jitter>], MVC2_NET_SIMLOSS=<percent> (a bad connection),
- *   MVC2_NET_FEED=<recording> (this PC's player from a recording, by frame), MVC2_NET_FUZZ=<seed> (random input in
- *   matches).
+ *   MVC2_NET_FEED=<recording> (this PC's player from a recording, by frame; with MVC2_NET_SYNCTEST both players),
+ *   MVC2_NET_FUZZ=<seed> (random input in matches).
  *
  * The rollback state is the game's own memory only (the .data section by default), copied at the top of the frame
  * loop where the main thread holds no game locks. Threads, GPU and sound keep running and are never rewound. */
@@ -470,6 +471,39 @@ static double now_ms(void)
     return (double)t.QuadPart * 1000.0 / (double)qf.QuadPart;
 }
 
+/* ---- sound in re-simulated frames ---------------------------------------------------------------------------------
+ * The game's sound layer (sub_0009A350..sub_0009B840) queues 16-byte commands (play, stop, volume) at 0x38EE00 through
+ * sub_001F03E0, and the sound engine's thread (sub_001F2280) plays them. The queue and the engine are not in the
+ * rollback state, so a frame run again would queue its sounds a second time. Each frame keeps the commands its runs
+ * sent; a re-run drops a command that an earlier run of the same frame already sent (once per copy), and sends the
+ * rest: the sounds of the corrected inputs, a few frames late. A sound that the corrected run no longer makes still
+ * plays (it was already started). */
+#define SND_MAX 48
+typedef struct { uint32_t frame, n; uint32_t cmd[SND_MAX][4]; uint32_t pass[SND_MAX]; } SndFrame;
+static SndFrame s_snd[RING];
+static uint32_t s_snd_pass;                  /* one per run of a frame */
+static uint32_t s_snd_sent, s_snd_dropped;
+
+int mvc2_net_snd_push(uint32_t cmd)
+{
+    SndFrame *q;
+    uint32_t c[4], i;
+    if ((s_mode != M_NET && s_mode != M_SYNCTEST) || GetCurrentThreadId() != s_main_tid) return 0;
+    memcpy(c, GP(cmd), sizeof c);
+    q = &s_snd[s_run_frame % RING];
+    if (q->frame != s_run_frame) { q->frame = s_run_frame; q->n = 0; }
+    if (s_fast)
+        for (i = 0; i < q->n; i++)
+            if (q->pass[i] != s_snd_pass && !memcmp(q->cmd[i], c, sizeof c)) {
+                q->pass[i] = s_snd_pass;           /* this copy is used up for this run */
+                s_snd_dropped++;
+                return 1;
+            }
+    if (q->n < SND_MAX) { memcpy(q->cmd[q->n], c, sizeof c); q->pass[q->n] = s_snd_pass; q->n++; }
+    s_snd_sent++;
+    return 0;
+}
+
 static void run_one(int fast, uint32_t f)
 {
     double t0 = now_ms();
@@ -488,6 +522,8 @@ static void run_one(int fast, uint32_t f)
         xbox_nv2a_skip_draws = 0;
     s_fast = fast;
     s_run_frame = f;
+    s_snd_pass++;
+    if (!fast && s_snd[f % RING].frame != f) { s_snd[f % RING].frame = f; s_snd[f % RING].n = 0; }
     g_esp -= 4;
     G32(g_esp) = FRAME_RET;
     sub_0004A9E0();
@@ -712,7 +748,7 @@ static void set_frame_inputs(uint32_t f)
 /* Test inputs, by frame (not wall clock, so a session follows the same path through the menus whatever the frame
  * rate): MVC2_NET_FEED=<recording> plays this PC's player from an MVC2_NET_RECORD file, MVC2_NET_FUZZ=<seed> presses
  * random buttons during matches. */
-static uint32_t *s_feed;
+static uint32_t *s_feed, *s_feed1;
 static uint32_t  s_feed_n;
 static uint32_t  s_fuzz, s_fuzz_in, s_fuzz_until;
 static uint32_t test_input(uint32_t f, uint32_t p0)
@@ -744,6 +780,10 @@ void mvc2_net_local_input(uint32_t p0, uint32_t p1)
 {
     uint32_t f;
     if (s_mode == M_RECORD) { s_cur_in[0] = p0; s_cur_in[1] = p1; return; }
+    if (s_mode == M_SYNCTEST && s_feed) {         /* both players from a recording (MVC2_NET_FEED) */
+        p0 = s_frame < s_feed_n ? s_feed[s_frame] : 0;
+        p1 = s_frame < s_feed_n ? s_feed1[s_frame] : 0;
+    }
     if (s_mode == M_SYNCTEST) { in_set(0, s_frame, p0); in_set(1, s_frame, p1); s_cur_in[0] = p0; s_cur_in[1] = p1; return; }
     if (s_mode != M_NET) return;
     /* In lockstep (menus, loading) the input goes further ahead, to cover the trip to the other PC: it then arrives
@@ -940,6 +980,8 @@ static void net_frame(void)
     if (s_frame % 600 == 0)
         logf_("frame %u: remote confirmed %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms", s_frame,
               s_remote_confirmed, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0);
+    if (s_frame % 600 == 0 && s_snd_dropped)
+        logf_("  sound commands: %u sent, %u repeats of re-run frames dropped", s_snd_sent, s_snd_dropped);
 }
 
 static uint32_t s_st_checked, s_st_skipped, s_st_bad, s_st_badnp;
@@ -1010,6 +1052,7 @@ static void synctest_frame(void)
     if (s_frame % 600 == 0) {
         logf_("synctest frame %u: checked %u, skipped %u (not in a match or loading), mismatches %u exact / %u ignoring pointers",
               s_frame, s_st_checked, s_st_skipped, s_st_bad, s_st_badnp);
+        logf_("  sound commands: %u sent, %u repeats of re-run frames dropped", s_snd_sent, s_snd_dropped);
         if (s_st_checked)
             logf_("  rollback of %u frames: %.2f ms on average, %.2f ms at most; per rollback %.2f ms GPU drain, "
                   "%.2f ms per re-run frame", n, s_st_ms_sum / s_st_checked, s_st_ms_max, s_drain_ms / s_st_checked,
@@ -1125,7 +1168,9 @@ void mvc2_net_init(void)
         RecRow r;
         if (fi) {
             s_feed = (uint32_t *)calloc(1u << 20, sizeof *s_feed);
-            while (s_feed && fread(&r, sizeof r, 1, fi) == 1 && r.frame < (1u << 20)) {
+            s_feed1 = (uint32_t *)calloc(1u << 20, sizeof *s_feed1);
+            while (s_feed && s_feed1 && fread(&r, sizeof r, 1, fi) == 1 && r.frame < (1u << 20)) {
+                s_feed1[r.frame] = r.in1;
                 s_feed[r.frame] = getenv("MVC2_NET") && !strncmp(getenv("MVC2_NET"), "join", 4) ? r.in1 : r.in0;
                 if (r.frame + 1 > s_feed_n) s_feed_n = r.frame + 1;
             }

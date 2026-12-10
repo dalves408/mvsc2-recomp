@@ -121,6 +121,13 @@ Edit-Sub 'sub_002893C0' 'no flush wait while re-simulating' {
   param($c)
   return (Sub1 $c '(    MEM32\(eax \+ 0x100410\) = ecx;\r?\n)(    goto loc_00289400;)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) MEM32(eax + 0x100410) = ecx & ~0x10000u; } /* mvc2: no flush wait while re-simulating */' + "`n" + '$2') 'net kick flush')
 }
+# Sound command push (sub_001F03E0, eax = a 16-byte command): the game's sound layer (sub_0009A350..sub_0009B840) queues
+# its requests at 0x38EE00 for the sound engine's thread. A re-simulated frame pushes again what its first run already
+# sent, so mvc2_net_snd_push() drops those (the function always returns 0).
+Edit-Sub 'sub_001F03E0' 'mvc2_net_snd_push' {
+  param($c)
+  return (Sub1 $c '(loc_001F03E0: ;\r?\n)' ('$1    { extern int mvc2_net_snd_push(uint32_t); if (mvc2_net_snd_push(eax)) { eax = 0; esp += 4; return; } } /* mvc2: a sound the first run of this frame already sent */' + "`n") 'net sound push')
+}
 # P1 (opt-in, -DpcGuard): the cancel DPC (sub_002C6908) must survive "the request already retired".
 # The title cancels a synchronous request that is merely LATE (50 ms timeout); the request lives on the
 # caller's stack and the same address is queued again, and the walk for its TD runs into the dummy tail TD.
