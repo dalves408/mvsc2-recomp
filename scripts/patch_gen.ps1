@@ -99,6 +99,28 @@ Edit-Sub 'sub_001E06B0' 'mvc2_unlocks_before_save' {
   return (Sub1 $c '(loc_001E0CA2: ;\r?\n)' ('$1    { extern void mvc2_unlocks_before_save(void); mvc2_unlocks_before_save(); }' + "`n") 'unlocks save')
 }
 
+# Netplay (src/mvc2_netplay.c, docs/ROLLBACK_NETPLAY.md). The main loop's frame call goes through mvc2_net_run_frame, which
+# may run several frames (a rollback); the pad poll hands the raw pad entries to mvc2_net_pad_hook as soon as XInput has
+# filled them; D3D's BlockUntilVerticalBlank returns at once while frames are re-simulated. With netplay off these are a
+# plain call, a return and a test.
+Edit-Sub 'sub_001F5D60' 'mvc2_net_run_frame' {
+  param($c)
+  return (Sub1 $c '    PUSH32\(esp, 0x001F5D7Au\); RECOMP_ABI_CALL\(0x0004A9E0u, sub_0004A9E0\);' '    { extern void mvc2_net_run_frame(void); mvc2_net_run_frame(); } /* mvc2: netplay frame driver, calls sub_0004A9E0 */' 'net frame')
+}
+Edit-Sub 'sub_001EC1F0' 'mvc2_net_pad_hook' {
+  param($c)
+  return (Sub1 $c '(    PUSH32\(esp, 0x001EC1FAu\); RECOMP_ABI_CALL\(0x001F6570u, sub_001F6570\);[^\r\n]*\r?\n)' ('$1    { extern void mvc2_net_pad_hook(void); mvc2_net_pad_hook(); }' + "`n") 'net pad')
+}
+Edit-Sub 'sub_00285ED0' 'mvc2_net_fast' {
+  param($c)
+  return (Sub1 $c '(loc_00285ED0: ;\r?\n)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) { esp += 4; return; } } /* mvc2: no vblank wait while re-simulating */' + "`n") 'net vblank')
+}
+# D3D KickOff (sub_002893C0) asks for a write-combine flush (NV2A 0x100410 bit 16) and spins until the GPU thread
+# clears it, which it does between commands. A re-simulated frame's draws are skipped, so its kickoffs need not wait.
+Edit-Sub 'sub_002893C0' 'no flush wait while re-simulating' {
+  param($c)
+  return (Sub1 $c '(    MEM32\(eax \+ 0x100410\) = ecx;\r?\n)(    goto loc_00289400;)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) MEM32(eax + 0x100410) = ecx & ~0x10000u; } /* mvc2: no flush wait while re-simulating */' + "`n" + '$2') 'net kick flush')
+}
 # P1 (opt-in, -DpcGuard): the cancel DPC (sub_002C6908) must survive "the request already retired".
 # The title cancels a synchronous request that is merely LATE (50 ms timeout); the request lives on the
 # caller's stack and the same address is queued again, and the walk for its TD runs into the dummy tail TD.

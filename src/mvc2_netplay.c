@@ -1,0 +1,1224 @@
+/* mvc2_netplay.c - frame-locked input, input record/replay, a rollback sync test and rollback netplay.
+ *
+ * How the game is driven (docs/ROLLBACK_NETPLAY.md has the evidence):
+ *   main sub_001F5D60 loops { sub_001F5AF0 frame timer; sub_0004A9E0 one frame; sub_001F66A0 DirectSound work }.
+ *   Inside a frame the pad poll sub_001EC1F0 first calls sub_001F6570, which fills 5 raw pad entries of 0x34 bytes at
+ *   0x590380 from XInput; +8 of an entry is the whole digital state (buttons, triggers, stick directions as bits).
+ *
+ * Hooks (scripts/patch_gen.ps1):
+ *   sub_001F5D60  the call of sub_0004A9E0 goes through mvc2_net_run_frame(), which may run several frames
+ *   sub_001EC1F0  mvc2_net_pad_hook() after sub_001F6570: reads the local pad, then writes the frame's inputs
+ *   sub_00285ED0  (D3D BlockUntilVerticalBlank) returns at once while frames are being re-simulated
+ *   sub_002893C0  (D3D KickOff) does not wait for the write-combine flush while frames are being re-simulated
+ * Runtime patches: 0034 (xbox_nv2a_skip_draws: the GPU skips drawing), 0035 (file operations counted: loading),
+ * 0036 (xbox_fb_title_note: the netplay state after the window title).
+ *
+ * Players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback on the command line (net_args).
+ * Modes, from the environment (MVC2_NET_*), all off by default:
+ *   MVC2_NET_RECORD=<file>    inputs of pads 1 and 2 by frame, plus a state hash per frame
+ *   MVC2_NET_PLAY=<file>      play those inputs back and compare the hashes: the determinism test
+ *   MVC2_NET_SYNCTEST=<n>     every frame: go back n frames, run them again, compare (local, no network)
+ *   MVC2_NET=host:<port> | join:<address>:<port>     two-player rollback netplay over UDP
+ *   MVC2_NET_DELAY=<frames>   input delay in a match (default 2), MVC2_NET_MAXRB=<frames> rollback window (default 7)
+ *   MVC2_NET_MENURB=1         roll back in menus too (default: matches only, the rest in lockstep)
+ *   MVC2_NET_TURBO=1          never wait for vblank (tests run as fast as the machine can)
+ *   MVC2_NET_RANGES / MVC2_NET_EXCLUDE   lo-hi,lo-hi (guest VA, hex): override what a state contains
+ *   MVC2_NET_DRAWRESIM=1      draw re-simulated frames too (diagnosis)
+ *   MVC2_NET_DUMP=<dir>, MVC2_NET_DUMP_EVERY=<n>   write the state every n frames (compare two runs or two PCs)
+ *   Tests on one PC: MVC2_NET_SIMLAG=<ms>[:<jitter>], MVC2_NET_SIMLOSS=<percent> (a bad connection),
+ *   MVC2_NET_FEED=<recording> (this PC's player from a recording, by frame), MVC2_NET_FUZZ=<seed> (random input in
+ *   matches).
+ *
+ * The rollback state is the game's own memory only (the .data section by default), copied at the top of the frame
+ * loop where the main thread holds no game locks. Threads, GPU and sound keep running and are never rewound. */
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "shell32.lib")
+
+extern ptrdiff_t g_xbox_mem_offset;
+extern __declspec(thread) uint32_t g_esp;
+extern void sub_0004A9E0(void);
+extern void sub_00285ED0(void);
+
+#define GP(a)  ((uint8_t *)g_xbox_mem_offset + (uint32_t)(a))
+#define G32(a) (*(volatile uint32_t *)GP(a))
+
+#define RAW_PADS    0x590380u
+#define RAW_STRIDE  0x34u
+#define RAW_COUNT   5
+#define FRAME_RET   0x001F5D7Au     /* return address of the call in sub_001F5D60 */
+#define GAME_FRAMES 0x6555A4u       /* the game's own frame counter */
+
+#define RING        128             /* input ring, frames */
+#define MAX_RB      15
+
+enum { M_OFF, M_RECORD, M_PLAY, M_SYNCTEST, M_NET };
+
+typedef struct { uint32_t lo, hi; } Range;
+
+static int      s_mode;
+static int      s_delay = 2, s_maxrb = 7, s_turbo, s_synctest_n;
+static uint32_t s_frame;                     /* next frame to run */
+static uint32_t s_run_frame;                 /* the frame being run (the pad entries carry it) */
+static __declspec(thread) int s_fast;        /* main thread is re-simulating: no vblank waits */
+static int      s_capture;                   /* the next pad poll is a real frame's: read the local pad */
+static uint32_t s_cur_in[2];                 /* inputs written into the raw entries this frame */
+static uint8_t  s_tmpl[8] = { 0x01, 0x63, 0x01, 0x00 };  /* raw entry header: connected, type (the emulated pad's) */
+static int      s_have_tmpl = 1;
+static FILE    *s_log;
+
+/* ---- state: ranges of guest memory, a ring of copies ---------------------------------------- */
+static Range    s_ranges[64];
+static int      s_nranges;
+static size_t   s_state_size;
+static uint8_t *s_states[MAX_RB + 3];
+static uint32_t s_state_frame[MAX_RB + 3];
+static uint64_t s_state_hash[MAX_RB + 3];
+#define NSLOTS (s_maxrb + 3)
+
+static void logf_(const char *fmt, ...)
+{
+    va_list ap;
+    char line[512];
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[NET] %s\n", line);
+    if (s_log) { fprintf(s_log, "%s\n", line); fflush(s_log); }
+}
+
+static int parse_ranges(const char *spec, Range *out, int max)
+{
+    int n = 0;
+    while (spec && *spec && n < max) {
+        char *end;
+        uint32_t lo = strtoul(spec, &end, 16), hi;
+        if (*end != '-') break;
+        hi = strtoul(end + 1, &end, 16);
+        if (hi > lo) { out[n].lo = lo & ~3u; out[n].hi = (hi + 3) & ~3u; n++; }
+        spec = (*end == ',') ? end + 1 : end;
+        if (*end != ',') break;
+    }
+    return n;
+}
+
+/* Cut the exclusions out of the range list. */
+static void apply_exclusions(const Range *ex, int nex)
+{
+    int i, j;
+    for (j = 0; j < nex; j++) {
+        Range out[64];
+        int n = 0;
+        for (i = 0; i < s_nranges && n < 62; i++) {
+            Range r = s_ranges[i];
+            if (ex[j].hi <= r.lo || ex[j].lo >= r.hi) { out[n++] = r; continue; }
+            if (ex[j].lo > r.lo) { out[n].lo = r.lo; out[n].hi = ex[j].lo; n++; }
+            if (ex[j].hi < r.hi) { out[n].lo = ex[j].hi; out[n].hi = r.hi; n++; }
+        }
+        memcpy(s_ranges, out, sizeof out[0] * n);
+        s_nranges = n;
+    }
+}
+
+static void state_init(void)
+{
+    /* Default: the game's .data section (initialized data and BSS) without
+     *  - the system libraries' data (XAPI, C runtime, D3D, DirectSound, USB): the ranges below are referenced only by
+     *    library code (addresses >= 0x200000) in the generated C. Their threads keep running through a rollback and
+     *    must not see their state rewound; their values also depend on time (vblank counts, sound positions).
+     *  - the game's input wrapper (0x5902C0-0x591A00): frame timer, raw pad entries and XInput states, rewritten from
+     *    the frame's inputs at every poll,
+     *  - renderer bookkeeping: a texture-page counter and a timer (0x345FC0) and the draw layer's buffers and flags (0x38EDD8-
+     *    0x3D0000, used by sub_001EF040.. sub_001F0xxx), which follow the texture cache and the GPU, not the match.
+     * docs/ROLLBACK_NETPLAY.md: how the list was made and checked. */
+    static const Range def[] = { { 0x002DFB20u, 0x0068A6BCu } };
+    static const Range defex[] = {
+        { 0x002DFB20u, 0x002E06A8u },
+        { 0x002FE000u, 0x002FE09Cu },
+        { 0x00300580u, 0x003005BCu },
+        { 0x00300B80u, 0x00300B94u },
+        { 0x0032BEB0u, 0x003334F8u },
+        { 0x00333B88u, 0x00334F20u },
+        { 0x0036EE80u, 0x00373918u },
+        { 0x003FF000u, 0x00400000u },
+        { 0x0040007Fu, 0x00421000u },
+        { 0x004B0000u, 0x004FA000u },
+        { 0x00593B90u, 0x00593B94u },
+        { 0x00593B98u, 0x00593BA4u },
+        { 0x00593BB4u, 0x00593BC8u },
+        { 0x00593BD0u, 0x00593C0Cu },
+        { 0x00593C10u, 0x005991B4u },
+        { 0x005B6900u, 0x005C99E0u },
+        { 0x00600100u, 0x00600920u },
+        { 0x006013D4u, 0x00602220u },
+        { 0x0064732Eu, 0x006537C0u },
+        { 0x00676720u, 0x00681000u },
+        { 0x006813C8u, 0x00688840u },
+        { 0x005902C0u, 0x00591A00u },
+        { 0x00345FC0u, 0x00346000u },
+        { 0x0038EDD8u, 0x003D0000u },
+        /* the texture cache: 0xD4-byte entries from 0x34BE7C to 0x3739A8 (sub_001EB400) that point at GPU memory,
+         * and the staging buffer textures are decoded into (0x421000-0x4B0000, sub_001EE760/sub_001F5400) */
+        { 0x0034BE00u, 0x00373A00u },
+        { 0x00421000u, 0x004B0000u },
+        /* the progress of the load in flight (bytes done / left), which the game's loader layer (sub_0001A010, "GD Load")
+         * updates from the loader thread's transfer: it runs in real time, the frames around it do not */
+        { 0x003355E0u, 0x003355F8u },
+        /* the sound driver (sub_001FE4C0..sub_002055D0): its update runs from the frame and from the vblank thread
+         * (sub_00200B10), and its voices play in real time */
+        { 0x0032BCA8u, 0x0032C2A8u },
+        { 0x00591A00u, 0x00591A60u },
+        { 0x00593A18u, 0x00594200u },
+        { 0x00682580u, 0x0068A6BCu },
+    };
+    Range ex[64];
+    int nex, i;
+    const char *r = getenv("MVC2_NET_RANGES"), *e = getenv("MVC2_NET_EXCLUDE");
+    if (r) s_nranges = parse_ranges(r, s_ranges, 64);
+    else { memcpy(s_ranges, def, sizeof def); s_nranges = (int)(sizeof def / sizeof def[0]); }
+    memcpy(ex, defex, sizeof defex);
+    nex = (int)(sizeof defex / sizeof defex[0]);
+    if (e) nex += parse_ranges(e, ex + nex, 64 - nex);
+    apply_exclusions(ex, nex);
+    /* Whole 8-byte words only, so a hash over the ranges one by one equals a hash over the packed copy. */
+    {
+        int n = 0;
+        for (i = 0; i < s_nranges; i++) {
+            Range r = { (s_ranges[i].lo + 7u) & ~7u, s_ranges[i].hi & ~7u };
+            if (r.hi > r.lo) s_ranges[n++] = r;
+        }
+        s_nranges = n;
+    }
+    s_state_size = 0;
+    for (i = 0; i < s_nranges; i++) s_state_size += s_ranges[i].hi - s_ranges[i].lo;
+    for (i = 0; i < NSLOTS; i++) {
+        s_states[i] = (uint8_t *)VirtualAlloc(NULL, s_state_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        s_state_frame[i] = 0xFFFFFFFFu;
+    }
+    for (i = 0; i < s_nranges; i++) logf_("state range %08X-%08X", s_ranges[i].lo, s_ranges[i].hi);
+    logf_("state size %zu bytes, %d slots", s_state_size, NSLOTS);
+}
+
+static uint64_t hash_mem(const uint8_t *p, size_t n, uint64_t h)
+{
+    const uint64_t *w = (const uint64_t *)p;
+    size_t i, k = n / 8;
+    for (i = 0; i < k; i++) h = (h ^ w[i]) * 0x100000001B3ull;
+    for (i = k * 8; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+
+/* For comparing two runs or two PCs: dwords that look like heap or contiguous-memory addresses are skipped, since
+ * other threads' allocations (sound, loading) land at different addresses from run to run. */
+static int ptr_like(uint32_t v) { return (v >= 0x00F80000u && v < 0x04000000u) || (v >= 0x80000000u && v < 0x84000000u); }
+static uint64_t hash_np(const uint8_t *p, size_t n, uint64_t h)
+{
+    const uint32_t *w = (const uint32_t *)p;
+    size_t i, k = n / 4;
+    for (i = 0; i < k; i++) h = (h ^ (ptr_like(w[i]) ? 0u : w[i])) * 0x100000001B3ull;
+    return h;
+}
+static uint32_t rng_get(void);
+static int loads_between(uint32_t a, uint32_t b);
+static void dump_state(uint32_t f);
+
+/* Part of the rollback state but left out of the hash two PCs compare: the game's loader layer (sub_00018EB0 ..
+ * sub_0001A010, "GD Load" / "Sound"), whose request queue and channel states follow the loader thread while a load is
+ * in flight and so differ for a few frames between two PCs, then agree again once the load is done. */
+static const Range s_nohash[] = { { 0x003355F8u, 0x00335FD8u } };
+#define NNOHASH ((int)(sizeof s_nohash / sizeof s_nohash[0]))
+
+/* hash_np of the bytes at p, which hold guest addresses [lo, hi), without the s_nohash words */
+static uint64_t hash_span(const uint8_t *p, uint32_t lo, uint32_t hi, uint64_t h)
+{
+    int j;
+    for (j = 0; j < NNOHASH; j++) {
+        uint32_t a = s_nohash[j].lo, b = s_nohash[j].hi;
+        if (b <= lo || a >= hi) continue;
+        if (a < lo) a = lo;
+        if (b > hi) b = hi;
+        h = hash_span(p, lo, a, h);
+        return hash_span(p + (b - lo), b, hi, h);
+    }
+    return hash_np(p, hi - lo, h);
+}
+
+static uint64_t hash_live_np(void)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    int i;
+    for (i = 0; i < s_nranges; i++) h = hash_span(GP(s_ranges[i].lo), s_ranges[i].lo, s_ranges[i].hi, h);
+    return h ^ rng_get();
+}
+
+static uint64_t hash_packed_np(const uint8_t *p)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    int i;
+    for (i = 0; i < s_nranges; i++) {
+        h = hash_span(p, s_ranges[i].lo, s_ranges[i].hi, h);
+        p += s_ranges[i].hi - s_ranges[i].lo;
+    }
+    return h;
+}
+
+static int state_equal_live(const uint8_t *saved)
+{
+    int i;
+    for (i = 0; i < s_nranges; i++) {
+        size_t n = s_ranges[i].hi - s_ranges[i].lo;
+        if (memcmp(saved, GP(s_ranges[i].lo), n)) return 0;
+        saved += n;
+    }
+    return 1;
+}
+
+static uint64_t hash_live(void)
+{
+    uint64_t h = 0xCBF29CE484222325ull;
+    int i;
+    for (i = 0; i < s_nranges; i++) h = hash_mem(GP(s_ranges[i].lo), s_ranges[i].hi - s_ranges[i].lo, h);
+    return h;
+}
+
+/* The C runtime's rand() (sub_00278E96) keeps its seed in the calling thread's runtime block (+0x14), on the heap:
+ * fs:[0x28] says whether the thread has TLS, then [fs:[4] + [0x597328]*4] + 8 holds the block's address
+ * (sub_0027CB31). Game and effects code call it from the main thread, so the main thread's seed is part of the
+ * state. */
+extern __declspec(thread) uint32_t g_fs_base;
+static uint32_t s_rng[MAX_RB + 3];
+static uint32_t *rng_seed(void)
+{
+    uint32_t slot, ptd;
+    if (!g_fs_base) return NULL;
+    if (G32(g_fs_base + 0x28)) slot = G32(G32(g_fs_base + 4) + G32(0x00597328u) * 4) + 8;
+    else slot = 0x0068C9ACu;
+    ptd = G32(slot);
+    return ptd ? (uint32_t *)GP(ptd + 0x14) : NULL;
+}
+static uint32_t rng_get(void) { uint32_t *p = rng_seed(); return p ? *p : 0; }
+
+/* State "before frame f". */
+static void state_save(uint32_t f)
+{
+    int slot = (int)(f % (uint32_t)NSLOTS), i;
+    uint8_t *d = s_states[slot];
+    for (i = 0; i < s_nranges; i++) {
+        size_t n = s_ranges[i].hi - s_ranges[i].lo;
+        memcpy(d, GP(s_ranges[i].lo), n);
+        d += n;
+    }
+    s_state_frame[slot] = f;
+    s_state_hash[slot] = 0;
+    s_rng[slot] = rng_get();
+}
+
+static uint64_t state_hash(uint32_t f)
+{
+    int slot = (int)(f % (uint32_t)NSLOTS);
+    if (s_state_frame[slot] != f) return 0;
+    if (!s_state_hash[slot])
+        s_state_hash[slot] = (hash_packed_np(s_states[slot]) ^ s_rng[slot]) | 1;
+    return s_state_hash[slot];
+}
+
+static int state_load(uint32_t f)
+{
+    int slot = (int)(f % (uint32_t)NSLOTS), i;
+    const uint8_t *s = s_states[slot];
+    if (s_state_frame[slot] != f) return 0;
+    for (i = 0; i < s_nranges; i++) {
+        size_t n = s_ranges[i].hi - s_ranges[i].lo;
+        memcpy(GP(s_ranges[i].lo), s, n);
+        s += n;
+    }
+    { uint32_t *r = rng_seed(); if (r) *r = s_rng[slot]; }
+    return 1;
+}
+
+/* Log the 4 KB pages where a saved state and the live memory differ (sync test diagnosis). */
+static void state_diff_live(uint32_t f, const uint8_t *saved)
+{
+    int i, shown = 0;
+    const uint8_t *s = saved;
+    for (i = 0; i < s_nranges; i++) {
+        uint32_t a;
+        for (a = s_ranges[i].lo; a < s_ranges[i].hi; ) {
+            uint32_t end = (a | 0xFFFu) + 1;
+            uint32_t k, n;
+            if (end > s_ranges[i].hi) end = s_ranges[i].hi;
+            n = end - a;
+            if (memcmp(s, GP(a), n)) {
+                /* every differing dword of the page (up to 8): address, value before, value after the replay */
+                char line[512];
+                int len = snprintf(line, sizeof line, "  frame %u page %08X:", f, a & ~0xFFFu), m = 0;
+                for (k = 0; k + 4 <= n; k += 4) {
+                    uint32_t x, y;
+                    memcpy(&x, s + k, 4); memcpy(&y, GP(a + k), 4);
+                    if (x != y && m++ < 8 && len < (int)sizeof line - 40)
+                        len += snprintf(line + len, sizeof line - len, " %08X:%08X>%08X", a + k, x, y);
+                }
+                if (m > 8) snprintf(line + len, sizeof line - len, " (+%d)", m - 8);
+                if (shown++ < 40) logf_("%s", line);
+            }
+            s += n;
+            a = end;
+        }
+    }
+    if (shown > 40) logf_("  ... %d differing pages in all", shown);
+}
+
+/* ---- inputs --------------------------------------------------------------------------------- */
+static uint32_t s_in[2][RING];               /* by player */
+static uint8_t  s_known[2][RING];            /* 1 = real input for that frame */
+static uint32_t s_used[RING];                /* the remote input a frame actually ran with */
+static uint32_t s_in_frame[2][RING];         /* which frame a ring slot holds */
+
+static void in_set(int p, uint32_t f, uint32_t v)
+{
+    s_in[p][f % RING] = v;
+    s_in_frame[p][f % RING] = f;
+    s_known[p][f % RING] = 1;
+}
+
+static int in_has(int p, uint32_t f) { return s_in_frame[p][f % RING] == f && s_known[p][f % RING]; }
+
+/* ---- the pad hook: called by the game's pad poll after the raw entries are filled ----------- */
+void mvc2_net_pad_hook(void)
+{
+    int i;
+    if (s_mode == M_OFF) return;
+    if (!s_have_tmpl && GP(RAW_PADS)[0] == 1) {
+        memcpy(s_tmpl, GP(RAW_PADS), 4);
+        s_have_tmpl = 1;
+        logf_("pad header %02X %02X %02X %02X", s_tmpl[0], s_tmpl[1], s_tmpl[2], s_tmpl[3]);
+    }
+    if (s_capture) {
+        extern void mvc2_net_local_input(uint32_t p0, uint32_t p1);
+        uint32_t p0 = GP(RAW_PADS)[0] == 1 ? G32(RAW_PADS + 8) : 0;
+        uint32_t p1 = GP(RAW_PADS + RAW_STRIDE)[0] == 1 ? G32(RAW_PADS + RAW_STRIDE + 8) : 0;
+        s_capture = 0;
+        mvc2_net_local_input(p0, p1);
+    }
+    for (i = 0; i < RAW_COUNT; i++) {
+        uint8_t *e = GP(RAW_PADS + RAW_STRIDE * (uint32_t)i);
+        memset(e, 0, RAW_STRIDE);
+        if (i < 2 && s_have_tmpl) {
+            memcpy(e, s_tmpl, 4);
+            *(uint32_t *)(e + 4) = s_run_frame;
+            *(uint32_t *)(e + 8) = s_cur_in[i];
+        }
+    }
+}
+
+/* ---- running frames --------------------------------------------------------------------------- */
+static DWORD s_main_tid;
+extern volatile unsigned long xbox_file_watch_tid;   /* runtime patch 0035 */
+extern volatile long xbox_file_watch_ops;
+extern volatile long xbox_file_ops_all;
+extern const wchar_t *xbox_file_watch_stream;
+static uint8_t  s_loaded[RING];                /* a file was opened or read (any thread) while the frame ran */
+static uint32_t s_last_load = 0;               /* last frame that loaded (boot counts as loading) */
+static uint32_t s_loads_seen;
+#define LOAD_QUIET 30                          /* frames without loading before rollback is allowed again */
+#define GAME_MODE 0x005E9184u                  /* the game's main mode: 7 while a match is on */
+#define MODE_MATCH 7u
+static uint8_t  s_safe[RING];                  /* the frame may be predicted and rolled back over */
+
+/* Rollback is limited to matches. Menus, character select and loading run in lockstep: there the game hands work
+ * to its loader thread and to the sound driver, whose state is not part of the rollback state, so a rewound frame
+ * could ask for a load twice or wait for one that has already finished. */
+static int s_menu_rb;                         /* MVC2_NET_MENURB=1: menus may roll back too (not boot, not loading) */
+static int safe_now(uint32_t f)
+{
+    uint32_t m = G32(GAME_MODE);
+    if (f - s_last_load < LOAD_QUIET) return 0;
+    return m == MODE_MATCH || (s_menu_rb && m != 0);
+}
+static int all_safe(uint32_t a, uint32_t b)    /* every frame in [a, b) */
+{
+    for (; a < b; a++) if (!s_safe[a % RING]) return 0;
+    return 1;
+}
+static int   s_draw_resim;                    /* MVC2_NET_DRAWRESIM=1: re-simulated frames are drawn (diagnostic) */
+extern volatile int xbox_nv2a_skip_draws;     /* runtime patch 0034 */
+extern int mvc2_gpu_drain(unsigned ms);       /* recomp_manual.c */
+
+int mvc2_net_fast(void)
+{
+    return s_fast || (s_turbo && GetCurrentThreadId() == s_main_tid);
+}
+
+static double s_drain_ms, s_fast_ms;            /* time spent waiting for the GPU / running re-run frames */
+static uint32_t s_fast_frames;
+static double now_ms(void)
+{
+    static LARGE_INTEGER qf;
+    LARGE_INTEGER t;
+    if (!qf.QuadPart) QueryPerformanceFrequency(&qf);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)qf.QuadPart;
+}
+
+static void run_one(int fast, uint32_t f)
+{
+    double t0 = now_ms();
+    int was = s_fast;
+    long ops;
+    if (!s_main_tid) {
+        s_main_tid = GetCurrentThreadId();
+        xbox_file_watch_tid = s_main_tid;
+        xbox_file_watch_stream = L"\\AFS00.AFS";  /* the music, streamed all through a match: not loading */
+    }
+    ops = xbox_file_ops_all;
+    if (!fast) s_safe[f % RING] = (uint8_t)safe_now(f);
+    if (fast && !s_draw_resim) {
+        if (!xbox_nv2a_skip_draws) { mvc2_gpu_drain(100); xbox_nv2a_skip_draws = 1; s_drain_ms += now_ms() - t0; t0 = now_ms(); }
+    } else
+        xbox_nv2a_skip_draws = 0;
+    s_fast = fast;
+    s_run_frame = f;
+    g_esp -= 4;
+    G32(g_esp) = FRAME_RET;
+    sub_0004A9E0();
+    s_fast = was;
+    if (fast) { s_fast_ms += now_ms() - t0; s_fast_frames++; }
+    s_loaded[f % RING] = xbox_file_ops_all != ops;
+    if (s_loaded[f % RING]) { s_loads_seen++; if (f >= s_last_load) s_last_load = f; }
+}
+
+static void wait_vblank(void)
+{
+    g_esp -= 4;
+    G32(g_esp) = 0;
+    sub_00285ED0();
+}
+
+/* ---- record / play ----------------------------------------------------------------------------- */
+static FILE *s_rec;
+typedef struct { uint32_t frame, in0, in1, pad; uint64_t hash; } RecRow;
+static RecRow s_row;
+static int    s_row_ok, s_play_mismatch;
+
+/* ---- netplay ------------------------------------------------------------------------------------ */
+static SOCKET   s_sock = INVALID_SOCKET;
+static struct sockaddr_in s_peer;
+static int      s_have_peer, s_is_host, s_local_p, s_connected;
+static uint32_t s_remote_confirmed;          /* all remote inputs < this are known */
+static uint32_t s_remote_acked;              /* remote has all our inputs < this */
+static uint32_t s_remote_frame;              /* remote's s_frame when it last sent */
+static int32_t  s_remote_adv;
+static uint32_t s_next_hash = 60;
+static uint32_t s_rollback_from = 0xFFFFFFFFu;
+static uint32_t s_stats_rb, s_stats_rbframes, s_stats_stall, s_desync;
+static uint32_t s_hash_frame[8];
+static uint64_t s_hash_val[8];
+static DWORD    s_last_rx;
+static uint32_t s_local_next;                /* the next frame this PC's input goes to */
+static uint32_t s_local_last_in;
+static uint32_t s_rtt;                       /* round trip, ms, smoothed */
+static uint32_t s_peer_ts;
+static DWORD    s_peer_ts_rx;
+
+#define MAGIC 0x324E564Du                    /* "MVN2" */
+enum { P_HELLO = 1, P_WELCOME, P_INPUT };
+typedef struct {
+    uint32_t magic, type, build, delay;
+    uint8_t  tmpl[4];
+    uint32_t frame;                          /* sender's next frame */
+    uint32_t ack;                            /* sender has all our inputs < ack */
+    uint32_t first, count;                   /* inputs [first, first+count) of the sender's player */
+    uint32_t hash_frame; uint64_t hash;      /* state hash before hash_frame (desync check) */
+    int32_t  adv;                            /* sender's frame minus the last frame it heard from us */
+    uint32_t flags;                          /* game settings both PCs must share (FLAG_*) */
+    uint32_t ts, ts_echo, echo_hold;         /* sender's clock, the peer's last clock it got and how long it held it (ms) */
+    uint32_t in[64];
+} Pkt;
+
+#define FLAG_UNLOCKS 1u                      /* "Unlock everything" (mvc2_unlocks.c) */
+static uint32_t game_flags(void)
+{
+    extern int mvc2_unlocks_active(void);
+    return mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u;
+}
+
+static uint32_t build_id(void)
+{
+    char path[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return 0;
+    return a.nFileSizeLow ^ a.ftLastWriteTime.dwLowDateTime ^ a.ftLastWriteTime.dwHighDateTime;
+}
+
+/* MVC2_NET_SIMLAG=<ms>[:<jitter ms>], MVC2_NET_SIMLOSS=<percent>: a bad connection, for testing on one PC. */
+static int s_simlag, s_simjit, s_simloss;
+typedef struct { DWORD due; Pkt k; } Delayed;
+static Delayed s_dq[256];
+static int s_dq_n;
+static uint32_t s_simrand = 12345;
+static uint32_t simrand(void) { s_simrand = s_simrand * 1103515245u + 12345u; return s_simrand >> 8; }
+static void net_flush(void)
+{
+    int i = 0;
+    DWORD now = GetTickCount();
+    while (i < s_dq_n) {
+        if ((int32_t)(now - s_dq[i].due) >= 0) {
+            sendto(s_sock, (const char *)&s_dq[i].k, (int)sizeof s_dq[i].k, 0, (struct sockaddr *)&s_peer, sizeof s_peer);
+            s_dq[i] = s_dq[--s_dq_n];
+        } else i++;
+    }
+}
+
+/* The state shown after the window title (runtime patch 0036). */
+extern volatile const wchar_t *xbox_fb_title_note;
+static wchar_t s_note[128];
+static void note(const char *fmt, ...)
+{
+    char b[128];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    MultiByteToWideChar(CP_UTF8, 0, b, -1, s_note, 127);
+    xbox_fb_title_note = s_note;
+}
+
+static void net_send(int type)
+{
+    Pkt k;
+    uint32_t last = s_local_next, f;
+    memset(&k, 0, sizeof k);
+    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_delay; k.flags = game_flags();
+    memcpy(k.tmpl, s_tmpl, 4);
+    k.frame = s_frame; k.ack = s_remote_confirmed;
+    k.first = s_remote_acked;
+    if (last > k.first + 64) k.first = last - 64;
+    for (f = k.first; f < last && in_has(s_local_p, f); f++) k.in[f - k.first] = s_in[s_local_p][f % RING];
+    k.count = f - k.first;
+    k.hash_frame = s_hash_frame[0]; k.hash = s_hash_val[0];
+    k.adv = (int32_t)(s_frame - s_remote_frame);
+    k.ts = GetTickCount();
+    k.ts_echo = s_peer_ts;
+    k.echo_hold = s_peer_ts ? k.ts - s_peer_ts_rx : 0;
+    if (!s_have_peer) return;
+    if (s_simloss && (int)(simrand() % 100u) < s_simloss) return;
+    if (s_simlag && s_dq_n < 256) {
+        s_dq[s_dq_n].due = GetTickCount() + (DWORD)s_simlag + (s_simjit ? simrand() % (uint32_t)s_simjit : 0u);
+        s_dq[s_dq_n++].k = k;
+        net_flush();
+        return;
+    }
+    sendto(s_sock, (const char *)&k, (int)sizeof k, 0, (struct sockaddr *)&s_peer, sizeof s_peer);
+}
+
+static void net_poll(void)
+{
+    for (;;) {
+        Pkt k;
+        struct sockaddr_in from;
+        int fl = sizeof from, n = recvfrom(s_sock, (char *)&k, (int)sizeof k, 0, (struct sockaddr *)&from, &fl);
+        uint32_t f, rp = (uint32_t)(1 - s_local_p);
+        if (n != (int)sizeof k || k.magic != MAGIC) break;
+        s_last_rx = GetTickCount();
+        if (k.ts_echo) {
+            uint32_t r = s_last_rx - k.ts_echo - k.echo_hold;
+            if (r < 5000) s_rtt = s_rtt ? (s_rtt * 7 + r) / 8 : r;
+        }
+        if ((int32_t)(k.ts - s_peer_ts) > 0 || !s_peer_ts) { s_peer_ts = k.ts; s_peer_ts_rx = s_last_rx; }
+        if (k.type == P_HELLO && s_is_host) {
+            if (k.build != build_id()) {
+                static int told;
+                if (!told++) { logf_("peer has a different build of the game: refused"); note("Netplay: the other player has a different version of the game"); }
+                continue;
+            }
+            if (k.flags != game_flags()) {
+                static int told;
+                if (!told++) {
+                    logf_("peer has other game settings (flags %X here, %X there): refused", game_flags(), k.flags);
+                    note("Netplay: \"Unlock everything\" must be the same on both PCs");
+                }
+                continue;
+            }
+            s_peer = from; s_have_peer = 1;
+            if (!s_connected) { logf_("peer %s joined", inet_ntoa(from.sin_addr)); note("Netplay: player 1, connected (input delay %d)", s_delay); }
+            s_connected = 1;
+            net_send(P_WELCOME);
+            continue;
+        }
+        if (k.type == P_WELCOME && !s_is_host) {
+            if (!s_connected) {
+                uint32_t g;
+                logf_("connected to host, delay %u", k.delay);
+                note("Netplay: player 2, connected (input delay %u)", k.delay);
+                if (k.delay <= 10 && (int)k.delay != s_delay) {   /* the host's delay: neutral first frames again */
+                    s_delay = (int)k.delay;
+                    for (g = 0; g < 16; g++) s_known[0][g] = s_known[1][g] = 0;
+                    for (g = 0; g < (uint32_t)s_delay; g++) { in_set(0, g, 0); in_set(1, g, 0); }
+                    s_remote_confirmed = (uint32_t)s_delay;
+                    s_local_next = (uint32_t)s_delay;
+                }
+                memcpy(s_tmpl, k.tmpl, 4);
+                s_have_tmpl = 1;
+            }
+            s_connected = 1;
+            continue;
+        }
+        if (k.type != P_INPUT || !s_connected) continue;
+        if (k.frame > s_remote_frame) s_remote_frame = k.frame;
+        s_remote_adv = k.adv;
+        if (k.ack > s_remote_acked) s_remote_acked = k.ack;
+        for (f = k.first; f < k.first + k.count && k.count <= 64; f++) {
+            if (f < s_remote_confirmed || in_has((int)rp, f)) continue;
+            if (f != s_remote_confirmed) break;               /* keep them contiguous */
+            in_set((int)rp, f, k.in[f - k.first]);
+            s_remote_confirmed = f + 1;
+            if (f < s_frame && s_used[f % RING] != k.in[f - k.first] && f < s_rollback_from) s_rollback_from = f;
+        }
+        if (k.hash_frame && k.hash) {
+            extern void mvc2_net_hash_check(uint32_t f, uint64_t h, int remote);
+            mvc2_net_hash_check(k.hash_frame, k.hash, 1);
+        }
+    }
+}
+
+static uint32_t remote_input(uint32_t f)
+{
+    int rp = 1 - s_local_p;
+    if (in_has(rp, f)) return s_in[rp][f % RING];
+    if (s_remote_confirmed && in_has(rp, s_remote_confirmed - 1)) return s_in[rp][(s_remote_confirmed - 1) % RING];
+    return 0;
+}
+
+static void set_frame_inputs(uint32_t f)
+{
+    uint32_t r = remote_input(f), l = in_has(s_local_p, f) ? s_in[s_local_p][f % RING] : 0;
+    s_cur_in[s_local_p] = l;
+    s_cur_in[1 - s_local_p] = r;
+    s_used[f % RING] = r;
+}
+
+/* The local pad of a real frame: player 1 of this PC plays as the netplay player of this PC. */
+/* Test inputs, by frame (not wall clock, so a session follows the same path through the menus whatever the frame
+ * rate): MVC2_NET_FEED=<recording> plays this PC's player from an MVC2_NET_RECORD file, MVC2_NET_FUZZ=<seed> presses
+ * random buttons during matches. */
+static uint32_t *s_feed;
+static uint32_t  s_feed_n;
+static uint32_t  s_fuzz, s_fuzz_in, s_fuzz_until;
+static uint32_t test_input(uint32_t f, uint32_t p0)
+{
+    if (s_feed) p0 = f < s_feed_n ? s_feed[f] : 0;
+    if (s_fuzz && G32(GAME_MODE) == MODE_MATCH) {
+        if (f >= s_fuzz_until) {
+            static const uint32_t pick[] = { 0x1, 0x2, 0x4, 0x8, 0x5, 0x9, 0x6, 0xA, 0 };
+            s_fuzz = s_fuzz * 1103515245u + 12345u;
+            s_fuzz_in = pick[(s_fuzz >> 16) % 9] | ((s_fuzz >> 8) & 0x0F00u);   /* a direction, maybe buttons */
+            s_fuzz_until = f + 3 + (s_fuzz >> 24) % 25;
+        }
+        p0 = s_fuzz_in;
+    }
+    return p0;
+}
+
+static int net_delay_now(void)
+{
+    int d = s_delay;
+    if (!safe_now(s_frame) && s_rtt) {
+        int need = (int)((s_rtt / 2 + 16) / 17) + 1;      /* one way, in frames, and one to spare */
+        if (need > d) d = need > 8 ? 8 : need;
+    }
+    return d;
+}
+
+void mvc2_net_local_input(uint32_t p0, uint32_t p1)
+{
+    uint32_t f;
+    if (s_mode == M_RECORD) { s_cur_in[0] = p0; s_cur_in[1] = p1; return; }
+    if (s_mode == M_SYNCTEST) { in_set(0, s_frame, p0); in_set(1, s_frame, p1); s_cur_in[0] = p0; s_cur_in[1] = p1; return; }
+    if (s_mode != M_NET) return;
+    /* In lockstep (menus, loading) the input goes further ahead, to cover the trip to the other PC: it then arrives
+     * before that frame and the game does not wait. In a match it is s_delay, and rollback covers the rest. The
+     * receiver takes inputs by frame number, so each PC may change its own delay at any frame. */
+    f = s_frame + (uint32_t)net_delay_now();
+    if (s_feed || s_fuzz) p0 = test_input(s_local_next <= f ? f : s_local_next, p0);
+    if (s_local_next <= f) {
+        while (s_local_next < f) { in_set(s_local_p, s_local_next, s_local_last_in); s_local_next++; }   /* delay grew */
+        in_set(s_local_p, f, p0);
+        s_local_next = f + 1;
+        s_local_last_in = p0;
+    } else if (p0 != s_local_last_in) {
+        /* the delay is shrinking: frames already promised keep their input, and a change goes to the next free frame
+         * (an unchanged input is simply dropped, one frame of delay less) */
+        in_set(s_local_p, s_local_next, p0);
+        s_local_next++;
+        s_local_last_in = p0;
+    }
+    if (in_has(s_local_p, s_frame)) s_cur_in[s_local_p] = s_in[s_local_p][s_frame % RING];
+    (void)p1;
+}
+
+static uint32_t s_rhash_frame[8];
+static uint64_t s_rhash_val[8];
+static uint32_t s_hash_checked;
+
+/* A state hash from this side (remote 0) or the peer (1): compare with the other side's recent ones. */
+/* The states that were hashed last, kept so a difference can be written out (netplay_desync_<frame>.bin, the same
+ * layout as MVC2_NET_DUMP: compare the files of the two PCs with a byte diff). */
+static uint8_t *s_hcopy[4];
+static uint32_t s_hcopy_frame[4];
+static int      s_hcopy_i;
+static void hcopy_keep(uint32_t f)
+{
+    int slot = (int)(f % (uint32_t)NSLOTS);
+    if (!s_hcopy[s_hcopy_i]) s_hcopy[s_hcopy_i] = (uint8_t *)malloc(s_state_size);
+    if (!s_hcopy[s_hcopy_i]) return;
+    memcpy(s_hcopy[s_hcopy_i], s_states[slot], s_state_size);
+    s_hcopy_frame[s_hcopy_i] = f;
+    s_hcopy_i = (s_hcopy_i + 1) % 4;
+}
+static void hcopy_write(uint32_t f)
+{
+    extern const char *mvc2_data_dir(void);
+    char path[MAX_PATH];
+    int i, k;
+    FILE *o;
+    for (i = 0; i < 4 && !(s_hcopy[i] && s_hcopy_frame[i] == f); i++) {}
+    if (i == 4) return;
+    snprintf(path, sizeof path, "%s\\netplay_desync_%06u.bin", mvc2_data_dir(), f);
+    if (!(o = fopen(path, "wb"))) return;
+    {
+        const uint8_t *q = s_hcopy[i];
+        for (k = 0; k < s_nranges; k++) {
+            uint32_t n = s_ranges[k].hi - s_ranges[k].lo;
+            fwrite(&s_ranges[k], sizeof s_ranges[k], 1, o);
+            fwrite(q, 1, n, o);
+            q += n;
+        }
+    }
+    fclose(o);
+    logf_("  this PC's state before frame %u: %s", f, path);
+}
+
+static uint32_t s_cmp_last_frame, s_cmp_last_bad, s_cmp_prev_bad, s_diffs;
+
+void mvc2_net_hash_check(uint32_t f, uint64_t h, int remote)
+{
+    uint32_t *of = remote ? s_hash_frame : s_rhash_frame;
+    uint64_t *ov = remote ? s_hash_val : s_rhash_val;
+    int i;
+    if (remote) {
+        if (s_rhash_frame[0] == f) return;
+        memmove(s_rhash_frame + 1, s_rhash_frame, sizeof s_rhash_frame[0] * 7);
+        memmove(s_rhash_val + 1, s_rhash_val, sizeof s_rhash_val[0] * 7);
+        s_rhash_frame[0] = f; s_rhash_val[0] = h;
+    }
+    for (i = 0; i < 8; i++) {
+        if (of[i] != f || !ov[i]) continue;
+        if (f > s_cmp_last_frame) {
+            s_cmp_prev_bad = s_cmp_last_bad;
+            s_cmp_last_frame = f;
+            s_cmp_last_bad = ov[i] != h;
+        }
+        if (ov[i] != h) {
+            /* One check that differs can be a load in flight (the PCs finish it at different times); a desync is two
+             * checks in a row. */
+            if (s_diffs++ < 20) {
+                logf_("state before frame %u differs (this PC %016llX, peer %016llX)", f,
+                      (unsigned long long)(remote ? ov[i] : h), (unsigned long long)(remote ? h : ov[i]));
+                hcopy_write(f);
+            }
+            if (!s_desync && s_cmp_last_bad && s_cmp_prev_bad) {
+                s_desync = f;
+                note("Netplay: out of sync at frame %u (see netplay.log)", f);
+                logf_("DESYNC: the states differ at two checks in a row, the last before frame %u", f);
+            }
+        } else if (f > s_hash_checked) {
+            s_hash_checked = f;
+            if (f % 600 == 0) logf_("state before frame %u matches the peer", f);
+        }
+    }
+}
+
+static void hash_note(uint32_t f, uint64_t h)
+{
+    memmove(s_hash_frame + 1, s_hash_frame, sizeof s_hash_frame[0] * 7);
+    memmove(s_hash_val + 1, s_hash_val, sizeof s_hash_val[0] * 7);
+    s_hash_frame[0] = f;
+    s_hash_val[0] = h;
+    mvc2_net_hash_check(f, h, 0);
+}
+
+static void net_frame(void)
+{
+    uint32_t f;
+    DWORD t0;
+    net_flush();
+    net_poll();
+    if (!s_connected) {                       /* waiting for the other player: the game does not advance */
+        static DWORD last;
+        if (!s_is_host && GetTickCount() - last > 250) { last = GetTickCount(); net_send(P_HELLO); }
+        wait_vblank();
+        return;
+    }
+    /* The other player is gone: the game goes on offline, with this PC's pads as they are. */
+    if (s_last_rx && GetTickCount() - s_last_rx > 15000) {
+        logf_("no packets from the peer for 15 s at frame %u: netplay ended, playing offline", s_frame);
+        note("Netplay: connection lost, playing offline");
+        s_mode = M_OFF;
+        run_one(0, s_frame);
+        return;
+    }
+    /* Too far ahead of the peer: hold this frame. Also slow down a little when ahead on average. */
+    if (s_frame >= s_remote_confirmed + (uint32_t)s_maxrb ||
+        ((int32_t)(s_frame - s_remote_frame) - s_remote_adv >= 2 && (s_frame % 6) == 0)) {
+        s_stats_stall++;
+        net_send(P_INPUT);
+        wait_vblank();
+        return;
+    }
+    /* Around loading the game runs in lockstep: a frame waits for the peer's real input instead of a prediction. */
+    if (!safe_now(s_frame) && !in_has(1 - s_local_p, s_frame) && s_rollback_from >= s_frame) {
+        s_stats_stall++;
+        net_send(P_INPUT);
+        wait_vblank();
+        return;
+    }
+    t0 = GetTickCount();
+    if (s_rollback_from < s_frame) {
+        uint32_t from = s_rollback_from;
+        if (s_frame - from > (uint32_t)s_maxrb || !state_load(from)) {
+            logf_("cannot roll back to frame %u from %u", from, s_frame);
+        } else {
+            static uint32_t across;
+            if (loads_between(from, s_frame) && across++ < 20)
+                logf_("rollback from %u to %u crosses a frame that loaded a file", s_frame, from);
+            s_stats_rb++;
+            s_stats_rbframes += s_frame - from;
+            for (f = from; f < s_frame; f++) {
+                if (f != from) state_save(f);
+                set_frame_inputs(f);
+                run_one(1, f);
+            }
+        }
+    }
+    s_rollback_from = 0xFFFFFFFFu;
+    /* Desync check: the state before a frame whose earlier inputs are all known on both sides. */
+    while (s_remote_confirmed >= s_next_hash && s_frame > s_next_hash) {
+        f = s_next_hash;
+        s_next_hash += 60;
+        if (s_frame - f < (uint32_t)NSLOTS) {
+            uint64_t h = state_hash(f);
+            if (h) { hcopy_keep(f); hash_note(f, h); }
+        }
+    }
+    state_save(s_frame);
+    {
+        static DWORD last_note;
+        if (GetTickCount() - last_note > 2000 && !s_desync) {
+            last_note = GetTickCount();
+            note("Netplay: player %d, ping %u ms, delay %d", s_local_p + 1, s_rtt, net_delay_now());
+        }
+    }
+    s_capture = 1;
+    set_frame_inputs(s_frame);                /* local input of this frame was captured s_delay frames ago */
+    run_one(0, s_frame);
+    s_capture = 0;
+    s_frame++;
+    if (s_frame > s_delay && in_has(1 - s_local_p, s_frame - 1) && s_used[(s_frame - 1) % RING] == s_in[1 - s_local_p][(s_frame - 1) % RING])
+        dump_state(s_frame - 1);            /* only frames that ran with the real remote input */
+    net_send(P_INPUT);
+    if (s_frame % 600 == 0)
+        logf_("frame %u: remote confirmed %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms", s_frame,
+              s_remote_confirmed, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0);
+}
+
+static uint32_t s_st_checked, s_st_skipped, s_st_bad, s_st_badnp;
+static double   s_st_ms_sum, s_st_ms_max;  /* time to load and re-run the n frames */
+static int loads_between(uint32_t a, uint32_t b)   /* any loading frame in [a, b) */
+{
+    for (; a < b; a++) if (s_loaded[a % RING]) return 1;
+    return 0;
+}
+
+static void synctest_frame(void)
+{
+    uint32_t n = (uint32_t)s_synctest_n, f, target;
+    state_save(s_frame);
+    s_capture = 1;
+    run_one(0, s_frame);                       /* the pad hook records this frame's inputs */
+    s_capture = 0;
+    s_frame++;
+    if (s_frame <= n + 1) return;
+    /* Remember the state the frame produced, go back n frames, run them again, compare. */
+    state_save(s_frame);
+    target = s_frame;
+    if (!all_safe(target - n, target) || loads_between(target - n, target)) {
+        s_st_skipped++;
+        if (s_frame % 600 == 0)
+            logf_("synctest frame %u: checked %u, skipped %u (not in a match or loading), mismatches %u exact / %u ignoring pointers",
+                  s_frame, s_st_checked, s_st_skipped, s_st_bad, s_st_badnp);
+        return;
+    }
+    s_st_checked++;
+    {
+        uint64_t want = state_hash(target);
+        uint8_t *keep = s_states[target % (uint32_t)NSLOTS];
+        static uint8_t *copy;
+        if (!copy) copy = (uint8_t *)VirtualAlloc(NULL, s_state_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        memcpy(copy, keep, s_state_size);
+        LARGE_INTEGER t0, t1, qf;
+        double ms;
+        QueryPerformanceCounter(&t0);
+        if (!state_load(target - n)) { logf_("synctest: no state for frame %u", target - n); return; }
+        for (f = target - n; f < target; f++) {
+            s_cur_in[0] = s_in[0][f % RING];
+            s_cur_in[1] = s_in[1][f % RING];
+            if (f != target - n) state_save(f);
+            run_one(1, f);
+        }
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&qf);
+        ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+        s_st_ms_sum += ms;
+        if (ms > s_st_ms_max) s_st_ms_max = ms;
+        if (!state_equal_live(copy) || rng_get() != s_rng[target % (uint32_t)NSLOTS]) {
+            if (rng_get() != s_rng[target % (uint32_t)NSLOTS])
+                logf_("  rand seed differs: was %08X now %08X", s_rng[target % (uint32_t)NSLOTS], rng_get());
+            static int reported;
+            uint64_t h1 = hash_live_np(), h2 = hash_packed_np(copy) ^ s_rng[target % (uint32_t)NSLOTS];
+            s_st_bad++;
+            if (h1 != h2) s_st_badnp++;
+            if (reported++ < 12 || (h1 != h2 && reported < 40)) {
+                logf_("SYNCTEST mismatch after re-running frames %u..%u (game frame counter %u)", target - n, target - 1,
+                      G32(GAME_FRAMES));
+                state_diff_live(target, copy);
+            }
+        }
+        (void)want;
+        state_save(target);
+    }
+    if (s_frame % 600 == 0) {
+        logf_("synctest frame %u: checked %u, skipped %u (not in a match or loading), mismatches %u exact / %u ignoring pointers",
+              s_frame, s_st_checked, s_st_skipped, s_st_bad, s_st_badnp);
+        if (s_st_checked)
+            logf_("  rollback of %u frames: %.2f ms on average, %.2f ms at most; per rollback %.2f ms GPU drain, "
+                  "%.2f ms per re-run frame", n, s_st_ms_sum / s_st_checked, s_st_ms_max, s_drain_ms / s_st_checked,
+                  s_fast_frames ? s_fast_ms / s_fast_frames : 0.0);
+    }
+}
+
+/* MVC2_NET_DUMP=<dir>, MVC2_NET_DUMP_EVERY=<n>: the live state after every n-th frame, for comparing two runs. */
+static const char *s_dump_dir;
+static uint32_t    s_dump_every = 600;
+static void dump_state(uint32_t f)
+{
+    char path[MAX_PATH];
+    FILE *o;
+    int i;
+    if (!s_dump_dir || f % s_dump_every) return;
+    snprintf(path, sizeof path, "%s\\state_%06u.bin", s_dump_dir, f);
+    if ((o = fopen(path, "wb")) == NULL) return;
+    for (i = 0; i < s_nranges; i++) {
+        fwrite(&s_ranges[i], sizeof s_ranges[i], 1, o);
+        fwrite(GP(s_ranges[i].lo), 1, s_ranges[i].hi - s_ranges[i].lo, o);
+    }
+    fclose(o);
+}
+
+/* Replaces the main loop's call of the frame function. */
+void mvc2_net_run_frame(void)
+{
+    switch (s_mode) {
+    case M_OFF:
+        run_one(0, s_frame);
+        return;
+    case M_RECORD:
+        s_capture = 1;
+        run_one(0, s_frame);
+        s_capture = 0;
+        s_row.frame = s_frame; s_row.in0 = s_cur_in[0]; s_row.in1 = s_cur_in[1]; s_row.hash = hash_live_np();
+        dump_state(s_frame);
+        fwrite(&s_row, sizeof s_row, 1, s_rec);
+        if (s_frame % 60 == 0) fflush(s_rec);
+        s_frame++;
+        return;
+    case M_PLAY:
+        if (s_row_ok) {
+            s_cur_in[0] = s_row.in0; s_cur_in[1] = s_row.in1;
+            run_one(0, s_frame);
+            dump_state(s_frame);
+            {
+                uint64_t h = hash_live_np();
+                if (h != s_row.hash && !s_play_mismatch++)
+                    logf_("PLAY: first state mismatch after frame %u (game frame counter %u)", s_frame, G32(GAME_FRAMES));
+                if (s_frame % 600 == 0) logf_("play frame %u, mismatching frames so far %d", s_frame, s_play_mismatch);
+            }
+            s_frame++;
+            s_row_ok = fread(&s_row, sizeof s_row, 1, s_rec) == 1;
+            if (!s_row_ok) logf_("PLAY: end of recording at frame %u, %d mismatching frames", s_frame, s_play_mismatch);
+        } else {
+            s_cur_in[0] = s_cur_in[1] = 0;
+            run_one(0, s_frame);
+        }
+        return;
+    case M_SYNCTEST:
+        synctest_frame();
+        return;
+    case M_NET:
+        net_frame();
+        return;
+    }
+}
+
+/* Command line, for players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback. Each sets the
+ * MVC2_NET* variable it stands for (an explicit variable wins). */
+static void net_args(void)
+{
+    int i;
+    char buf[300];
+    for (i = 1; i < __argc; i++) {
+        const char *a = __argv[i], *n = i + 1 < __argc ? __argv[i + 1] : NULL;
+        if (!_stricmp(a, "--host")) {
+            snprintf(buf, sizeof buf, "host:%s", n && isdigit((unsigned char)n[0]) ? n : "7000");
+            if (n && isdigit((unsigned char)n[0])) i++;
+            if (!getenv("MVC2_NET")) _putenv_s("MVC2_NET", buf);
+        } else if (!_stricmp(a, "--join") && n) {
+            snprintf(buf, sizeof buf, "join:%s%s", n, strchr(n, ':') ? "" : ":7000");
+            i++;
+            if (!getenv("MVC2_NET")) _putenv_s("MVC2_NET", buf);
+        } else if (!_stricmp(a, "--delay") && n) {
+            i++;
+            if (!getenv("MVC2_NET_DELAY")) _putenv_s("MVC2_NET_DELAY", n);
+        } else if (!_stricmp(a, "--menu-rollback")) {
+            if (!getenv("MVC2_NET_MENURB")) _putenv_s("MVC2_NET_MENURB", "1");
+        }
+    }
+}
+
+void mvc2_net_init(void)
+{
+    const char *v;
+    char path[MAX_PATH];
+    extern const char *mvc2_data_dir(void);
+    net_args();
+    if ((v = getenv("MVC2_NET_DELAY")) != NULL) s_delay = atoi(v);
+    if ((v = getenv("MVC2_NET_MAXRB")) != NULL) s_maxrb = atoi(v);
+    if (s_delay < 0) s_delay = 0;
+    if (s_delay > 10) s_delay = 10;
+    if (s_maxrb < 1) s_maxrb = 1;
+    if (s_maxrb > MAX_RB) s_maxrb = MAX_RB;
+    s_turbo = getenv("MVC2_NET_TURBO") != NULL;
+    s_menu_rb = getenv("MVC2_NET_MENURB") != NULL;
+    if ((v = getenv("MVC2_NET_FUZZ")) != NULL) s_fuzz = (uint32_t)atoi(v) | 1u;
+    if ((v = getenv("MVC2_NET_FEED")) != NULL) {
+        FILE *fi = fopen(v, "rb");
+        RecRow r;
+        if (fi) {
+            s_feed = (uint32_t *)calloc(1u << 20, sizeof *s_feed);
+            while (s_feed && fread(&r, sizeof r, 1, fi) == 1 && r.frame < (1u << 20)) {
+                s_feed[r.frame] = getenv("MVC2_NET") && !strncmp(getenv("MVC2_NET"), "join", 4) ? r.in1 : r.in0;
+                if (r.frame + 1 > s_feed_n) s_feed_n = r.frame + 1;
+            }
+            fclose(fi);
+        }
+    }
+    if ((v = getenv("MVC2_NET_SIMLAG")) != NULL) { s_simlag = atoi(v); if (strchr(v, ':')) s_simjit = atoi(strchr(v, ':') + 1); }
+    if ((v = getenv("MVC2_NET_SIMLOSS")) != NULL) s_simloss = atoi(v);
+    s_draw_resim = getenv("MVC2_NET_DRAWRESIM") != NULL;
+    s_dump_dir = getenv("MVC2_NET_DUMP");
+    if ((v = getenv("MVC2_NET_DUMP_EVERY")) != NULL && atoi(v) > 0) s_dump_every = (uint32_t)atoi(v);
+    if (s_dump_dir) {                         /* the folder and any missing parents */
+        char d[MAX_PATH], *q;
+        snprintf(d, sizeof d, "%s", s_dump_dir);
+        for (q = d + 3; *q; q++) if (*q == '\\' || *q == '/') { char c = *q; *q = 0; CreateDirectoryA(d, NULL); *q = c; }
+        CreateDirectoryA(d, NULL);
+    }
+    if ((v = getenv("MVC2_NET_RECORD")) != NULL) {
+        s_mode = M_RECORD;
+        s_rec = fopen(v, "wb");
+        if (!s_rec) { fprintf(stderr, "[NET] cannot write %s\n", v); s_mode = M_OFF; }
+    } else if ((v = getenv("MVC2_NET_PLAY")) != NULL) {
+        s_mode = M_PLAY;
+        s_rec = fopen(v, "rb");
+        if (!s_rec) { fprintf(stderr, "[NET] cannot read %s\n", v); s_mode = M_OFF; }
+        else s_row_ok = fread(&s_row, sizeof s_row, 1, s_rec) == 1;
+    } else if ((v = getenv("MVC2_NET_SYNCTEST")) != NULL) {
+        s_mode = M_SYNCTEST;
+        s_synctest_n = atoi(v);
+        if (s_synctest_n < 1) s_synctest_n = 1;
+        if (s_synctest_n > MAX_RB) s_synctest_n = MAX_RB;
+        if (s_maxrb < s_synctest_n) s_maxrb = s_synctest_n;
+    } else if ((v = getenv("MVC2_NET")) != NULL) {
+        WSADATA w;
+        u_long nb = 1;
+        struct sockaddr_in me;
+        unsigned port = 7000;
+        char host[256] = "";
+        if (!strncmp(v, "host", 4)) { s_is_host = 1; s_local_p = 0; if (v[4] == ':') port = (unsigned)atoi(v + 5); }
+        else if (!strncmp(v, "join:", 5)) {
+            const char *c = strrchr(v + 5, ':');
+            s_is_host = 0; s_local_p = 1;
+            if (c) { size_t n = (size_t)(c - (v + 5)); if (n >= sizeof host) n = sizeof host - 1; memcpy(host, v + 5, n); port = (unsigned)atoi(c + 1); }
+            else snprintf(host, sizeof host, "%s", v + 5);
+        } else { fprintf(stderr, "[NET] MVC2_NET must be host[:port] or join:<address>:<port>\n"); return; }
+        WSAStartup(MAKEWORD(2, 2), &w);
+        s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        ioctlsocket(s_sock, FIONBIO, &nb);
+        memset(&me, 0, sizeof me);
+        me.sin_family = AF_INET;
+        me.sin_port = htons((u_short)(s_is_host ? port : 0));
+        if (bind(s_sock, (struct sockaddr *)&me, sizeof me)) { fprintf(stderr, "[NET] cannot use UDP port %u\n", port); return; }
+        if (!s_is_host) {
+            struct addrinfo hints, *res = NULL;
+            char ps[16];
+            memset(&hints, 0, sizeof hints);
+            hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+            snprintf(ps, sizeof ps, "%u", port);
+            if (getaddrinfo(host, ps, &hints, &res) || !res) { fprintf(stderr, "[NET] cannot resolve %s\n", host); return; }
+            memcpy(&s_peer, res->ai_addr, sizeof s_peer);
+            freeaddrinfo(res);
+            s_have_peer = 1;
+        }
+        s_mode = M_NET;
+        /* Both PCs start from the same, empty save: options and progress come from the save, and a difference would put
+         * the two games out of step from the first menu. The player's own save is not touched. */
+        {
+            char sd[MAX_PATH + 2];
+            SHFILEOPSTRUCTA op;
+            memset(sd, 0, sizeof sd);
+            snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
+            memset(&op, 0, sizeof op);
+            op.wFunc = FO_DELETE; op.pFrom = sd; op.fFlags = FOF_NO_UI;
+            if (GetFileAttributesA(sd) != INVALID_FILE_ATTRIBUTES) SHFileOperationA(&op);
+            CreateDirectoryA(sd, NULL);
+            _putenv_s("RECOMP_SAVE_DIR", sd);
+        }
+        if (s_is_host) note("Netplay: waiting for player 2 (UDP port %u)", port);
+        else note("Netplay: connecting to %s:%u", host, port);
+        /* The first s_delay frames of each player are neutral. */
+        {
+            uint32_t f;
+            for (f = 0; f < (uint32_t)s_delay; f++) { in_set(0, f, 0); in_set(1, f, 0); }
+        }
+        s_remote_confirmed = (uint32_t)s_delay;
+        s_local_next = (uint32_t)s_delay;
+    }
+    if (s_mode == M_OFF) return;
+    snprintf(path, sizeof path, "%s\\netplay.log", mvc2_data_dir());
+    s_log = fopen(path, "w");
+    if (s_mode == M_SYNCTEST || s_mode == M_NET) state_init();
+    else {
+        state_init();                          /* the record/play hash covers the same ranges */
+    }
+    logf_("mode %d, delay %d, rollback window %d%s", s_mode, s_delay, s_maxrb, s_turbo ? ", turbo" : "");
+}

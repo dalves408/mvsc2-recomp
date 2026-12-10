@@ -1,0 +1,45 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -788,6 +788,12 @@
+ 
+ static const Nv2aBackend *s_backend;
+ 
++/* Set by a title's netplay while it re-simulates frames after a rollback: every method is still decoded, so the
++ * GPU state the title builds up stays right, but nothing is rasterised, cleared or shown. A title clears it again
++ * before the frame it shows; segments of re-simulated frames that the executor reaches after that are drawn as
++ * usual, which costs time but changes nothing on screen. */
++volatile int xbox_nv2a_skip_draws;
++
+ void nv2a_backend_register(const Nv2aBackend *backend)
+ {
+     s_backend = backend;
+@@ -947,6 +953,8 @@
+ 
+     /* A back end clears colour and/or depth/stencil itself (flags are the
+      * CLEAR_SURFACE bits: Z 0x1, stencil 0x2, colour 0xF0). */
++    if (xbox_nv2a_skip_draws)
++        return;
+     if (s_backend && s_backend->clear) {
+         Nv2aSurface surf;
+         Nv2aRenderState rs;
+@@ -3325,6 +3333,7 @@
+     uint32_t i;
+ 
+     if (!s_gpu.prim || !s_gpu.idx_count) { g_dbg_dpn++; return; }
++    if (xbox_nv2a_skip_draws) return;
+     g_dbg_dp++;
+     s_gpu.draws++;
+     {   /* Was unconditional: ~7,500 lines per 170 s fight run, the bulk of all stderr. */
+@@ -4254,9 +4263,9 @@
+             uint32_t shown = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
+             g_nv2a_flip_va = shown ? dma_resolve(shown) : 0;
+         }
+-        if (s_backend && s_backend->flip)
++        if (s_backend && s_backend->flip && !xbox_nv2a_skip_draws)
+             s_backend->flip();
+-        if (s_gpu.pitch) {
++        if (s_gpu.pitch && !xbox_nv2a_skip_draws) {
+             extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
+             uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
+                                                : s_gpu.color_offset;
