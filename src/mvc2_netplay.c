@@ -14,7 +14,9 @@
  * Runtime patches: 0034 (xbox_nv2a_skip_draws: the GPU skips drawing), 0035 (file operations counted: loading),
  * 0036 (xbox_fb_title_note: the netplay state after the window title).
  *
- * Players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback on the command line (net_args).
+ * Players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback on the command line (net_args);
+ * config.exe's Netplay page and the game's F1 menu start the game with them. The input delay's default is settings.ini
+ * [netplay] delay (2); the F1 menu changes it during a session too (mvc2_net_set_delay).
  * Modes, from the environment (MVC2_NET_*), all off by default:
  *   MVC2_NET_RECORD=<file>    inputs of pads 1 and 2 by frame, plus a state hash per frame
  *   MVC2_NET_PLAY=<file>      play those inputs back and compare the hashes: the determinism test
@@ -619,6 +621,7 @@ static void net_flush(void)
 /* The state shown after the window title (runtime patch 0036). */
 extern volatile const wchar_t *xbox_fb_title_note;
 static wchar_t s_note[128];
+static char s_note_a[128];                   /* the same, for the F1 menu (mvc2_net_status) */
 static void note(const char *fmt, ...)
 {
     char b[128];
@@ -626,8 +629,28 @@ static void note(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
+    memcpy(s_note_a, b, sizeof s_note_a);
     MultiByteToWideChar(CP_UTF8, 0, b, -1, s_note, 127);
     xbox_fb_title_note = s_note;
+}
+
+/* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
+int mvc2_net_session(void) { return s_mode == M_NET; }
+void mvc2_net_status(char *out, size_t n)
+{
+    const char *s = s_note_a;
+    if (!strncmp(s, "Netplay: ", 9)) s += 9;
+    snprintf(out, n, "%s", s);
+}
+int  mvc2_net_delay(void) { return s_delay; }
+/* The input delay in a match, changed in the F1 menu during a session: the code that takes the local input
+ * (mvc2_net_local_input) already lets each PC change its own delay at any frame. */
+void mvc2_net_set_delay(int d)
+{
+    if (d < 0) d = 0;
+    if (d > 8) d = 8;
+    if (d != s_delay) logf_("input delay %d -> %d (F1 menu) at frame %u", s_delay, d, s_frame);
+    s_delay = d;
 }
 
 static void net_send(int type)
@@ -1154,6 +1177,11 @@ void mvc2_net_init(void)
     char path[MAX_PATH];
     extern const char *mvc2_data_dir(void);
     net_args();
+    {   /* the player's choice in config.exe or the F1 menu, [netplay] delay; --delay wins */
+        char ini[MAX_PATH];
+        snprintf(ini, sizeof ini, "%s\\settings.ini", mvc2_data_dir());
+        s_delay = (int)GetPrivateProfileIntA("netplay", "delay", 2, ini);
+    }
     if ((v = getenv("MVC2_NET_DELAY")) != NULL) s_delay = atoi(v);
     if ((v = getenv("MVC2_NET_MAXRB")) != NULL) s_maxrb = atoi(v);
     if (s_delay < 0) s_delay = 0;

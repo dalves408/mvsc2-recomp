@@ -9,6 +9,11 @@
  * Choices are saved at once in data\settings.ini beside the game (mvc2_paths.c), [display]. Render scale and hi-res textures
  * apply when the game resumes; the others at once.
  *
+ * Netplay (mvc2_netplay.c): during a session the menus do not pause the game, which the other PC could not follow; the
+ * game runs on under them and this PC's player stands still (its pad and keys read neutral). The Netplay line shows the
+ * session's state; outside one it restarts the game as host, or joined to the address saved in config.exe ([netplay]
+ * address, port). Input delay ([netplay] delay) applies at once during a session, else when one starts.
+ *
  * Hi-res textures without the pack installed: Enter or A downloads and installs it in the background
  * (installer/texture_job.c) and the row shows how far it is; the game uses it from the next stage or menu.
  *
@@ -21,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wctype.h>
+#include <shellapi.h>
 #include "video/gpu_present.h"
 #include "mvc2_ui.h"
 #include "texture_job.h"
@@ -49,8 +56,13 @@ extern const char *mvc2_border_name(int i);
 extern void mvc2_border_select(int i), mvc2_border_rescan(void);
 /* Controller 1 as the game reads it (SDL3, toolkit patch 0024), before mapping: XINPUT_STATE layout, so any pad works. */
 extern DWORD xbox_InputHostState(DWORD port, void *state);
+extern int  mvc2_net_session(void), mvc2_net_delay(void);
+extern void mvc2_net_status(char *out, size_t n);
+extern void mvc2_net_set_delay(int d);
 
 static volatile int s_active;
+static volatile int s_paused;                       /* the open menu holds the game (not during a netplay session) */
+static int s_net_pick, s_net_armed;                 /* Netplay line outside a session: 0 off, 1 host, 2 join */
 static int s_settings, s_sel, s_armed, s_quit_yes;
 static HWND s_win;
 static int s_cw, s_ch, s_ox, s_oy;
@@ -84,12 +96,28 @@ static void cfg_put(const char *key, int v)
     WritePrivateProfileStringA("display", key, val, path);
 }
 
+static int net_get(const char *key, int def)
+{
+    char path[MAX_PATH];
+    cfg_path(path, sizeof path);
+    return (int)GetPrivateProfileIntA("netplay", key, def, path);
+}
+
+static void net_addr(char *out, size_t n)
+{
+    char path[MAX_PATH];
+    cfg_path(path, sizeof path);
+    GetPrivateProfileStringA("netplay", "address", "", out, (DWORD)n, path);
+}
+
 /* ---- the menu's lines ---------------------------------------------------- */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_CLOSE, IT_QUIT, SET_ITEMS };
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK,
+       IT_NETPLAY, IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Close menu", "Quit game" };
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything",
+    "Netplay", "Input delay (netplay)", "Close menu", "Quit game" };
 static const char *const SET_RES[3] = { "Original", "Medium", "High" };
 static const char *const SET_OFFON[2] = { "Off", "On" };
 static const char *const SET_SPRITE[4] = { "Off", "xBR", "OmniScale", "ScaleFX" };
@@ -105,6 +133,13 @@ static int set_count(int i)
     case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_RUMBLE: case IT_UNLOCK: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
+    case IT_DELAY: return 9;                                            /* 0-8 frames */
+    case IT_NETPLAY: {
+        char a[2];
+        if (mvc2_net_session()) return 0;                               /* shows the session's state */
+        net_addr(a, sizeof a);
+        return a[0] ? 3 : 2;                                            /* Join needs an address from config.exe */
+    }
     }
     return 0;
 }
@@ -124,6 +159,8 @@ static int set_get(int i)
     case IT_RUMBLE: return mvc2_rumble_strong_setting();
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
+    case IT_DELAY: return mvc2_net_session() ? mvc2_net_delay() : net_get("delay", 2);
+    case IT_NETPLAY: return s_net_pick;
     }
     return 0;
 }
@@ -151,6 +188,32 @@ static const char *set_text(int i)
     case IT_BORDER: return s_stretch ? "Stretch image is on" : mvc2_border_name(v - 1);
     /* Applied when the game starts: say so until it has been restarted. */
     case IT_UNLOCK: return v == mvc2_unlocks_active() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
+    case IT_DELAY: {
+        static char t[32];
+        if (v) snprintf(t, sizeof t, "%d frame%s (%d ms)", v, v == 1 ? "" : "s", (v * 1000 + 30) / 60);
+        else snprintf(t, sizeof t, "None");
+        return t;
+    }
+    case IT_NETPLAY: {
+        static char t[96];
+        if (mvc2_net_session()) {                   /* the title's note, short: "Player 2, ping 104 ms" */
+            char *c;
+            mvc2_net_status(t, sizeof t);
+            if ((c = strstr(t, ", delay")) != NULL) *c = 0;
+            if ((c = strstr(t, " (")) != NULL) *c = 0;
+            if (t[0] >= 'a' && t[0] <= 'z') t[0] = (char)(t[0] - 32);
+            return t;
+        }
+        if (v == 0) return "Off";
+        if (s_net_armed) return v == 1 ? "Enter again to host" : "Enter again to join";
+        if (v == 1) snprintf(t, sizeof t, "Host (port %d)", net_get("port", 7000));
+        else {
+            char a[64];
+            net_addr(a, sizeof a);
+            snprintf(t, sizeof t, "Join %s", a);
+        }
+        return t;
+    }
     }
     return "";
 }
@@ -170,6 +233,15 @@ static void set_put(int i, int v)
     case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
+    case IT_DELAY: {
+        char path[MAX_PATH], val[16];
+        cfg_path(path, sizeof path);
+        snprintf(val, sizeof val, "%d", v);
+        WritePrivateProfileStringA("netplay", "delay", val, path);
+        if (mvc2_net_session()) mvc2_net_set_delay(v);
+        break;
+    }
+    case IT_NETPLAY: s_net_pick = v; s_net_armed = 0; break;
     }
     mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
 }
@@ -241,6 +313,7 @@ static void canvas_end(Canvas *c, int dx, int dy, int dw, int dh)
 #define SET_BASE_W 790                   /* 600 of settings, the art column to their right */
 #define SET_CONTENT_W 600
 #define SET_BASE_H 636
+#define ROW_PITCH 31                     /* a settings line and the gap under it */
 #define QUIT_BASE_W 640
 #define QUIT_CONTENT_W 470
 #define QUIT_BASE_H 236
@@ -270,7 +343,8 @@ static float fit_scale(const Canvas *c, int bw, int bh)
 static int row_disabled(int i)
 {
     return ((i == IT_SMOOTH || i == IT_SHARPEN) && !s_sprite)
-        || (i == IT_BORDER && s_stretch);
+        || (i == IT_BORDER && s_stretch)
+        || (i == IT_NETPLAY && mvc2_net_session());     /* shows the session's state, nothing to change */
 }
 
 static void draw_settings(void)
@@ -295,13 +369,13 @@ static void draw_settings(void)
     x0 = dx + ui_px(&f, 26); x1 = dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 26);
     for (i = 0; i < IT_CLOSE; i++) {
         char val[64];
-        int y = dy + ui_px(&f, 98) + i * ui_px(&f, 35);
-        SetRect(&row, x0, y, x1, y + ui_px(&f, 30));
-        snprintf(val, sizeof val, "%s", set_count(i) || row_disabled(i) || i == IT_HIRES ? set_text(i) : "");
+        int y = dy + ui_px(&f, 98) + i * ui_px(&f, ROW_PITCH);
+        SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
+        snprintf(val, sizeof val, "%s", set_text(i));
         ui_option_row(c.mdc, &f, &row, SET_LABEL[i], val, i == s_sel, 0, row_disabled(i), NULL, NULL);
     }
     {
-        int y = dy + ui_px(&f, 98) + IT_CLOSE * ui_px(&f, 35) + ui_px(&f, 8), bw = (x1 - x0 - ui_px(&f, 12)) / 2;
+        int y = dy + ui_px(&f, 98) + IT_CLOSE * ui_px(&f, ROW_PITCH) + ui_px(&f, 8), bw = (x1 - x0 - ui_px(&f, 12)) / 2;
         SetRect(&b0, x0, y, x0 + bw, y + ui_px(&f, 38));
         SetRect(&b1, x1 - bw, y, x1, y + ui_px(&f, 38));
         ui_button(c.mdc, &f, &b0, "CLOSE MENU", 0, s_sel == IT_CLOSE, 0);
@@ -319,6 +393,21 @@ static void draw_settings(void)
                                       "download so far is kept)."
                                     : "Hi-res texture pack: %s", line);
         ui_text(c.mdc, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+    } else if (s_sel == IT_NETPLAY || s_sel == IT_DELAY || mvc2_net_session()) {
+        char a[64], msg[400];
+        net_addr(a, sizeof a);
+        if (mvc2_net_session())
+            snprintf(msg, sizeof msg, "Netplay: the game keeps running while this menu is open, and your player stands "
+                     "still. Input delay applies at once: more delay, fewer rollbacks. F1, Esc or B closes.");
+        else if (s_sel == IT_DELAY)
+            snprintf(msg, sizeof msg, "Frames between pressing a button and the move, in a netplay match. More delay "
+                     "means fewer corrections (rollbacks) on a slow connection. The host's delay is used at the start.");
+        else
+            snprintf(msg, sizeof msg, "Left/Right choose, Enter twice restarts the game for netplay. The host lets UDP "
+                     "port %d in (router port forward); %s", net_get("port", 7000),
+                     a[0] ? "Join uses the address saved in config.exe (Netplay page)."
+                          : "to join, first save the host's address in config.exe (Netplay page).");
+        ui_text(c.mdc, f.fine, UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
     } else
         ui_text(c.mdc, f.fine, UI_TEXT, &hint,
                 "Up/Down choose, Left/Right change, Enter or A confirms. Saved at once. Render scale, sprite filters and hi-res "
@@ -412,9 +501,13 @@ static void open_overlay(int settings)
     s_unblock_wait = 0; s_pad_valid = 0;
     s_settings = settings; s_sel = 0; s_armed = 0; s_quit_yes = 0;
     if (settings) mvc2_border_rescan();           /* pictures added to the borders folder since */
-    xbox_apu_hold = 1;
-    xa2_set_muted(1);
-    s_active = 1;                                   /* the next flip waits */
+    s_net_armed = 0;
+    s_paused = !mvc2_net_session();                 /* netplay: the other PC goes on, so this one does too */
+    if (s_paused) {
+        xbox_apu_hold = 1;
+        xa2_set_muted(1);
+    }
+    s_active = 1;                                   /* the next flip waits (unless netplay) */
     draw();
     ShowWindow(s_win, SW_SHOWNOACTIVATE);
 }
@@ -423,8 +516,11 @@ static void close_overlay(void)
 {
     if (s_active) {
         s_active = 0;
-        xbox_apu_hold = 0;
-        xa2_set_muted(0);
+        if (s_paused) {
+            xbox_apu_hold = 0;
+            xa2_set_muted(0);
+        }
+        s_paused = 0;
         s_unblock_wait = 1;                         /* pads stay neutral until the buttons are let go */
         s_unblock_t = GetTickCount();
     }
@@ -440,11 +536,55 @@ static void quit_game(void)
     TerminateProcess(GetCurrentProcess(), 0);
 }
 
+/* The Netplay line: start this program again as host or joined to the saved address, then end this one. The
+ * command line is kept but for its own netplay switches; the new game reads the input delay from settings.ini. */
+static void net_restart(int join)
+{
+    wchar_t exe[MAX_PATH], cmd[2048], extra[200];
+    char a[64];
+    int argc = 0, i;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    _snwprintf(cmd, 2048, L"\"%ls\"", exe);
+    for (i = 1; argv && i < argc; i++) {
+        size_t n = wcslen(cmd);
+        if (!_wcsicmp(argv[i], L"--host")) { if (i + 1 < argc && iswdigit(argv[i + 1][0])) i++; continue; }
+        if (!_wcsicmp(argv[i], L"--join") || !_wcsicmp(argv[i], L"--delay")) { i++; continue; }
+        _snwprintf(cmd + n, 2048 - n, L" \"%ls\"", argv[i]);
+    }
+    if (argv) LocalFree(argv);
+    net_addr(a, sizeof a);
+    if (join) _snwprintf(extra, 200, L" --join %hs:%d", a, net_get("port", 7000));
+    else _snwprintf(extra, 200, L" --host %d", net_get("port", 7000));
+    wcsncat(cmd, extra, 2048 - wcslen(cmd) - 1);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    fprintf(stderr, "[NET] restarting for netplay: %ls\n", cmd);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "[NET] could not start the game again (error %lu)\n", GetLastError());
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    quit_game();
+}
+
 /* ---- keys -------------------------------------------------------------------- */
 
 static void settings_change(int i, int dir)
 {
     int n = set_count(i);
+    if (i == IT_NETPLAY && n) {                     /* outside a session: choose, then Enter twice */
+        if (dir) { s_net_pick = (s_net_pick + dir + n) % n; s_net_armed = 0; }
+        else if (!s_net_pick) s_net_pick = 1;
+        else if (s_net_armed) net_restart(s_net_pick == 2);
+        else s_net_armed = 1;
+        draw();
+        return;
+    }
     if (i == IT_HIRES && !n) {                      /* no pack: Enter / A starts or stops its download */
         if (dir == 0) {
             if (tj_state() == TJ_RUNNING) tj_stop(); else tj_start();
@@ -486,12 +626,12 @@ static int key_hook(unsigned w, long l, int down)
         else if (w == VK_UP || w == VK_DOWN) {
             do s_sel = (s_sel + (w == VK_UP ? SET_ITEMS - 1 : 1)) % SET_ITEMS;
             while (row_disabled(s_sel));               /* rows with nothing to change are skipped */
-            s_armed = 0;
+            s_armed = 0; s_net_armed = 0;
             draw();
         } else if (w == VK_LEFT) settings_change(s_sel, -1);
         else if (w == VK_RIGHT) settings_change(s_sel, +1);
         else if ((w == VK_RETURN || w == VK_SPACE) && !repeat)
-            settings_change(s_sel, set_count(s_sel) ? +1 : 0);
+            settings_change(s_sel, set_count(s_sel) && s_sel != IT_NETPLAY ? +1 : 0);
         return 1;
     }
     if (w == VK_ESCAPE) {
@@ -586,6 +726,10 @@ static void tick(void)
         }
         GetClientRect(game, &cr);
         ClientToScreen(game, &o);
+        if (s_settings && mvc2_net_session()) {    /* the Netplay line's ping and state */
+            static DWORD drawn;
+            if (GetTickCount() - drawn >= 500) { drawn = GetTickCount(); draw(); return; }
+        }
         if (cr.right != s_cw || cr.bottom != s_ch || o.x != s_ox || o.y != s_oy)
             draw();
         return;
@@ -611,7 +755,7 @@ static void tick(void)
 }
 
 /* The game is paused while a menu is up, so no new frame then is not a freeze (mvc2_diag.c). */
-int mvc2_overlay_active(void) { return s_active; }
+int mvc2_overlay_active(void) { return s_active && s_paused; }
 
 /* Every video setting in effect and the window it is shown in, for the log's [VIDEO] lines (mvc2_diag.c): at the first
  * frame, when the settings menu closes, when the window changes, and in every freeze or crash report. */
@@ -668,7 +812,7 @@ static void fullscreen_changed(int fullscreen)
 
 void mvc2_overlay_flip_wait(void)
 {
-    while (s_active)
+    while (s_active && s_paused)
         Sleep(5);
 }
 

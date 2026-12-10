@@ -197,7 +197,7 @@ if(MVC2_RELEASE)
     target_link_libraries(mvc2_import PRIVATE bcrypt shell32)
     add_executable(mvc2_config WIN32 installer/config.c installer/texture_job.c src/mvc2_ui.c resources/config.rc)
     target_include_directories(mvc2_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(mvc2_config PRIVATE comctl32 user32 gdi32 shell32 version advapi32)
+    target_link_libraries(mvc2_config PRIVATE comctl32 user32 gdi32 shell32 version advapi32 ws2_32)
     set_target_properties(mvc2_config PROPERTIES OUTPUT_NAME config)
     # The hi-res texture pack's helper: Setup runs it from its temp folder to download the pack, and it ships beside
     # the game, where config.exe and the F1 menu run it with --install to download, unpack and install the pack
