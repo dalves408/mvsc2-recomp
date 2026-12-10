@@ -17,7 +17,7 @@
  * Hi-res textures without the pack installed: Enter or A downloads and installs it in the background
  * (installer/texture_job.c) and the row shows how far it is; the game uses it from the next stage or menu.
  *
- * Keys: F1 settings, Esc quit prompt. In them: Up/Down choose, Left/Right change, Enter confirms, Esc closes; Y and N in
+ * Keys: F1 settings, Esc quit prompt, F9 the fighter panel (mvc2_fighters.c). In them: Up/Down choose, Left/Right change, Enter confirms, Esc closes; Y and N in
  * the prompt. Controller 1: Back + Start opens settings, D-pad or left stick moves, A confirms, B or Start closes.
  */
 #include <windows.h>
@@ -611,6 +611,11 @@ static int key_hook(unsigned w, long l, int down)
 {
     int repeat = (l & (1L << 30)) != 0;
 
+    if (w == VK_F9) {                               /* the fighter panel (mvc2_fighters.c) */
+        extern void mvc2_fighters_toggle(void);
+        if (down && !repeat) mvc2_fighters_toggle();
+        return 1;
+    }
     if (w == VK_F1) {
         if (down && !repeat) {
             if (!s_active) open_overlay(1);
@@ -711,6 +716,14 @@ static void tex_job_watch(void)
 
 static void tick(void)
 {
+    extern void mvc2_fighters_tick(void);
+    static int panel_asked;
+    if (!panel_asked && getenv("MVC2_FIGHTERS")) {   /* MVC2_FIGHTERS=1: the F9 panel from the start */
+        extern void mvc2_fighters_toggle(void);
+        panel_asked = 1;
+        mvc2_fighters_toggle();
+    }
+    mvc2_fighters_tick();
     tex_job_watch();
     if (s_active) {
         HWND game = xbox_fb_window();

@@ -31,6 +31,7 @@
  *   Tests on one PC: MVC2_NET_SIMLAG=<ms>[:<jitter>], MVC2_NET_SIMLOSS=<percent> (a bad connection),
  *   MVC2_NET_FEED=<recording> (this PC's player from a recording, by frame; with MVC2_NET_SYNCTEST both players),
  *   MVC2_NET_FUZZ=<seed> (random input in matches).
+ *   MVC2_PROBE=<file> with MVC2_NET_PLAY: input experiments from one moment of the replay (probe_run, for the bot).
  *
  * The rollback state is the game's own memory only (the .data section by default), copied at the top of the frame
  * loop where the main thread holds no game locks. Threads, GPU and sound keep running and are never rewound. */
@@ -1101,6 +1102,88 @@ static void dump_state(uint32_t f)
     fclose(o);
 }
 
+/* ---- probe: experiments from one moment of a replay (MVC2_PROBE=<file>, with MVC2_NET_PLAY) -------------------------
+ * When the replay reaches the frame named by "at", the state is kept; each "exp" line then starts from it, plays its
+ * inputs for its frames without drawing, and appends what the "watch" ranges hold after every frame to the "out" file.
+ * The game's own CPU player does the same in every experiment, so a difference between two comes from their inputs.
+ * The process ends after the last one. File:
+ *   at 5150
+ *   out C:\path\probe.bin
+ *   watch 5FA2C0 2280            (guest address and length, hex; up to 8)
+ *   exp 60 0-6:10                (frames, then segments a-b:HEX of player 1's input; p2:a-b:HEX for player 2)
+ * probe.bin: "MVPB", watch count, (address, length) per watch, then per frame: experiment, frame, the watched bytes. */
+typedef struct { uint32_t len; int nseg; struct { int p; uint32_t a, b, v; } seg[16]; } ProbeExp;
+static uint32_t s_probe_at = 0xFFFFFFFFu;
+static char     s_probe_out[MAX_PATH];
+static uint32_t s_probe_wlo[8], s_probe_wn[8];
+static int      s_probe_nw, s_probe_nexp;
+static ProbeExp *s_probe_exp;
+
+static void probe_load_file(const char *path)
+{
+    FILE *fi = fopen(path, "r");
+    char line[512];
+    if (!fi) { logf_("probe: cannot read %s", path); return; }
+    s_probe_exp = (ProbeExp *)calloc(4096, sizeof *s_probe_exp);
+    while (fgets(line, sizeof line, fi)) {
+        char *t = strtok(line, " \t\r\n");
+        if (!t || t[0] == '#') continue;
+        if (!strcmp(t, "at")) s_probe_at = (uint32_t)strtoul(strtok(NULL, " \t\r\n"), NULL, 10);
+        else if (!strcmp(t, "out")) snprintf(s_probe_out, sizeof s_probe_out, "%s", strtok(NULL, "\r\n"));
+        else if (!strcmp(t, "watch") && s_probe_nw < 8) {
+            s_probe_wlo[s_probe_nw] = strtoul(strtok(NULL, " \t\r\n"), NULL, 16);
+            s_probe_wn[s_probe_nw] = strtoul(strtok(NULL, " \t\r\n"), NULL, 16);
+            s_probe_nw++;
+        } else if (!strcmp(t, "exp") && s_probe_exp && s_probe_nexp < 4096) {
+            ProbeExp *e = &s_probe_exp[s_probe_nexp++];
+            e->len = (uint32_t)strtoul(strtok(NULL, " \t\r\n"), NULL, 10);
+            while ((t = strtok(NULL, " \t\r\n")) != NULL && e->nseg < 16) {
+                int pl = 0;
+                if (!strncmp(t, "p2:", 3)) { pl = 1; t += 3; }
+                e->seg[e->nseg].p = pl;
+                e->seg[e->nseg].a = (uint32_t)strtoul(t, &t, 10);
+                e->seg[e->nseg].b = (uint32_t)strtoul(t + 1, &t, 10);
+                e->seg[e->nseg].v = (uint32_t)strtoul(t + 1, NULL, 16);
+                e->nseg++;
+            }
+        }
+    }
+    fclose(fi);
+    logf_("probe: at frame %u, %d experiments, %d watches -> %s", s_probe_at, s_probe_nexp, s_probe_nw, s_probe_out);
+}
+
+static void probe_run(void)
+{
+    uint8_t *keep = (uint8_t *)malloc(s_state_size), *d;
+    uint32_t rng = rng_get(), hdr[2], e, k;
+    FILE *o = fopen(s_probe_out, "wb");
+    int i, j;
+    double t0 = now_ms();
+    if (!keep || !o) { logf_("probe: cannot start (out %s)", s_probe_out); return; }
+    for (d = keep, i = 0; i < s_nranges; i++) { size_t n = s_ranges[i].hi - s_ranges[i].lo; memcpy(d, GP(s_ranges[i].lo), n); d += n; }
+    fwrite("MVPB", 1, 4, o);
+    fwrite(&s_probe_nw, 4, 1, o);
+    for (i = 0; i < s_probe_nw; i++) { fwrite(&s_probe_wlo[i], 4, 1, o); fwrite(&s_probe_wn[i], 4, 1, o); }
+    for (e = 0; e < (uint32_t)s_probe_nexp; e++) {
+        const ProbeExp *x = &s_probe_exp[e];
+        for (d = keep, i = 0; i < s_nranges; i++) { size_t n = s_ranges[i].hi - s_ranges[i].lo; memcpy(GP(s_ranges[i].lo), d, n); d += n; }
+        { uint32_t *r = rng_seed(); if (r) *r = rng; }
+        for (k = 0; k < x->len; k++) {
+            s_cur_in[0] = s_cur_in[1] = 0;
+            for (j = 0; j < x->nseg; j++)
+                if (k >= x->seg[j].a && k < x->seg[j].b) s_cur_in[x->seg[j].p] |= x->seg[j].v;
+            run_one(1, s_frame + k);
+            hdr[0] = e; hdr[1] = k;
+            fwrite(hdr, 4, 2, o);
+            for (i = 0; i < s_probe_nw; i++) fwrite(GP(s_probe_wlo[i]), 1, s_probe_wn[i], o);
+        }
+    }
+    fclose(o);
+    logf_("probe: %d experiments in %.0f ms", s_probe_nexp, now_ms() - t0);
+    { extern void mvc2_diag_flush(void); mvc2_diag_flush(); }
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
 /* Replaces the main loop's call of the frame function. */
 void mvc2_net_run_frame(void)
 {
@@ -1119,6 +1202,7 @@ void mvc2_net_run_frame(void)
         s_frame++;
         return;
     case M_PLAY:
+        if (s_frame == s_probe_at) probe_run();
         if (s_row_ok) {
             s_cur_in[0] = s_row.in0; s_cur_in[1] = s_row.in1;
             run_one(0, s_frame);
@@ -1222,6 +1306,7 @@ void mvc2_net_init(void)
         if (!s_rec) { fprintf(stderr, "[NET] cannot write %s\n", v); s_mode = M_OFF; }
     } else if ((v = getenv("MVC2_NET_PLAY")) != NULL) {
         s_mode = M_PLAY;
+        if (getenv("MVC2_PROBE")) probe_load_file(getenv("MVC2_PROBE"));
         s_rec = fopen(v, "rb");
         if (!s_rec) { fprintf(stderr, "[NET] cannot read %s\n", v); s_mode = M_OFF; }
         else s_row_ok = fread(&s_row, sizeof s_row, 1, s_rec) == 1;
