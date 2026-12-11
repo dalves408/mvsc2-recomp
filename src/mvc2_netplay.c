@@ -410,6 +410,8 @@ void mvc2_net_pad_hook(void)
 {
     int i;
     extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
+    extern void mvc2_bot_team_hook(void);           /* MVC2_BOT_TEAM: the teams, set while a match loads */
+    mvc2_bot_team_hook();
     if (s_mode == M_OFF) { mvc2_bot_pad_hook(1); return; }
     if (!s_have_tmpl && GP(RAW_PADS)[0] == 1) {
         memcpy(s_tmpl, GP(RAW_PADS), 4);

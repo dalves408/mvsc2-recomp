@@ -57,6 +57,7 @@ typedef struct {
 } Plan;
 static Plan s_plan;
 static int s_combo, s_assist_cool, s_threat, s_will_guard, s_air_done;
+static int s_tag_cool, s_tag_btn, s_tag_from = -1;   /* tags: wait, which button next (0 LP+LK, 1 HP+HK), point before */
 
 /* the opponent's move, recognised from its animation (mvc2_move_seen) */
 static uint32_t s_opp_idle;        /* its MVC2_F_ACTION when it last stood */
@@ -249,6 +250,28 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         const Mvc2Move *m = pick(mv, n, dist, 10, 1, PICK_NO_THROW);
         if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "anti-air: %s", m->name); return; }
     }
+    /* tag a partner in: LP+LK brings the first partner, HP+HK the second (probe, from a standing point character).
+     * When the point character is hurt and a partner is fitter, with room to do it; now and then anyway. Which
+     * partner a button brings after earlier tags is not known, so a tag that changed nothing tries the other one. */
+    if (s_tag_from >= 0 && s_tag_cool < 840) {
+        if (point_slot(s_side) == s_tag_from) s_tag_btn ^= 1;
+        s_tag_from = -1;
+    }
+    if (s_tag_cool <= 0 && dist > 260 && is_free(me->state) && me->y == 0 && !is_attack(opp_now->state)) {
+        int m, fit = 0;
+        Mvc2Fighter q;
+        for (m = 0; m < 3; m++) {
+            int sl = MVC2_FIGHTER_SLOT(s_side, m);
+            if (sl != point_slot(s_side) && mvc2_fighter_read(sl, &q) && q.health > fit) fit = q.health;
+        }
+        if (fit > 0 && ((me->health < 70 && fit > me->health + 30 && chance(15 + s_level * 2)) || chance(1))) {
+            plan_hold("tag", s_tag_btn ? (MVC2_IN_HP | MVC2_IN_HK) : (MVC2_IN_LP | MVC2_IN_LK), 5);
+            s_tag_from = point_slot(s_side);
+            s_tag_cool = 900;
+            snprintf(s_status, sizeof s_status, "tags a partner in (%s)", s_tag_btn ? "HP+HK" : "LP+LK");
+            return;
+        }
+    }
     /* an assist now and then */
     if (s_assist_cool <= 0 && dist > 200 && chance(2)) {
         plan_hold("assist", rnd() & 1 ? MVC2_IN_A1 : MVC2_IN_A2, 4);
@@ -271,13 +294,15 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         for (i = 0; i < n; i++)                      /* the reach of its usual ground attacks */
             if (mv[i].kind == MK_NORMAL && mv[i].startup >= 0 && mv[i].reach > best && mv[i].startup <= 12) best = mv[i].reach;
         for (i = 0; om && i < on; i++)               /* and of the opponent's: walking into those is how it gets hit */
-            if (om[i].kind == MK_NORMAL && om[i].startup >= 0 && om[i].startup <= 8 && om[i].reach > oreach) oreach = om[i].reach;
+            if (om[i].kind == MK_NORMAL && om[i].startup >= 0 && om[i].startup <= (s_exp & 32 ? 12 : 8) && om[i].reach > oreach)
+                oreach = om[i].reach;
         frames = (dist - (best ? best - REACH_MARGIN : 180)) / 4;   /* walking covers about 4-6 a frame */
         if (frames < 4) frames = 4;
         if (frames > 12) frames = 12;                /* look again soon: attack once in reach, guard if it moves */
         if (oreach && dist - frames * 5 < oreach && best && best - REACH_MARGIN < oreach && chance(50 + s_level * 4)) {
             /* the next steps enter its reach before ours: wait at the edge for it to commit, or jump in */
-            if (chance(s_exp & 8 ? 12 : 25)) { plan_hold("jump in", FWDF(face) | MVC2_IN_UP, 4); snprintf(s_status, sizeof s_status, "jump in"); return; }
+            /* a jump from 300-499 lands on it; from closer it is hit on the way up, from further it lands short */
+            if ((!(s_exp & 16) || (dist >= 300 && dist < 500)) && chance(s_exp & 8 ? 12 : 25)) { plan_hold("jump in", FWDF(face) | MVC2_IN_UP, 4); snprintf(s_status, sizeof s_status, "jump in"); return; }
             plan_hold("wait", BACKF(face), 6 + (int)(rnd() % 10));
             snprintf(s_status, sizeof s_status, "wait at its reach");
             return;
@@ -310,9 +335,14 @@ static int bot_step(int may_play, int force_side, int write, uint32_t *out)
         if (force_side < 0 && s_side_want < 0)
             for (i = 0; i < 2; i++) if (GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)point_slot(i))[F_CPU]) s_side = i;
         s_rng = 0x9E3779B9u ^ (uint32_t)s_side * 7919u ^ s_seed * 2654435761u;
-        s_nhist = 0; s_combo = 0; s_assist_cool = 300; memset(&s_plan, 0, sizeof s_plan);
+        s_nhist = 0; s_combo = 0; s_assist_cool = 300; s_tag_cool = 600; s_tag_from = -1; memset(&s_plan, 0, sizeof s_plan);
         s_opp_idle = 0; s_opp_busy = 0; s_opp_move = NULL;
-        snprintf(s_status, sizeof s_status, "plays side %d", s_side + 1);
+        {
+            Mvc2Fighter a, b;
+            int ok = mvc2_fighter_read(point_slot(s_side), &a) && mvc2_fighter_read(point_slot(1 - s_side), &b);
+            snprintf(s_status, sizeof s_status, "plays side %d: %s vs %s", s_side + 1, ok ? mvc2_char_name(a.character) : "?",
+                     ok ? mvc2_char_name(b.character) : "?");
+        }
     }
     if (write)
         for (m = 0; m < 3; m++) GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(s_side, m))[F_CPU] = 0;
@@ -322,6 +352,7 @@ static int bot_step(int may_play, int force_side, int write, uint32_t *out)
     s_frame++;
     watch_opponent(&opp);
     if (s_assist_cool > 0) s_assist_cool--;
+    if (s_tag_cool > 0) s_tag_cool--;
 
     {
         static char last[96];
@@ -363,6 +394,80 @@ void mvc2_bot_pad_hook(int may_play) { uint32_t in; bot_step(may_play, -1, 1, &i
  * the same and the input goes through rollback like a person's. Returns 1 with *in set during a match. */
 int mvc2_bot_net_input(int side, uint32_t *in) { return bot_step(1, side, 0, in); }
 
+/* Teams (MVC2_BOT_TEAM): "13,14,15/17,10,01" sets player 1's and player 2's three characters (hex IDs, the Dreamcast
+ * list; a side left out or "-" keeps what the player picks), "random" picks both sides from the characters the move
+ * library knows, a new draw each match (MVC2_BOT_TEAMSEED changes the draws). On the character select screen each
+ * member's character (+0x001, and +0x548 that loading uses) holds the one under the cursor, set when the screen opens
+ * (the cursor starts on a different cell for each member: column 3/4, rows 3, 2, 1 of the grid at 0x2E3FC8) and when
+ * the cursor moves; a pick keeps it. So until a member is picked (0x5C9DC2 + player: bits 0-2, sub_00170810) its
+ * character is set to the wanted one, and the game picks, names and loads it itself. (Writing the character while the
+ * match loads instead crashed the game for some teams: by then it is set up for the characters picked.) Called from
+ * the pad hook every frame, offline and in netplay; it only depends on the game's memory and the settings, so two
+ * netplay PCs with the same settings write the same bytes on the same frame (menus run in lockstep). */
+#define MODE_LOADING 42u
+#define SEL_COL      0x005C9DC4u
+#define SEL_ROW      0x005C9DC6u
+#define SEL_GRID     0x002E3FC8u
+#define SEL_PICKS    0x005C9DC2u   /* + player: bits 0-2 a member picked, 4-6 its assist chosen (sub_00170810) */
+#define F_LOADCHAR   0x548
+static int s_team[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } }, s_team_random, s_team_drawn, s_team_loading;
+static uint32_t s_team_seed = 1, s_team_match;
+static int team_known(int id) { int n = 0; return id >= 0 && id < 64 && mvc2_moves_of(id, &n) && n > 0; }
+static int grid_cell(int id)                       /* row * 8 + column of a character on the select grid, or -1 */
+{
+    int c;
+    for (c = 0; c < 64; c++) if (GP(SEL_GRID)[c] == (uint8_t)id) return c;
+    return -1;
+}
+void mvc2_bot_team_hook(void)
+{
+    int sd, m, want;
+    uint32_t mode = *(volatile uint32_t *)GP(MVC2_GAME_MODE);
+    if (mode == MODE_LOADING) { s_team_loading = 1; return; }
+    if (s_team_loading) { s_team_loading = 0; s_team_drawn = 0; s_team_match++; }     /* a match was loaded: draw again */
+    if (mode != 0) return;                                /* menus and character select */
+    if (s_team_random && !s_team_drawn) {                 /* a new draw for the next match: the same on every PC */
+        uint32_t r = s_team_seed * 2654435761u ^ (s_team_match + 1) * 40503u;
+        for (sd = 0; sd < 2; sd++)
+            for (m = 0; m < 3; m++) {
+                do { r = r * 1103515245u + 12345u; want = (int)((r >> 16) % 64u); } while (!team_known(want) || grid_cell(want) < 0);
+                s_team[sd][m] = want;
+            }
+    }
+    if (!s_team_drawn && (s_team_random || s_team[0][0] >= 0 || s_team[1][0] >= 0))
+        fprintf(stderr, "[BOT] teams for match %u: P1 %02X %02X %02X, P2 %02X %02X %02X (FF: the player's own pick)\n", s_team_match + 1,
+                s_team[0][0] & 0xFF, s_team[0][1] & 0xFF, s_team[0][2] & 0xFF, s_team[1][0] & 0xFF, s_team[1][1] & 0xFF, s_team[1][2] & 0xFF);
+    s_team_drawn = 1;
+    if (getenv("MVC2_BOT_TEAMDBG")) {                     /* tests: the select screen's state when it changes */
+        static char last[160]; char now[160];
+        snprintf(now, sizeof now, "picked %u %u pick %08X col %u %u row %u %u chars %02X %02X %02X / %02X %02X %02X",
+                 GP(SEL_PICKS)[0], GP(SEL_PICKS)[1], *(volatile uint32_t *)GP(0x00338C14u), GP(SEL_COL)[0], GP(SEL_COL)[1], GP(SEL_ROW)[0], GP(SEL_ROW)[1],
+                 GP(MVC2_FIGHTER_BASE)[1], GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * 2)[1], GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * 4)[1],
+                 GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE)[1], GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * 3)[1], GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * 5)[1]);
+        static unsigned calls; calls++;
+        if (strcmp(now, last)) { fprintf(stderr, "[BOT] select at call %u: %s\n", calls, now); memcpy(last, now, sizeof last); }
+    }
+    for (sd = 0; sd < 2; sd++) {
+        for (m = 0; m < 3; m++) {
+            uint8_t *f = GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(sd, m));
+            if (GP(SEL_PICKS + (uint32_t)sd)[0] >> m & 1) continue;             /* picked already */
+            if (!f[1] || (want = s_team[sd][m]) < 0 || grid_cell(want) < 0) continue;   /* not on the select screen */
+            if (f[1] != (uint8_t)want) { f[1] = (uint8_t)want; f[F_LOADCHAR] = (uint8_t)want; }
+        }
+    }
+}
+static void team_parse(const char *v)
+{
+    int sd = 0, m = 0;
+    if (!strncmp(v, "random", 6)) { s_team_random = 1; return; }
+    for (; *v && sd < 2; ) {
+        if (*v == '/') { sd++; m = 0; v++; continue; }
+        if (*v == ',' || *v == ' ') { v++; continue; }
+        if (*v == '-') { m++; v++; continue; }
+        { char *e; long id = strtol(v, &e, 16); if (e == v) break; if (m < 3 && team_known((int)id)) s_team[sd][m] = (int)id; m++; v = e; }
+    }
+}
+
 int mvc2_bot_on(void) { return s_on; }
 
 void mvc2_bot_status(char *out, size_t n)
@@ -387,4 +492,6 @@ void mvc2_bot_init(void)
     if ((v = getenv("MVC2_BOT_SIDE")) != NULL) s_side_want = atoi(v) ? 1 : 0;
     if ((v = getenv("MVC2_BOT_LOG")) != NULL) s_log = fopen(v, "w");
     if ((v = getenv("MVC2_BOT_SEED")) != NULL) s_seed = (uint32_t)strtoul(v, NULL, 10);
+    if ((v = getenv("MVC2_BOT_TEAM")) != NULL) team_parse(v);
+    if ((v = getenv("MVC2_BOT_TEAMSEED")) != NULL) s_team_seed = (uint32_t)strtoul(v, NULL, 10);
 }
