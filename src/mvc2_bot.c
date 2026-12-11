@@ -419,10 +419,23 @@ static int grid_cell(int id)                       /* row * 8 + column of a char
     for (c = 0; c < 64; c++) if (GP(SEL_GRID)[c] == (uint8_t)id) return c;
     return -1;
 }
+/* The Arcade CPU's difficulty (MVC2_GAME_DIFFICULTY=0-7 or "max"; Game Option > DIFFICULTY, 1-8 bars, the game's
+ * default 2): the saved option at 0x6538A0, copied into the match settings (0x6555E0 + 0x4F) when a game starts from
+ * the menus (sub_0001A590, from sub_000155E0). Kept at the wanted value on every menu frame, like the teams. */
+#define OPT_DIFFICULTY 0x006538A0u
+static int s_difficulty = -1;
+
 void mvc2_bot_team_hook(void)
 {
     int sd, m, want;
     uint32_t mode = *(volatile uint32_t *)GP(MVC2_GAME_MODE);
+    if (s_difficulty >= 0 && mode == 0 && GP(OPT_DIFFICULTY)[0] != (uint8_t)s_difficulty) GP(OPT_DIFFICULTY)[0] = (uint8_t)s_difficulty;
+    {
+        static uint32_t last_mode = ~0u;
+        if (mode != last_mode && mode == 7u)          /* Arcade match */
+            fprintf(stderr, "[BOT] arcade match, difficulty %d of 8\n", GP(0x006555E0u + 0x4Fu)[0] + 1);
+        last_mode = mode;
+    }
     if (mode == MODE_LOADING) { s_team_loading = 1; return; }
     if (s_team_loading) { s_team_loading = 0; s_team_drawn = 0; s_team_match++; }     /* a match was loaded: draw again */
     if (mode != 0) return;                                /* menus and character select */
@@ -493,5 +506,10 @@ void mvc2_bot_init(void)
     if ((v = getenv("MVC2_BOT_LOG")) != NULL) s_log = fopen(v, "w");
     if ((v = getenv("MVC2_BOT_SEED")) != NULL) s_seed = (uint32_t)strtoul(v, NULL, 10);
     if ((v = getenv("MVC2_BOT_TEAM")) != NULL) team_parse(v);
+    if ((v = getenv("MVC2_GAME_DIFFICULTY")) != NULL) {
+        s_difficulty = !strcmp(v, "max") ? 7 : atoi(v);
+        if (s_difficulty < 0) s_difficulty = 0;
+        if (s_difficulty > 7) s_difficulty = 7;
+    }
     if ((v = getenv("MVC2_BOT_TEAMSEED")) != NULL) s_team_seed = (uint32_t)strtoul(v, NULL, 10);
 }
