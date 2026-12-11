@@ -180,12 +180,6 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
     /* a move under way: follow it, noting whether it hit; walking and waiting give way to a guard */
     if (s_plan.name && s_plan.t < s_plan.len) {
         if (opp_now->state == MVC2_ST_HIT) s_plan.hit_seen = 1;
-        if (s_plan.guard && (s_exp & 1)) {          /* a guard follows the attack: high for a jump or an overhead */
-            const Mvc2Move *om = opp_move_noticed();
-            int high = opp->y > 0 || (om && om->crouch == GUARD_HIT && om->stand != GUARD_HIT);
-            s_plan.seg[0].bits = BACKF(face) | (high ? 0 : MVC2_IN_DOWN);
-        }
-        if (s_plan.guard && (s_exp & 2) && threat && s_plan.len - s_plan.t < 3) s_plan.len += 4;   /* still coming */
         if (!(s_plan.absolute && !s_plan.guard && threat && is_free(me->state))) return;
         s_plan.name = NULL;
     }
@@ -284,6 +278,14 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         const Mvc2Move *m = pick(mv, n, dist, 0, opp->y > 0, 0);
         if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "attack: %s (%d dmg, %d frames)", m->name, m->damage, m->startup); return; }
     }
+    if (dist > 160 && (is_attack(opp->state) || is_attack(opp_now->state))) {
+        /* it is still attacking (a projectile or a beam reaches further than the move's reach): don't walk or dash
+         * into it, guard until it ends. Against the level 8 CPU, 48 seeds: mean 29.0 (33 won, 15 lost) against
+         * 15.9 (29, 19) walking in */
+        plan_hold("wait", BACKF(face) | MVC2_IN_DOWN, 6);
+        snprintf(s_status, sizeof s_status, "wait out its attack");
+        return;
+    }
     if (dist > 380 && chance(30)) {
         int i;
         for (i = 0; i < n; i++) if (mv[i].kind == MK_MOVE && mv[i].dx > 100) { plan_move(&mv[i]); snprintf(s_status, sizeof s_status, "dash in"); return; }
@@ -294,7 +296,7 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         for (i = 0; i < n; i++)                      /* the reach of its usual ground attacks */
             if (mv[i].kind == MK_NORMAL && mv[i].startup >= 0 && mv[i].reach > best && mv[i].startup <= 12) best = mv[i].reach;
         for (i = 0; om && i < on; i++)               /* and of the opponent's: walking into those is how it gets hit */
-            if (om[i].kind == MK_NORMAL && om[i].startup >= 0 && om[i].startup <= (s_exp & 32 ? 12 : 8) && om[i].reach > oreach)
+            if (om[i].kind == MK_NORMAL && om[i].startup >= 0 && om[i].startup <= 8 && om[i].reach > oreach)
                 oreach = om[i].reach;
         frames = (dist - (best ? best - REACH_MARGIN : 180)) / 4;   /* walking covers about 4-6 a frame */
         if (frames < 4) frames = 4;
