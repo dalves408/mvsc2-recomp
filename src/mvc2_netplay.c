@@ -28,9 +28,11 @@
  *   MVC2_NET_RANGES / MVC2_NET_EXCLUDE   lo-hi,lo-hi (guest VA, hex): override what a state contains
  *   MVC2_NET_DRAWRESIM=1      draw re-simulated frames too (diagnosis)
  *   MVC2_NET_DUMP=<dir>, MVC2_NET_DUMP_EVERY=<n>   write the state every n frames (compare two runs or two PCs)
+ *   MVC2_NET_DESYNC_RING=<n> (with MVC2_NET_DUMP): the last n confirmed frames' states, written at the first mismatch
  *   Tests on one PC: MVC2_NET_SIMLAG=<ms>[:<jitter>], MVC2_NET_SIMLOSS=<percent> (a bad connection),
  *   MVC2_NET_FEED=<recording> (this PC's player from a recording, by frame; with MVC2_NET_SYNCTEST both players),
- *   MVC2_NET_FUZZ=<seed> (random input in matches).
+ *   MVC2_NET_FUZZ=<seed> (random input in matches), MVC2_BOT_NET=1 with MVC2_BOT=1 (the bot plays this PC's
+ *   player in matches; after MVC2_NET_FEED's end when both are set).
  *   MVC2_PROBE=<file> with MVC2_NET_PLAY: input experiments from one moment of the replay (probe_run, for the bot).
  *
  * The rollback state is the game's own memory only (the .data section by default), copied at the top of the frame
@@ -235,6 +237,8 @@ static uint64_t hash_np(const uint8_t *p, size_t n, uint64_t h)
 static uint32_t rng_get(void);
 static int loads_between(uint32_t a, uint32_t b);
 static void dump_state(uint32_t f);
+static void desync_ring_write(void);
+static uint32_t s_lw_waits, s_lw_timeouts, s_lw_ms;   /* mvc2_net_read_poll */
 
 /* Part of the rollback state but left out of the hash two PCs compare: the game's loader layer (sub_00018EB0 ..
  * sub_0001A010, "GD Load" / "Sound"), whose request queue and channel states follow the loader thread while a load is
@@ -398,10 +402,15 @@ static void in_set(int p, uint32_t f, uint32_t v)
 static int in_has(int p, uint32_t f) { return s_in_frame[p][f % RING] == f && s_known[p][f % RING]; }
 
 /* ---- the pad hook: called by the game's pad poll after the raw entries are filled ----------- */
+static int s_probe_nexp;                     /* the probe's experiment count (below): no bot while probing */
+static int s_bot_net;                        /* MVC2_BOT_NET=1: the bot plays this PC's player (tests) */
+static int mvc2_net_local_side(void);         /* below: 0 host, 1 joiner */
+static int s_row_ok;                         /* a replay still has recorded inputs (below) */
 void mvc2_net_pad_hook(void)
 {
     int i;
-    if (s_mode == M_OFF) return;
+    extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
+    if (s_mode == M_OFF) { mvc2_bot_pad_hook(1); return; }
     if (!s_have_tmpl && GP(RAW_PADS)[0] == 1) {
         memcpy(s_tmpl, GP(RAW_PADS), 4);
         s_have_tmpl = 1;
@@ -412,6 +421,11 @@ void mvc2_net_pad_hook(void)
         uint32_t p0 = GP(RAW_PADS)[0] == 1 ? G32(RAW_PADS + 8) : 0;
         uint32_t p1 = GP(RAW_PADS + RAW_STRIDE)[0] == 1 ? G32(RAW_PADS + RAW_STRIDE + 8) : 0;
         s_capture = 0;
+        if (s_bot_net && s_mode == M_NET) {            /* tests: the bot is this PC's player in a match */
+            extern int mvc2_bot_net_input(int side, uint32_t *in);
+            uint32_t b;
+            if (mvc2_bot_net_input(mvc2_net_local_side(), &b)) p0 = b;
+        }
         mvc2_net_local_input(p0, p1);
     }
     for (i = 0; i < RAW_COUNT; i++) {
@@ -422,6 +436,11 @@ void mvc2_net_pad_hook(void)
             *(uint32_t *)(e + 4) = s_run_frame;
             *(uint32_t *)(e + 8) = s_cur_in[i];
         }
+    }
+    {   /* the bot in a replay: once its inputs run out, or (MVC2_BOT_REPLAY=1, tests) beside them */
+        static int beside = -1;
+        if (beside < 0) beside = getenv("MVC2_BOT_REPLAY") && atoi(getenv("MVC2_BOT_REPLAY"));
+        mvc2_bot_pad_hook(s_mode == M_PLAY && (!s_row_ok || beside) && !s_probe_nexp);
     }
 }
 
@@ -435,8 +454,10 @@ static uint8_t  s_loaded[RING];                /* a file was opened or read (any
 static uint32_t s_last_load = 0;               /* last frame that loaded (boot counts as loading) */
 static uint32_t s_loads_seen;
 #define LOAD_QUIET 30                          /* frames without loading before rollback is allowed again */
-#define GAME_MODE 0x005E9184u                  /* the game's main mode: 7 while a match is on */
+#define GAME_MODE 0x005E9184u                  /* the game's main mode: 7 an Arcade match, 128 a Versus match */
 #define MODE_MATCH 7u
+#define MODE_VERSUS 128u
+static int match_mode(uint32_t m) { return m == MODE_MATCH || m == MODE_VERSUS; }
 static uint8_t  s_safe[RING];                  /* the frame may be predicted and rolled back over */
 
 /* Rollback is limited to matches. Menus, character select and loading run in lockstep: there the game hands work
@@ -447,7 +468,7 @@ static int safe_now(uint32_t f)
 {
     uint32_t m = G32(GAME_MODE);
     if (f - s_last_load < LOAD_QUIET) return 0;
-    return m == MODE_MATCH || (s_menu_rb && m != 0);
+    return match_mode(m) || (s_menu_rb && m != 0);
 }
 static int all_safe(uint32_t a, uint32_t b)    /* every frame in [a, b) */
 {
@@ -487,10 +508,12 @@ static SndFrame s_snd[RING];
 static uint32_t s_snd_pass;                  /* one per run of a frame */
 static uint32_t s_snd_sent, s_snd_dropped;
 
+static int s_probing;                        /* probe experiments running (probe_run): no sound at all */
 int mvc2_net_snd_push(uint32_t cmd)
 {
     SndFrame *q;
     uint32_t c[4], i;
+    if (s_probing) return 1;                 /* thousands of unwatched frames would flood the sound thread */
     if ((s_mode != M_NET && s_mode != M_SYNCTEST) || GetCurrentThreadId() != s_main_tid) return 0;
     memcpy(c, GP(cmd), sizeof c);
     q = &s_snd[s_run_frame % RING];
@@ -547,12 +570,13 @@ static void wait_vblank(void)
 static FILE *s_rec;
 typedef struct { uint32_t frame, in0, in1, pad; uint64_t hash; } RecRow;
 static RecRow s_row;
-static int    s_row_ok, s_play_mismatch;
+static int    s_play_mismatch;
 
 /* ---- netplay ------------------------------------------------------------------------------------ */
 static SOCKET   s_sock = INVALID_SOCKET;
 static struct sockaddr_in s_peer;
 static int      s_have_peer, s_is_host, s_local_p, s_connected;
+static int mvc2_net_local_side(void) { return s_local_p; }
 static uint32_t s_remote_confirmed;          /* all remote inputs < this are known */
 static uint32_t s_remote_acked;              /* remote has all our inputs < this */
 static uint32_t s_remote_frame;              /* remote's s_frame when it last sent */
@@ -777,8 +801,8 @@ static uint32_t  s_feed_n;
 static uint32_t  s_fuzz, s_fuzz_in, s_fuzz_until;
 static uint32_t test_input(uint32_t f, uint32_t p0)
 {
-    if (s_feed) p0 = f < s_feed_n ? s_feed[f] : 0;
-    if (s_fuzz && G32(GAME_MODE) == MODE_MATCH) {
+    if (s_feed && (f < s_feed_n || !s_bot_net)) p0 = f < s_feed_n ? s_feed[f] : 0;   /* with the bot: it, after the feed */
+    if (s_fuzz && match_mode(G32(GAME_MODE))) {
         if (f >= s_fuzz_until) {
             static const uint32_t pick[] = { 0x1, 0x2, 0x4, 0x8, 0x5, 0x9, 0x6, 0xA, 0 };
             s_fuzz = s_fuzz * 1103515245u + 12345u;
@@ -900,6 +924,7 @@ void mvc2_net_hash_check(uint32_t f, uint64_t h, int remote)
                 logf_("state before frame %u differs (this PC %016llX, peer %016llX)", f,
                       (unsigned long long)(remote ? ov[i] : h), (unsigned long long)(remote ? h : ov[i]));
                 hcopy_write(f);
+                desync_ring_write();
             }
             if (!s_desync && s_cmp_last_bad && s_cmp_prev_bad) {
                 s_desync = f;
@@ -1002,14 +1027,35 @@ static void net_frame(void)
         dump_state(s_frame - 1);            /* only frames that ran with the real remote input */
     net_send(P_INPUT);
     if (s_frame % 600 == 0)
-        logf_("frame %u: remote confirmed %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms", s_frame,
-              s_remote_confirmed, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0);
+        logf_("frame %u: remote confirmed %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms, read waits %u (%u ms, %u too long)",
+              s_frame, s_remote_confirmed, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0, s_lw_waits, s_lw_ms,
+              s_lw_timeouts);
     if (s_frame % 600 == 0 && s_snd_dropped)
         logf_("  sound commands: %u sent, %u repeats of re-run frames dropped", s_snd_sent, s_snd_dropped);
 }
 
 static uint32_t s_st_checked, s_st_skipped, s_st_bad, s_st_badnp;
 static double   s_st_ms_sum, s_st_ms_max;  /* time to load and re-run the n frames */
+/* The game's loader channels (sub_000196F0, stepped once a frame by sub_0001A010) start an asynchronous read and then
+ * poll its status (sub_001FEBE0: the request's byte +1, 2 while the read is in flight) once a frame. The loader thread
+ * sets that byte in real time, so two PCs could see a read finish on different frames: in bot vs bot netplay tests the
+ * load after a match then ran a frame apart on the two PCs and the sessions desynced. In a netplay session a poll that
+ * finds the read in flight now waits for it (bounded), so every PC sees it finish at its first poll
+ * (MVC2_NET_READWAIT=0: not). Only the game's thread waits. Called from the top of the generated sub_001FEBE0
+ * (scripts/patch_gen.ps1). The same byte read through sub_001FF5D0 (sound layer, file library) is not waited for: the
+ * game thread polls a request there that stays in flight for seconds (a stream), so waiting stalled every frame. */
+static int s_readwait = 1;
+void mvc2_net_read_poll(uint32_t req)
+{
+    DWORD t0;
+    if (!s_readwait || s_mode != M_NET || !req || (int8_t)GP(req + 1)[0] != 2 || GetCurrentThreadId() != s_main_tid) return;
+    t0 = GetTickCount();
+    while ((int8_t)GP(req + 1)[0] == 2 && GetTickCount() - t0 < 3000) Sleep(1);
+    s_lw_waits++;
+    s_lw_ms += GetTickCount() - t0;
+    if ((int8_t)GP(req + 1)[0] == 2 && s_lw_timeouts++ < 10) logf_("frame %u: a read was still in flight after 3 s", s_frame);
+}
+
 static int loads_between(uint32_t a, uint32_t b)   /* any loading frame in [a, b) */
 {
     for (; a < b; a++) if (s_loaded[a % RING]) return 1;
@@ -1087,12 +1133,56 @@ static void synctest_frame(void)
 /* MVC2_NET_DUMP=<dir>, MVC2_NET_DUMP_EVERY=<n>: the live state after every n-th frame, for comparing two runs. */
 static const char *s_dump_dir;
 static uint32_t    s_dump_every = 600;
+/* MVC2_NET_DESYNC_RING=<n> with MVC2_NET_DUMP: the states of the last n frames that ran with the real remote input
+ * are kept in memory and written to the dump folder when the first check against the peer differs (desync_ring_write),
+ * so the two PCs' files show the first frame that differs. Tests only: n * the state size of memory. */
+static uint32_t  s_ring_n, *s_ring_frame;
+static uint8_t **s_ring_buf;
+static size_t    s_ring_size;
+static void desync_ring_keep(uint32_t f)
+{
+    uint8_t *d;
+    int i;
+    if (!s_ring_n) return;
+    if (!s_ring_size) {
+        for (i = 0; i < s_nranges; i++) s_ring_size += sizeof s_ranges[i] + (s_ranges[i].hi - s_ranges[i].lo);
+        s_ring_buf = (uint8_t **)calloc(s_ring_n, sizeof *s_ring_buf);
+        s_ring_frame = (uint32_t *)calloc(s_ring_n, sizeof *s_ring_frame);
+        if (!s_ring_buf || !s_ring_frame) { s_ring_n = 0; return; }
+    }
+    if (!s_ring_buf[f % s_ring_n] && (s_ring_buf[f % s_ring_n] = (uint8_t *)malloc(s_ring_size)) == NULL) return;
+    d = s_ring_buf[f % s_ring_n];
+    for (i = 0; i < s_nranges; i++) {
+        memcpy(d, &s_ranges[i], sizeof s_ranges[i]); d += sizeof s_ranges[i];
+        memcpy(d, GP(s_ranges[i].lo), s_ranges[i].hi - s_ranges[i].lo); d += s_ranges[i].hi - s_ranges[i].lo;
+    }
+    s_ring_frame[f % s_ring_n] = f + 1;       /* +1: 0 is an empty slot */
+}
+static void desync_ring_write(void)
+{
+    static int done;
+    char path[MAX_PATH];
+    uint32_t k;
+    if (!s_ring_n || done || !s_dump_dir) return;
+    done = 1;
+    for (k = 0; k < s_ring_n; k++) {
+        FILE *o;
+        if (!s_ring_frame[k] || !s_ring_buf[k]) continue;
+        snprintf(path, sizeof path, "%s\\state_%06u.bin", s_dump_dir, s_ring_frame[k] - 1);
+        if ((o = fopen(path, "wb")) == NULL) continue;
+        fwrite(s_ring_buf[k], 1, s_ring_size, o);
+        fclose(o);
+    }
+    logf_("desync ring: the states of the last %u confirmed frames are in %s", s_ring_n, s_dump_dir);
+}
+
 static void dump_state(uint32_t f)
 {
     char path[MAX_PATH];
     FILE *o;
     int i;
-    if (!s_dump_dir || f % s_dump_every) return;
+    desync_ring_keep(f);
+    if (!s_dump_dir || f % s_dump_every || s_ring_n) return;
     snprintf(path, sizeof path, "%s\\state_%06u.bin", s_dump_dir, f);
     if ((o = fopen(path, "wb")) == NULL) return;
     for (i = 0; i < s_nranges; i++) {
@@ -1110,14 +1200,24 @@ static void dump_state(uint32_t f)
  *   at 5150
  *   out C:\path\probe.bin
  *   watch 5FA2C0 2280            (guest address and length, hex; up to 8)
- *   exp 60 0-6:10                (frames, then segments a-b:HEX of player 1's input; p2:a-b:HEX for player 2)
+ *   exp 60 0-6:10                (frames, then segments a-b:HEX of player 1's input; p2:a-b:HEX for player 2;
+ *                                 @ADDR=HEX writes bytes when the experiment starts, e.g. a fighter's position)
+ *   atmatch 300                  (instead of "at": that many frames after a match starts, game mode 7)
+ *   poke 4440 5FA808 0C          (before replay frame 4440 runs, write bytes (hex) at a guest address; up to 64)
+ * With no "exp" the replay just carries on (pokes only). While replaying, the window title shows the frame.
  * probe.bin: "MVPB", watch count, (address, length) per watch, then per frame: experiment, frame, the watched bytes. */
-typedef struct { uint32_t len; int nseg; struct { int p; uint32_t a, b, v; } seg[16]; } ProbeExp;
+typedef struct {
+    uint32_t len; int nseg, nset;
+    struct { int p; uint32_t a, b, v; } seg[16];
+    struct { uint32_t addr, n; uint8_t b[8]; } set[8];   /* "@ADDR=HEX" tokens: written when the experiment starts */
+} ProbeExp;
 static uint32_t s_probe_at = 0xFFFFFFFFu;
 static char     s_probe_out[MAX_PATH];
 static uint32_t s_probe_wlo[8], s_probe_wn[8];
-static int      s_probe_nw, s_probe_nexp;
+static int      s_probe_nw;
 static ProbeExp *s_probe_exp;
+static int      s_probe_atmatch = -1, s_probe_npoke;
+static struct { uint32_t frame, addr, n; uint8_t b[16]; } s_probe_poke[64];
 
 static void probe_load_file(const char *path)
 {
@@ -1129,6 +1229,19 @@ static void probe_load_file(const char *path)
         char *t = strtok(line, " \t\r\n");
         if (!t || t[0] == '#') continue;
         if (!strcmp(t, "at")) s_probe_at = (uint32_t)strtoul(strtok(NULL, " \t\r\n"), NULL, 10);
+        else if (!strcmp(t, "atmatch")) s_probe_atmatch = atoi(strtok(NULL, " \t\r\n"));
+        else if (!strcmp(t, "poke") && s_probe_npoke < 64) {
+            char *h;
+            s_probe_poke[s_probe_npoke].frame = (uint32_t)strtoul(strtok(NULL, " \t\r\n"), NULL, 10);
+            s_probe_poke[s_probe_npoke].addr = strtoul(strtok(NULL, " \t\r\n"), NULL, 16);
+            h = strtok(NULL, " \t\r\n");
+            while (h && h[0] && h[1] && s_probe_poke[s_probe_npoke].n < 16) {
+                char two[3] = { h[0], h[1], 0 };
+                s_probe_poke[s_probe_npoke].b[s_probe_poke[s_probe_npoke].n++] = (uint8_t)strtoul(two, NULL, 16);
+                h += 2;
+            }
+            s_probe_npoke++;
+        }
         else if (!strcmp(t, "out")) snprintf(s_probe_out, sizeof s_probe_out, "%s", strtok(NULL, "\r\n"));
         else if (!strcmp(t, "watch") && s_probe_nw < 8) {
             s_probe_wlo[s_probe_nw] = strtoul(strtok(NULL, " \t\r\n"), NULL, 16);
@@ -1139,6 +1252,18 @@ static void probe_load_file(const char *path)
             e->len = (uint32_t)strtoul(strtok(NULL, " \t\r\n"), NULL, 10);
             while ((t = strtok(NULL, " \t\r\n")) != NULL && e->nseg < 16) {
                 int pl = 0;
+                if (t[0] == '@') {
+                    char *h = strchr(t, '=');
+                    if (h && e->nset < 8) {
+                        e->set[e->nset].addr = strtoul(t + 1, NULL, 16);
+                        for (h++; h[0] && h[1] && e->set[e->nset].n < 8; h += 2) {
+                            char two[3] = { h[0], h[1], 0 };
+                            e->set[e->nset].b[e->set[e->nset].n++] = (uint8_t)strtoul(two, NULL, 16);
+                        }
+                        e->nset++;
+                    }
+                    continue;
+                }
                 if (!strncmp(t, "p2:", 3)) { pl = 1; t += 3; }
                 e->seg[e->nseg].p = pl;
                 e->seg[e->nseg].a = (uint32_t)strtoul(t, &t, 10);
@@ -1149,7 +1274,23 @@ static void probe_load_file(const char *path)
         }
     }
     fclose(fi);
-    logf_("probe: at frame %u, %d experiments, %d watches -> %s", s_probe_at, s_probe_nexp, s_probe_nw, s_probe_out);
+    logf_("probe: at frame %u / %d into the match, %d experiments, %d watches, %d pokes -> %s", s_probe_at, s_probe_atmatch,
+          s_probe_nexp, s_probe_nw, s_probe_npoke, s_probe_out);
+}
+
+/* Each replay frame (M_PLAY): pokes due, the title, and the start of the experiments. */
+static void probe_frame(void)
+{
+    static uint32_t match_frames;
+    int i;
+    for (i = 0; i < s_probe_npoke; i++)
+        if (s_probe_poke[i].frame == s_frame) {
+            memcpy(GP(s_probe_poke[i].addr), s_probe_poke[i].b, s_probe_poke[i].n);
+            logf_("probe: poke %08X (%u bytes) at frame %u", s_probe_poke[i].addr, s_probe_poke[i].n, s_frame);
+        }
+    match_frames = (G32(0x005E9184u) == 7 || G32(0x005E9184u) == 128) ? match_frames + 1 : 0;   /* Arcade, Versus */
+    if (s_probe_atmatch >= 0 && match_frames == (uint32_t)s_probe_atmatch + 1) s_probe_at = s_frame;
+    if (s_frame % 10 == 0) note("Replay frame %u, mode %u", s_frame, G32(0x005E9184u));
 }
 
 static void probe_run(void)
@@ -1161,6 +1302,7 @@ static void probe_run(void)
     double t0 = now_ms();
     if (!keep || !o) { logf_("probe: cannot start (out %s)", s_probe_out); return; }
     for (d = keep, i = 0; i < s_nranges; i++) { size_t n = s_ranges[i].hi - s_ranges[i].lo; memcpy(d, GP(s_ranges[i].lo), n); d += n; }
+    s_probing = 1;
     fwrite("MVPB", 1, 4, o);
     fwrite(&s_probe_nw, 4, 1, o);
     for (i = 0; i < s_probe_nw; i++) { fwrite(&s_probe_wlo[i], 4, 1, o); fwrite(&s_probe_wn[i], 4, 1, o); }
@@ -1168,6 +1310,7 @@ static void probe_run(void)
         const ProbeExp *x = &s_probe_exp[e];
         for (d = keep, i = 0; i < s_nranges; i++) { size_t n = s_ranges[i].hi - s_ranges[i].lo; memcpy(GP(s_ranges[i].lo), d, n); d += n; }
         { uint32_t *r = rng_seed(); if (r) *r = rng; }
+        for (j = 0; j < x->nset; j++) memcpy(GP(x->set[j].addr), x->set[j].b, x->set[j].n);
         for (k = 0; k < x->len; k++) {
             s_cur_in[0] = s_cur_in[1] = 0;
             for (j = 0; j < x->nseg; j++)
@@ -1202,7 +1345,8 @@ void mvc2_net_run_frame(void)
         s_frame++;
         return;
     case M_PLAY:
-        if (s_frame == s_probe_at) probe_run();
+        probe_frame();
+        if (s_frame == s_probe_at && s_probe_nexp) probe_run();
         if (s_row_ok) {
             s_cur_in[0] = s_row.in0; s_cur_in[1] = s_row.in1;
             run_one(0, s_frame);
@@ -1219,6 +1363,7 @@ void mvc2_net_run_frame(void)
         } else {
             s_cur_in[0] = s_cur_in[1] = 0;
             run_one(0, s_frame);
+            s_frame++;                              /* past the end: no input, but pokes and probes still count frames */
         }
         return;
     case M_SYNCTEST:
@@ -1274,6 +1419,8 @@ void mvc2_net_init(void)
     if (s_maxrb > MAX_RB) s_maxrb = MAX_RB;
     s_turbo = getenv("MVC2_NET_TURBO") != NULL;
     s_menu_rb = getenv("MVC2_NET_MENURB") != NULL;
+    s_bot_net = getenv("MVC2_BOT_NET") && atoi(getenv("MVC2_BOT_NET"));
+    if (getenv("MVC2_NET_READWAIT")) s_readwait = atoi(getenv("MVC2_NET_READWAIT"));
     if ((v = getenv("MVC2_NET_FUZZ")) != NULL) s_fuzz = (uint32_t)atoi(v) | 1u;
     if ((v = getenv("MVC2_NET_FEED")) != NULL) {
         FILE *fi = fopen(v, "rb");
@@ -1294,6 +1441,7 @@ void mvc2_net_init(void)
     s_draw_resim = getenv("MVC2_NET_DRAWRESIM") != NULL;
     s_dump_dir = getenv("MVC2_NET_DUMP");
     if ((v = getenv("MVC2_NET_DUMP_EVERY")) != NULL && atoi(v) > 0) s_dump_every = (uint32_t)atoi(v);
+    if ((v = getenv("MVC2_NET_DESYNC_RING")) != NULL && atoi(v) > 0) s_ring_n = (uint32_t)atoi(v);
     if (s_dump_dir) {                         /* the folder and any missing parents */
         char d[MAX_PATH], *q;
         snprintf(d, sizeof d, "%s", s_dump_dir);

@@ -51,16 +51,24 @@ const char *mvc2_state_name(int st)
     case MVC2_ST_BLOCK: return "BLOCK";
     case MVC2_ST_NORMAL: return "ATTACK";
     case MVC2_ST_SPECIAL: return "SPECIAL";
+    case MVC2_ST_HYPER: return "HYPER";
+    case MVC2_ST_BACKDASH: return "back dash";
     case MVC2_ST_HIT: return "HIT";
     }
     snprintf(t, sizeof t, "state %d", st);
     return t;
 }
 
+int mvc2_match_on(void)
+{
+    uint32_t m = *(const uint32_t *)GP(MVC2_GAME_MODE);
+    return m == MVC2_MODE_MATCH || m == MVC2_MODE_VERSUS;
+}
+
 int mvc2_fighter_read(int slot, Mvc2Fighter *o)
 {
     const uint8_t *p;
-    if (slot < 0 || slot > 5 || *(const uint32_t *)GP(MVC2_GAME_MODE) != MVC2_MODE_MATCH) return 0;
+    if (slot < 0 || slot > 5 || !mvc2_match_on()) return 0;
     p = GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)slot);
     o->point = p[MVC2_F_POINT];
     o->character = p[MVC2_F_CHAR];
@@ -114,7 +122,7 @@ static void panel_draw(void)
     line_h = (int)((cw / 2 - 16) / (52 * 0.55f));  /* 52 characters a column (Consolas: width about 0.55 of height) */
     if (line_h > cr.bottom / 30) line_h = cr.bottom / 30;
     if (line_h < 10) line_h = 10;
-    ph = line_h * 5 + 6;
+    ph = line_h * 6 + 6;
     pw = cw;
     py = cr.bottom - ph;
     if (pw <= 0 || ph <= 0) return;
@@ -162,6 +170,13 @@ static void panel_draw(void)
                     SetTextColor(mdc, q->health <= 0 ? RGB(128, 128, 128) : q->point ? RGB(255, 255, 255) : RGB(180, 190, 220));
                     DrawTextA(mdc, t, -1, &r, DT_LEFT | DT_SINGLELINE);
                 }
+            }
+            {
+                extern void mvc2_bot_status(char *out, size_t n);
+                RECT r = { 8, 2 + line_h * 4, pw - 8, 2 + line_h * 5 };
+                mvc2_bot_status(t, sizeof t);
+                SetTextColor(mdc, RGB(120, 230, 140));
+                DrawTextA(mdc, t, -1, &r, DT_LEFT | DT_SINGLELINE);
             }
         }
     }

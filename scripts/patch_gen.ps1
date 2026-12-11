@@ -138,6 +138,13 @@ Edit-Sub 'sub_002C4F12' 'mvc2_cancel_completed' {
   param($c)
   return (Sub1 $c '(loc_002C4F3A: ;\r?\n)(    SET_LO16\(eax, MEM16\(esi \+ 0x22\)\);)' ('$1    extern int mvc2_p0_off(void); { extern void mvc2_cancel_seen(uint32_t, uint32_t); mvc2_cancel_seen(esi, MEM8(esi + 0x22)); }' + "`n" + '    if ((MEM8(esi + 0x22) & 8) && !mvc2_p0_off()) { extern void mvc2_cancel_completed(uint32_t); mvc2_cancel_completed(esi); goto loc_002C4FB4; } /* mvc2: already completed */' + "`n" + '$2') 'p0 completed')
 }
+# Netplay read-status wait (src/mvc2_netplay.c, mvc2_net_read_poll): the loader channels (sub_000196F0) poll an
+# asynchronous read's status once a frame; in a netplay session a read still in flight is waited for, so both PCs
+# see it finish on the same frame.
+Edit-Sub 'sub_001FEBE0' 'mvc2_net_read_poll' {
+  param($c)
+  return (Sub1 $c '(void sub_001FEBE0\(void\)\r?\n\{\r?\n(?:[^\r\n]*\r?\n){3,6}?    \(void\)_fa; \(void\)_fb; \(void\)_fas; \(void\)_fbs;\r?\n)' ('$1    { extern void mvc2_net_read_poll(uint32_t); mvc2_net_read_poll(MEM32(esp + 4)); }' + "`n") 'read poll')
+}
 if ($DpcGuard) {   # opt-in: P0 alone gave 0 crashes / 80 loaded launches; P1 can touch a stale ED, so it is not default
 Edit-Sub 'sub_002C6908' 'mvc2_cancel_notfound' {
   param($c)

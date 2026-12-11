@@ -17,7 +17,7 @@
  * Hi-res textures without the pack installed: Enter or A downloads and installs it in the background
  * (installer/texture_job.c) and the row shows how far it is; the game uses it from the next stage or menu.
  *
- * Keys: F1 settings, Esc quit prompt, F9 the fighter panel (mvc2_fighters.c). In them: Up/Down choose, Left/Right change, Enter confirms, Esc closes; Y and N in
+ * Keys: F1 settings, Esc quit prompt, F9 the fighter panel (mvc2_fighters.c), F10 the bot (mvc2_bot.c). In them: Up/Down choose, Left/Right change, Enter confirms, Esc closes; Y and N in
  * the prompt. Controller 1: Back + Start opens settings, D-pad or left stick moves, A confirms, B or Start closes.
  */
 #include <windows.h>
@@ -611,6 +611,11 @@ static int key_hook(unsigned w, long l, int down)
 {
     int repeat = (l & (1L << 30)) != 0;
 
+    if (w == VK_F10) {                              /* the bot (mvc2_bot.c) */
+        extern void mvc2_bot_toggle(void);
+        if (down && !repeat) mvc2_bot_toggle();
+        return 1;
+    }
     if (w == VK_F9) {                               /* the fighter panel (mvc2_fighters.c) */
         extern void mvc2_fighters_toggle(void);
         if (down && !repeat) mvc2_fighters_toggle();

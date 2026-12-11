@@ -1,0 +1,390 @@
+/*
+ * mvc2_bot.c -- a bot that plays one side of an offline match (bot stage 3).
+ *
+ * It replaces the Arcade CPU (or plays player 2 in Versus) by clearing the computer-control flag of its team's
+ * fighters (+0x541) and pressing pad buttons, the same inputs a player would make: the pad entry is written after the
+ * game polls the controllers (mvc2_net_pad_hook). It sees only what a player could see -- positions, what each
+ * fighter is doing, health -- and that with a reaction delay; it knows its own character's moves from the move library
+ * (mvc2_bot_moves.c, measured by the move lab).
+ *
+ * Each frame, unless it is carrying out a move it started: it guards when the opponent attacks within reach (crouching,
+ * standing against jump-ins), punishes an opponent left recovering close by, follows up a hit with another fast move,
+ * and otherwise picks from its moves by distance (scored by damage, speed, safety and whether a guard stops it) or
+ * moves in (walk, dash, jump) or holds back.
+ *
+ * Off by default. F10 toggles it; MVC2_BOT=1 turns it on from the start, MVC2_BOT_LEVEL=1..10 (default 6) is its
+ * skill, MVC2_BOT_SIDE=0|1 picks the side (default: the CPU's side in Arcade, player 2 in Versus). Never in netplay;
+ * in a replay only once the recording's inputs run out (tests). Decisions use a fixed seed per match.
+ */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mvc2_fighters.h"
+#include "mvc2_bot_moves.h"
+
+extern ptrdiff_t g_xbox_mem_offset;
+#define GP(a)   ((uint8_t *)g_xbox_mem_offset + (uint32_t)(a))
+
+#define RAW_PADS   0x590380u
+#define RAW_STRIDE 0x34u
+#define F_CPU      0x541         /* u8 in a fighter: 1 while the game's CPU controls it */
+
+#define BACKF(face)  ((face) ? MVC2_IN_LEFT : MVC2_IN_RIGHT)
+#define FWDF(face)   ((face) ? MVC2_IN_RIGHT : MVC2_IN_LEFT)
+
+/* settings */
+static int s_on, s_level = 6, s_side_want = -1;
+static int s_exp;                  /* MVC2_BOT_EXP: bits switching changes on for tests (think) */
+static uint32_t s_seed;
+
+/* this match */
+static int s_side = -1;            /* side the bot plays, -1 none yet */
+static uint32_t s_frame, s_rng = 1;
+static char s_status[96];
+
+/* what it saw, s_react frames late */
+#define HIST 64
+static Mvc2Fighter s_hist[HIST];
+static uint32_t s_nhist;
+
+/* the input plan it is carrying out */
+typedef struct {
+    const char *name;
+    int nseg, t, len, absolute, hit_seen, is_attack, guard;   /* absolute: bits already left/right as pressed */
+    struct { int from, to; uint32_t bits; } seg[8];
+} Plan;
+static Plan s_plan;
+static int s_combo, s_assist_cool, s_threat, s_will_guard, s_air_done;
+
+/* the opponent's move, recognised from its animation (mvc2_move_seen) */
+static uint32_t s_opp_idle;        /* its MVC2_F_ACTION when it last stood */
+static int s_opp_busy;             /* it was busy last frame */
+static uint32_t s_opp_t0;          /* frame its move began */
+static const Mvc2Move *s_opp_move; /* NULL: not known (or none) */
+static int s_opp_known_ok;         /* tried to recognise this one */
+
+static void watch_opponent(const Mvc2Fighter *o)
+{
+    int busy = !(o->state == MVC2_ST_STAND || o->state == MVC2_ST_WALK || o->state == MVC2_ST_CROUCH_DOWN ||
+                 o->state == MVC2_ST_CROUCH || o->state == MVC2_ST_CROUCH_UP);
+    if (o->state == MVC2_ST_STAND) s_opp_idle = o->action;
+    if (busy && !s_opp_busy) { s_opp_t0 = s_frame; s_opp_move = NULL; s_opp_known_ok = 0; }
+    if (busy && !s_opp_known_ok && s_frame == s_opp_t0 + 1) {     /* the lab keys moves by the animation one frame in */
+        s_opp_known_ok = 1;
+        if (s_opp_idle && o->state != MVC2_ST_HIT && o->state != MVC2_ST_BLOCK) s_opp_move = mvc2_move_seen(o->character, s_opp_idle, o->anim);
+    }
+    if (!busy) s_opp_move = NULL;
+    s_opp_busy = busy;
+}
+
+/* The opponent's move once the bot has had time to notice it, else NULL. */
+static const Mvc2Move *opp_move_noticed(void)
+{
+    return s_opp_move && s_frame >= s_opp_t0 + 1 + (uint32_t)react_frames() ? s_opp_move : NULL;
+}
+
+static FILE *s_log;               /* MVC2_BOT_LOG=<file>: each decision, for tests */
+
+static uint32_t rnd(void) { s_rng = s_rng * 1103515245u + 12345u; return s_rng >> 8; }
+static int chance(int percent) { return (int)(rnd() % 100) < percent; }
+
+static int react_frames(void) { int r = 28 - s_level * 2; return r < 6 ? 6 : r; }   /* level 6: 16 frames */
+
+static int is_free(int st) { return st == MVC2_ST_STAND || st == MVC2_ST_WALK || st == MVC2_ST_CROUCH_DOWN || st == MVC2_ST_CROUCH || st == MVC2_ST_CROUCH_UP; }
+static int is_attack(int st) { return st == MVC2_ST_NORMAL || st == MVC2_ST_SPECIAL || st == MVC2_ST_HYPER || st == 30; }
+
+static uint32_t mirror(uint32_t b, int facing)
+{
+    if (facing) return b;
+    return (b & ~(uint32_t)(MVC2_IN_LEFT | MVC2_IN_RIGHT)) | ((b & MVC2_IN_LEFT) ? MVC2_IN_RIGHT : 0) | ((b & MVC2_IN_RIGHT) ? MVC2_IN_LEFT : 0);
+}
+
+static void plan_hold(const char *name, uint32_t bits, int frames)
+{
+    memset(&s_plan, 0, sizeof s_plan);
+    s_plan.name = name; s_plan.nseg = 1; s_plan.len = frames; s_plan.absolute = 1;
+    s_plan.seg[0].from = 0; s_plan.seg[0].to = frames; s_plan.seg[0].bits = bits;
+}
+
+static void plan_move(const Mvc2Move *m)
+{
+    int i;
+    memset(&s_plan, 0, sizeof s_plan);
+    s_plan.name = m->name; s_plan.is_attack = m->kind != MK_MOVE;
+    for (i = 0; i < m->nseg && i < 8; i++) {
+        s_plan.seg[i].from = m->seg[i].from; s_plan.seg[i].to = m->seg[i].to; s_plan.seg[i].bits = m->seg[i].bits;
+        if (m->seg[i].to > s_plan.len) s_plan.len = m->seg[i].to;
+    }
+    s_plan.nseg = i;
+}
+
+static int point_slot(int side)
+{
+    int m;
+    for (m = 0; m < 3; m++) if (GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(side, m))[MVC2_F_POINT]) return MVC2_FIGHTER_SLOT(side, m);
+    return MVC2_FIGHTER_SLOT(side, 0);
+}
+
+/* The best move from here, or NULL. dist: between the fighters now. */
+#define REACH_MARGIN 25            /* reach was measured against Zangief, about the widest target */
+enum { PICK_HYPER = 1, PICK_NO_THROW = 2 };
+static const Mvc2Move *pick(const Mvc2Move *mv, int n, int dist, int want_fast, int opp_air, int flags)
+{
+    const Mvc2Move *best = NULL;
+    int i, bs = -1000000;
+    for (i = 0; i < n; i++) {
+        const Mvc2Move *m = &mv[i];
+        int s;
+        if (m->startup < 0 || m->kind == MK_MOVE) continue;
+        if (m->kind == MK_HYPER && !(flags & PICK_HYPER)) continue;
+        if (m->kind == MK_THROW && ((flags & PICK_NO_THROW) || dist > 140 || opp_air)) continue;
+        if (dist > m->reach - REACH_MARGIN || dist < m->reach_min - 40) continue;
+        if (want_fast && m->startup > want_fast) continue;
+        if (opp_air && m->air) continue;
+        s = m->damage * 40 - m->startup * 6 - m->duration * 2;
+        if (m->adv_block != ADV_NONE) s += m->adv_block * 8;            /* safe when blocked */
+        else if (m->stand == GUARD_HIT && m->crouch == GUARD_HIT) s += 60; /* throws: no guard */
+        if (m->stand == GUARD_HIT || m->crouch == GUARD_HIT) s += 40;   /* a low or an overhead */
+        if (m->kind == MK_AIR && !opp_air) s += 20;
+        if (m->kind == MK_HYPER) s += 150;
+        s += (int)(rnd() % (unsigned)(400 - s_level * 25));            /* variety; less at higher levels */
+        if (s > bs) { bs = s; best = m; }
+    }
+    return best;
+}
+
+static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
+{
+    const Mvc2Fighter *opp = &s_hist[(s_nhist - 1 - (uint32_t)react_frames()) % HIST];   /* what it has noticed */
+    const Mvc2Move *mv;
+    int n, dist = (int)(opp->x > me->x ? opp->x - me->x : me->x - opp->x), face = me->facing;
+    int threat;
+
+    if (s_nhist <= (uint32_t)react_frames()) return;
+    mv = mvc2_moves_of(me->character, &n);
+
+    {
+        const Mvc2Move *om = opp_move_noticed();
+        if (om && om->startup >= 0)                 /* a move it knows: does it reach? */
+            threat = dist <= om->reach + 40 && (int)(s_frame - s_opp_t0) < om->startup + 30;
+        else
+            threat = (is_attack(opp->state) && (dist < 300 || opp->state == MVC2_ST_SPECIAL || opp->state == MVC2_ST_HYPER)) ||
+                     (opp->y > 30 && dist < 260);
+    }
+    if (threat && !s_threat) s_will_guard = chance(45 + s_level * 5);   /* decided once per attack it notices */
+    s_threat = threat;
+    threat = threat && s_will_guard;
+    /* a move under way: follow it, noting whether it hit; walking and waiting give way to a guard */
+    if (s_plan.name && s_plan.t < s_plan.len) {
+        if (opp_now->state == MVC2_ST_HIT) s_plan.hit_seen = 1;
+        if (s_plan.guard && (s_exp & 1)) {          /* a guard follows the attack: high for a jump or an overhead */
+            const Mvc2Move *om = opp_move_noticed();
+            int high = opp->y > 0 || (om && om->crouch == GUARD_HIT && om->stand != GUARD_HIT);
+            s_plan.seg[0].bits = BACKF(face) | (high ? 0 : MVC2_IN_DOWN);
+        }
+        if (s_plan.guard && (s_exp & 2) && threat && s_plan.len - s_plan.t < 3) s_plan.len += 4;   /* still coming */
+        if (!(s_plan.absolute && !s_plan.guard && threat && is_free(me->state))) return;
+        s_plan.name = NULL;
+    }
+    /* it hit: keep going with something fast (a chain or a special) */
+    if (s_plan.name && s_plan.is_attack && (s_plan.hit_seen || opp_now->state == MVC2_ST_HIT) && s_combo < 4 && mv &&
+        chance(40 + s_level * 6)) {
+        const Mvc2Move *m = pick(mv, n, dist, s_combo >= 1 ? 70 : 14, 0, PICK_NO_THROW | (s_combo >= 1 && chance(25 + s_level * 4) ? PICK_HYPER : 0));
+        if (m) { s_combo++; plan_move(m); snprintf(s_status, sizeof s_status, "combo %d: %s", s_combo, m->name); return; }
+    }
+    s_plan.name = NULL;
+    if ((s_exp & 4) && me->state == MVC2_ST_AIR && mv && dist < 170 && me->y < 160 && !s_air_done) {   /* coming down near it: attack */
+        int i; const Mvc2Move *best = NULL;
+        for (i = 0; i < n; i++)
+            if (mv[i].kind == MK_AIR && mv[i].startup >= 0 && mv[i].nseg && (!best || mv[i].damage * 4 - mv[i].startup > best->damage * 4 - best->startup))
+                best = &mv[i];
+        if (best) {
+            plan_hold("air attack", mirror(best->seg[best->nseg - 1].bits & ~0xFu, me->facing), 3);
+            s_plan.is_attack = 1; s_air_done = 1;
+            snprintf(s_status, sizeof s_status, "air attack: %s", best->name);
+            return;
+        }
+    }
+    if (me->state != MVC2_ST_AIR) s_air_done = 0;
+    if (!is_free(me->state) && me->state != MVC2_ST_BLOCK) {
+        s_combo = 0;
+        if (me->state == MVC2_ST_HIT) snprintf(s_status, sizeof s_status, "hit");
+        return;
+    }
+
+    /* guard: the opponent attacks within reach, or is coming down on it */
+    if (threat) {
+        const Mvc2Move *om = opp_move_noticed();
+        int high = opp->y > 0 || (om && om->crouch == GUARD_HIT && om->stand != GUARD_HIT);
+        if (high) plan_hold("guard high", BACKF(face), 10);
+        else plan_hold("guard low", BACKF(face) | MVC2_IN_DOWN, 10);
+        snprintf(s_status, sizeof s_status, "guard %s%s%s", high ? "high" : "low", om ? " vs " : "", om ? om->name : "");
+        s_plan.guard = 1;
+        s_combo = 0;
+        return;
+    }
+    if (me->state == MVC2_ST_BLOCK) { plan_hold("guard", BACKF(face) | MVC2_IN_DOWN, 4); return; }
+    s_combo = 0;
+    if (!mv) { plan_hold("no moves", FWDF(face), 20); snprintf(s_status, sizeof s_status, "no move library for this character"); return; }
+
+    /* punish: a move it knows leaves the opponent open longer than one of its own takes to land */
+    {
+        const Mvc2Move *om = opp_move_noticed();
+        if (om && om->duration < 255 && opp_now->y == 0 && chance(30 + s_level * 6)) {
+            int left = om->duration - (int)(s_frame - s_opp_t0);
+            const Mvc2Move *m = left > 3 ? pick(mv, n, dist, left - 1, 0, PICK_NO_THROW) : NULL;
+            if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "punish %s: %s", om->name, m->name); return; }
+        }
+    }
+    /* punish: the opponent is stuck in an attack's recovery close by */
+    if (is_attack(opp_now->state) && is_attack(s_hist[(s_nhist - 8) % HIST].state) && opp_now->y == 0 && dist < 260 &&
+        chance(20 + s_level * 6)) {
+        const Mvc2Move *m = pick(mv, n, dist, 8, 0, PICK_NO_THROW);
+        if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "punish: %s", m->name); return; }
+    }
+    /* anti-air */
+    if (opp->y > 60 && dist < 240 && chance(30 + s_level * 5)) {
+        const Mvc2Move *m = pick(mv, n, dist, 10, 1, PICK_NO_THROW);
+        if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "anti-air: %s", m->name); return; }
+    }
+    /* an assist now and then */
+    if (s_assist_cool <= 0 && dist > 200 && chance(2)) {
+        plan_hold("assist", rnd() & 1 ? MVC2_IN_A1 : MVC2_IN_A2, 4);
+        s_assist_cool = 600;
+        snprintf(s_status, sizeof s_status, "calls a partner");
+        return;
+    }
+    /* attack when something reaches, else close in or wait */
+    if (chance(25 + s_level * 4)) {
+        const Mvc2Move *m = pick(mv, n, dist, 0, opp->y > 0, 0);
+        if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "attack: %s (%d dmg, %d frames)", m->name, m->damage, m->startup); return; }
+    }
+    if (dist > 380 && chance(30)) {
+        int i;
+        for (i = 0; i < n; i++) if (mv[i].kind == MK_MOVE && mv[i].dx > 100) { plan_move(&mv[i]); snprintf(s_status, sizeof s_status, "dash in"); return; }
+    }
+    if (dist > 160 && chance(75)) {
+        int i, best = 0, frames, on = 0, oreach = 0;
+        const Mvc2Move *om = mvc2_moves_of(opp_now->character, &on);
+        for (i = 0; i < n; i++)                      /* the reach of its usual ground attacks */
+            if (mv[i].kind == MK_NORMAL && mv[i].startup >= 0 && mv[i].reach > best && mv[i].startup <= 12) best = mv[i].reach;
+        for (i = 0; om && i < on; i++)               /* and of the opponent's: walking into those is how it gets hit */
+            if (om[i].kind == MK_NORMAL && om[i].startup >= 0 && om[i].startup <= 8 && om[i].reach > oreach) oreach = om[i].reach;
+        frames = (dist - (best ? best - REACH_MARGIN : 180)) / 4;   /* walking covers about 4-6 a frame */
+        if (frames < 4) frames = 4;
+        if (frames > 12) frames = 12;                /* look again soon: attack once in reach, guard if it moves */
+        if (oreach && dist - frames * 5 < oreach && best && best - REACH_MARGIN < oreach && chance(50 + s_level * 4)) {
+            /* the next steps enter its reach before ours: wait at the edge for it to commit, or jump in */
+            if (chance(s_exp & 8 ? 12 : 25)) { plan_hold("jump in", FWDF(face) | MVC2_IN_UP, 4); snprintf(s_status, sizeof s_status, "jump in"); return; }
+            plan_hold("wait", BACKF(face), 6 + (int)(rnd() % 10));
+            snprintf(s_status, sizeof s_status, "wait at its reach");
+            return;
+        }
+        plan_hold("walk in", FWDF(face), frames);
+        snprintf(s_status, sizeof s_status, "walk in");
+        return;
+    }
+    plan_hold("wait", BACKF(face) | (chance(50) ? MVC2_IN_DOWN : 0), 4 + (int)(rnd() % 10));
+    snprintf(s_status, sizeof s_status, "wait (guarding)");
+}
+
+/* From the pad hook (mvc2_netplay.c), once a frame after the controllers are read and before the game uses them.
+ * may_play: 0 in netplay and while a replay feeds recorded inputs. */
+/* One frame of the bot. force_side >= 0: that side (netplay tests); write: it may change game memory (the CPU flag)
+ * and write its pad entry. Returns 1 with *out set when it played this frame. */
+static int bot_step(int may_play, int force_side, int write, uint32_t *out)
+{
+    Mvc2Fighter me, opp;
+    uint8_t *e;
+    uint32_t in = 0;
+    int m, i, ms, os;
+
+    if (!s_on || !may_play || !mvc2_match_on()) {
+        if (s_side >= 0 && !mvc2_match_on()) { s_side = -1; s_nhist = 0; s_plan.name = NULL; }
+        return 0;
+    }
+    if (s_side < 0) {                                   /* a new match: the CPU's side, else the wanted side, else 2 */
+        s_side = force_side >= 0 ? force_side : s_side_want >= 0 ? s_side_want : 1;
+        if (force_side < 0 && s_side_want < 0)
+            for (i = 0; i < 2; i++) if (GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)point_slot(i))[F_CPU]) s_side = i;
+        s_rng = 0x9E3779B9u ^ (uint32_t)s_side * 7919u ^ s_seed * 2654435761u;
+        s_nhist = 0; s_combo = 0; s_assist_cool = 300; memset(&s_plan, 0, sizeof s_plan);
+        s_opp_idle = 0; s_opp_busy = 0; s_opp_move = NULL;
+        snprintf(s_status, sizeof s_status, "plays side %d", s_side + 1);
+    }
+    if (write)
+        for (m = 0; m < 3; m++) GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(s_side, m))[F_CPU] = 0;
+    ms = point_slot(s_side); os = point_slot(1 - s_side);
+    if (!mvc2_fighter_read(ms, &me) || !mvc2_fighter_read(os, &opp)) return 0;
+    s_hist[s_nhist++ % HIST] = opp;
+    s_frame++;
+    watch_opponent(&opp);
+    if (s_assist_cool > 0) s_assist_cool--;
+
+    {
+        static char last[96];
+        think(&me, &opp);
+        if (s_log && s_frame % 300 == 0) {           /* both teams' health, for scoring tests */
+            int t[2] = { 0, 0 }, sd;
+            Mvc2Fighter q;
+            for (sd = 0; sd < 2; sd++)
+                for (m = 0; m < 3; m++)
+                    if (mvc2_fighter_read(MVC2_FIGHTER_SLOT(sd, m), &q) && q.health > 0) t[sd] += q.health;
+            fprintf(s_log, "%6u  TEAMS bot %d opponent %d\n", s_frame, t[s_side], t[1 - s_side]);
+        }
+        if (s_log && strcmp(last, s_status)) {
+            memcpy(last, s_status, sizeof last);
+            fprintf(s_log, "%6u  me %3d %-10s x%5.0f  opp %3d %-10s x%5.0f  %s\n", s_frame, me.health, mvc2_state_name(me.state), me.x,
+                    opp.health, mvc2_state_name(opp.state), opp.x, s_status);
+            fflush(s_log);
+        }
+    }
+    if (s_plan.name && s_plan.t < s_plan.len) {
+        for (i = 0; i < s_plan.nseg; i++)
+            if (s_plan.t >= s_plan.seg[i].from && s_plan.t < s_plan.seg[i].to) in |= s_plan.seg[i].bits;
+        if (!s_plan.absolute) in = mirror(in, me.facing);   /* the library's inputs are written facing right */
+        s_plan.t++;
+    }
+
+    *out = in;
+    if (!write) return 1;
+    e = GP(RAW_PADS + RAW_STRIDE * (uint32_t)s_side);
+    if (e[0] != 1) { static const uint8_t hdr[4] = { 0x01, 0x63, 0x01, 0x00 }; memcpy(e, hdr, 4); }
+    *(uint32_t *)(e + 8) = in;
+    return 1;
+}
+
+void mvc2_bot_pad_hook(int may_play) { uint32_t in; bot_step(may_play, -1, 1, &in); }
+
+/* Netplay tests (MVC2_BOT_NET=1, mvc2_netplay.c): the bot plays this PC's player. Called once per new frame (never
+ * while frames are re-run), from what that frame shows; it changes nothing in the game's memory, so both PCs stay
+ * the same and the input goes through rollback like a person's. Returns 1 with *in set during a match. */
+int mvc2_bot_net_input(int side, uint32_t *in) { return bot_step(1, side, 0, in); }
+
+int mvc2_bot_on(void) { return s_on; }
+
+void mvc2_bot_status(char *out, size_t n)
+{
+    if (!s_on) snprintf(out, n, "bot off (F10)");
+    else if (s_side < 0) snprintf(out, n, "bot on, level %d: waiting for a match", s_level);
+    else snprintf(out, n, "bot P%d level %d: %s", s_side + 1, s_level, s_status);
+}
+
+void mvc2_bot_toggle(void)
+{
+    s_on = !s_on;
+    s_side = -1;
+}
+
+void mvc2_bot_init(void)
+{
+    if (getenv("MVC2_BOT_EXP")) s_exp = atoi(getenv("MVC2_BOT_EXP"));
+    const char *v;
+    if ((v = getenv("MVC2_BOT")) != NULL && atoi(v)) s_on = 1;
+    if ((v = getenv("MVC2_BOT_LEVEL")) != NULL) { s_level = atoi(v); if (s_level < 1) s_level = 1; if (s_level > 10) s_level = 10; }
+    if ((v = getenv("MVC2_BOT_SIDE")) != NULL) s_side_want = atoi(v) ? 1 : 0;
+    if ((v = getenv("MVC2_BOT_LOG")) != NULL) s_log = fopen(v, "w");
+    if ((v = getenv("MVC2_BOT_SEED")) != NULL) s_seed = (uint32_t)strtoul(v, NULL, 10);
+}

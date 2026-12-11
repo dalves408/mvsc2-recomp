@@ -88,6 +88,8 @@ set(GAME_SOURCES
     src/mvc2_paths.c
     src/mvc2_netplay.c
     src/mvc2_fighters.c
+    src/mvc2_bot_moves.c
+    src/mvc2_bot.c
     src/sprite_filter.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c

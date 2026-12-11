@@ -35,19 +35,31 @@
 enum {
     MVC2_ST_STAND = 0, MVC2_ST_WALK = 1, MVC2_ST_JUMP_START = 2, MVC2_ST_AIR = 3, MVC2_ST_LAND = 4,
     MVC2_ST_CROUCH_DOWN = 5, MVC2_ST_CROUCH = 6, MVC2_ST_CROUCH_UP = 7, MVC2_ST_DASH = 10, MVC2_ST_BLOCK = 18,
-    MVC2_ST_NORMAL = 20, MVC2_ST_SPECIAL = 21, MVC2_ST_HIT = 32
+    MVC2_ST_NORMAL = 20, MVC2_ST_SPECIAL = 21, MVC2_ST_HYPER = 29, MVC2_ST_BACKDASH = 11, MVC2_ST_HIT = 32
 };
 
-/* The game's input bits as the pad hook writes them (mvc2_netplay.c, the raw entry +8) with the default Button
- * Config: directions twice (pad and stick), then the buttons. */
-#define MVC2_IN_UP      0x10000u
-#define MVC2_IN_DOWN    0x20000u
-#define MVC2_IN_LEFT    0x40000u
-#define MVC2_IN_RIGHT   0x80000u
+/* The game's input bits as the pad hook writes them (mvc2_netplay.c, the raw entry +8): the d-pad, the buttons as the
+ * Xbox pad has them (X Y A B White Black, the triggers) and the stick again in the high bits. With the default Button
+ * Config the buttons do what the names say (checked with Ryu: quarter circle forward + a punch throws a fireball...). */
+#define MVC2_IN_UP      0x0001u
+#define MVC2_IN_DOWN    0x0002u
+#define MVC2_IN_LEFT    0x0004u
+#define MVC2_IN_RIGHT   0x0008u
+#define MVC2_IN_LK      0x0010u   /* A */
+#define MVC2_IN_HK      0x0020u   /* B */
+#define MVC2_IN_KK      0x0040u   /* Black: both kicks */
+#define MVC2_IN_A1      0x0080u   /* left trigger: partner A */
+#define MVC2_IN_LP      0x0100u   /* X */
+#define MVC2_IN_HP      0x0200u   /* Y */
+#define MVC2_IN_PP      0x0400u   /* White: both punches (dash) */
+#define MVC2_IN_A2      0x0800u   /* right trigger: partner B */
+#define MVC2_IN_TAUNT   0x4000u   /* Back */
+#define MVC2_IN_START   0x8000u
 
-#define MVC2_GAME_MODE   0x005E9184u   /* u32: 7 while a match is on */
+#define MVC2_GAME_MODE   0x005E9184u   /* u32: 7 while an Arcade match is on, 128 a Versus match */
 #define MVC2_TIMER       0x005F8F00u   /* u8: the round timer as shown (99 down; one step every 96 frames) */
 #define MVC2_MODE_MATCH  7u
+#define MVC2_MODE_VERSUS 128u
 
 typedef struct {
     int point, character, side, facing, state, prev_state, stun, health, red;
@@ -55,6 +67,7 @@ typedef struct {
     uint32_t anim, action;
 } Mvc2Fighter;
 
+int mvc2_match_on(void);
 /* Reads a fighter (slot 0-5) from guest memory. Returns 0 when no match is on. */
 int mvc2_fighter_read(int slot, Mvc2Fighter *out);
 const char *mvc2_char_name(int id);
