@@ -184,9 +184,10 @@ def main():
         check(ga.get('side') == '1' and gc.get('side') == '2', 'the winner keeps its side, the next in line takes the other')
         check(b.wait('G', timeout=0.5) is None, 'the loser is not put back in line without Ready')
         m2 = int(ga['match'])
-        c.close()
+        c.send('Q')
         x = kv(a.wait('X') or b'')
         check(x.get('result') == 'forfeit' and x.get('winner') == '1', 'leaving mid-match loses it')
+        c.close()
 
         print('disagreeing results')
         a.drain(); b.drain()
@@ -201,11 +202,11 @@ def main():
         print('win-streak cap')
         cmd('set streak_cap 1')
         a.send('R'); b.send('R')
-        ga = kv(a.wait('G') or b'')
+        ga = kv(a.wait('G', timeout=10) or b'')
         m4 = int(ga.get('match', 0))
         a.send('M', 'match=%d\nwinner=1' % m4); b.send('M', 'match=%d\nwinner=1' % m4)
-        a.wait('X')
-        r = a.room(lambda r: r.get('match') == '0' and r.get('line') == '1')
+        a.wait('X', timeout=10)
+        r = a.room(lambda r: r.get('match') == '0' and r.get('line') == '1', timeout=10)
         check(r is not None, 'a winner at the cap goes to the back of the line by itself')
         cmd('set streak_cap 0')
         a.send('U')
@@ -275,6 +276,99 @@ def main():
         check(a.wait('G', timeout=1.5) is None, 'a paused line starts no match')
         cmd('resume')
         check(a.wait('G') is not None, 'resuming starts the next match')
+
+        print('restarting games')
+        mr = int(kv(b.wait('G') or b'').get('match', 0))
+
+        def back(old, token, name):
+            n = Client(name, install=old.install, hello=False)
+            n.send('H', 'proto=1\nbuild=%s\nid=%s\nname=%s\nport=7000\nresume=%s' % (BUILD, old.install, name, token))
+            return n
+        check(wa.get('token') and len(wa['token']) == 32 and wa['token'] != wb.get('token'), 'each person gets a resume token')
+        a.close(); b.close()                     # both games restart into the match
+        time.sleep(0.3)
+        a2, b2 = back(a, wa['token'], 'Ana'), back(b, wb['token'], 'Ben')
+        w2 = kv(a2.wait('W') or b'')
+        b2.wait('W')
+        check(w2.get('you') == wa.get('you') and w2.get('name') == 'Ana', 'a restarted game gets its place back')
+        a2.send('M', 'match=%d\nwinner=1' % mr); b2.send('M', 'match=%d\nwinner=1' % mr)
+        x = kv(a2.wait('X') or b'')
+        check(x.get('match') == str(mr) and x.get('result') == 'ok', 'the match carries on after both games restart')
+        bogus = Client('Zed', hello=False)        # another install with Ana's token: not Ana
+        bogus.send('H', 'proto=1\nbuild=%s\nid=%s\nname=Zed\nport=7000\nresume=%s' % (BUILD, bogus.install, wa['token']))
+        wz = kv(bogus.wait('W') or b'')
+        check(wz.get('you') and wz.get('you') != wa.get('you') and wz.get('name') == 'Zed', "another install can't take a place with someone's token")
+        bogus.send('Q'); bogus.close()
+        ivy = Client('Ivy')
+        wi = kv(ivy.wait('W') or b'')
+        a2.send('R'); b2.send('R')
+        g = kv(a2.wait('G') or b'')
+        b2.wait('G')
+        mi = int(g.get('match', 0))
+        host = a2 if g.get('side') == '1' else b2
+        host.send('I', inputs(mi, 0, 100, fb=8))
+        time.sleep(0.3)
+        ivy.close()                              # the spectator's game restarts to watch
+        time.sleep(0.3)
+        ivy2 = back(ivy, wi['token'], 'Ivy')
+        v = ivy2.wait('V')
+        i = ivy2.wait('I')
+        check(v is not None and i is not None and struct.unpack('<II', i[4:12][:8]) == (0, 100 | (8 << 16)),
+              'a spectator coming back gets the match from its first frame')
+
+        print('UDP: registration, relay')
+        check(g.get('auto') == '1' and g.get('unlock') == '1', "a match start carries the room's rules (unlock, auto)")
+        srv_addr = ('127.0.0.1', PORT)
+        side_a = g.get('side')
+        tok1, tok2 = (wa['token'], wb['token']) if side_a == '1' else (wb['token'], wa['token'])
+        u1, u2, ux = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(3))
+        for u in (u1, u2, ux):
+            u.bind(('127.0.0.1', 0))
+            u.settimeout(2)
+
+        def reg(u, tok, m):
+            u.sendto(b'MVP1' + tok.encode() + struct.pack('<I', m), srv_addr)
+            try:
+                return u.recvfrom(64)[0]
+            except OSError:                  # a timeout, or (Windows) a reset after an unanswered packet
+                return None
+
+        r1 = reg(u1, tok1, mi)
+        check(r1 is not None and r1[:4] == b'MVPE' and r1[4:10] == bytes(6), 'registering is answered; the other player is not known yet')
+        r2 = reg(u2, tok2, mi)
+        check(r2 is not None and r2[4:8] == socket.inet_aton('127.0.0.1') and struct.unpack('>H', r2[8:10])[0] == u1.getsockname()[1],
+              "the second player learns the first one's address")
+        r1 = reg(u1, tok1, mi)
+        check(r1 is not None and struct.unpack('>H', r1[8:10])[0] == u2.getsockname()[1], "and the first the second's")
+        check(reg(ux, tok1[:-1] + ('0' if tok1[-1] != '0' else '1'), mi) is None, 'a wrong token gets no answer')
+        check(reg(ux, tok1, mi + 1) is None, 'another match number gets no answer')
+        u1.sendto(b'x' * 332, srv_addr)
+        try:
+            d = u2.recvfrom(2000)[0]
+        except OSError:
+            d = None
+        u2.sendto(b'y' * 332, srv_addr)
+        try:
+            e = u1.recvfrom(2000)[0]
+        except OSError:
+            e = None
+        check(d == b'x' * 332 and e == b'y' * 332, "the server relays the two players' packets both ways")
+        ux.sendto(b'z' * 332, srv_addr)
+        u2.settimeout(0.5)
+        try:
+            z = u2.recvfrom(2000)[0]
+        except OSError:
+            z = None
+        check(z is None, 'nothing is relayed for anyone else')
+        for u in (u1, u2, ux):
+            u.close()
+
+        cmd('set resume_secs 2')
+        other = b2 if host is a2 else a2
+        other.close()
+        x = kv(host.wait('X', timeout=8) or b'')
+        check(x.get('result') == 'forfeit' and x.get('winner') == g.get('side'), 'a game that does not come back loses the match')
+        cmd('set resume_secs 60')
 
         print('files')
         ini = open(os.path.join(data, 'lobby.ini')).read()

@@ -15,6 +15,8 @@
  * Netplay tab: the host's address, the UDP port and the input delay ([netplay] address, port, delay), and buttons that
  * start the game as host or joined (mvc2_recomp.exe --host <port> / --join <address>:<port>, src/mvc2_netplay.c). The
  * game's F1 menu can restart into a session with the same settings.
+ * Room tab: a lobby room's address and the name to show there ([lobby] server, name), and a button that starts the
+ * game in the room (mvc2_recomp.exe --lobby <address>, src/mvc2_room.c; the server is lobby/mvc2_lobby.c).
  * Report a problem: opens the logs folder (the game's own logs, data\logs) with the newest
  * selected, and a new GitHub issue filled in with the game version and the PC.
  *
@@ -115,8 +117,8 @@ static const VideoOpt VIDEO[NVIDEO] = {
     { "VSync",          "vsync",            2, T_OFFON,   V_OFFON,  1 },
 };
 
-enum { PAGE_VIDEO, PAGE_CONTROLS, PAGE_TEXTURES, PAGE_EXTRAS, PAGE_NETPLAY, PAGE_COUNT };
-static const char *const TABS[PAGE_COUNT] = { "VIDEO", "CONTROLS", "TEXTURES", "EXTRAS", "NETPLAY" };
+enum { PAGE_VIDEO, PAGE_CONTROLS, PAGE_TEXTURES, PAGE_EXTRAS, PAGE_NETPLAY, PAGE_ROOM, PAGE_COUNT };
+static const char *const TABS[PAGE_COUNT] = { "VIDEO", "CONTROLS", "TEXTURES", "EXTRAS", "NETPLAY", "ROOM" };
 enum { B_RESET, B_REPORT, B_SAVE, B_CLOSE, B_COUNT };
 static const char *const B_TXT[B_COUNT] = { "RESET DEFAULTS", "REPORT A PROBLEM", "SAVE", "CLOSE" };
 static const int B_W[B_COUNT] = { 176, 204, 120, 120 };
@@ -129,7 +131,8 @@ static int s_unlock_on;
 static int s_rumble_on = 1;
 static char s_net_addr[64], s_net_port[8] = "7000";
 static int s_net_delay = 2;
-static RECT s_net_r[2];                       /* Netplay page: Host, Join */
+static RECT s_net_r[3];                       /* Netplay page: Host, Join; Room page: Join the room */
+static char s_room_addr[128], s_room_name[24];
 static int s_hover_net = -1;
 static int s_key[MVC2_KEYMAP_COUNT][2];
 static int s_vsel[NVIDEO];                    /* chosen index of each video option */
@@ -289,6 +292,22 @@ static void load_netplay(void)
     if (s_net_delay < 0 || s_net_delay > 8) s_net_delay = 2;
 }
 
+static void load_room(void)
+{
+    char path[MAX_PATH];
+    ini_path(path, sizeof path, 0);
+    GetPrivateProfileStringA("lobby", "server", "", s_room_addr, sizeof s_room_addr, path);
+    GetPrivateProfileStringA("lobby", "name", "", s_room_name, sizeof s_room_name, path);
+}
+
+static int save_room(void)
+{
+    char path[MAX_PATH];
+    ini_path(path, sizeof path, 1);
+    return WritePrivateProfileStringA("lobby", "server", s_room_addr, path)
+        && WritePrivateProfileStringA("lobby", "name", s_room_name, path);
+}
+
 static int net_port(void) { int p = atoi(s_net_port); return p > 0 && p < 65536 ? p : 0; }
 
 static int save_netplay(void)
@@ -431,6 +450,7 @@ static int px(int v) { return (int)(v * s_scale + 0.5f); }
 /* ---- the rows of the settings pages --------------------------------------------------------------- */
 enum { X_UNLOCK, X_RUMBLE };
 enum { N_ADDR, N_PORT, N_DELAY };
+enum { R_ADDR, R_NAME };
 static const char *const T_DELAY[] = { "None", "1 frame (17 ms)", "2 frames (33 ms)", "3 frames (50 ms)", "4 frames (67 ms)",
                                        "5 frames (83 ms)", "6 frames (100 ms)", "7 frames (117 ms)", "8 frames (133 ms)" };
 
@@ -442,6 +462,7 @@ static int row_count(int page)
     case PAGE_TEXTURES: return 1;
     case PAGE_EXTRAS: return 2;
     case PAGE_NETPLAY: return 3;
+    case PAGE_ROOM: return 2;
     }
     return 0;
 }
@@ -464,6 +485,7 @@ static const char *row_value(int page, int row)
     case PAGE_TEXTURES: return s_tex_installed ? T_OFFON[s_tex_on] : "Not installed";
     case PAGE_EXTRAS: return T_OFFON[row == X_UNLOCK ? s_unlock_on : s_rumble_on];
     case PAGE_NETPLAY: return row == N_ADDR ? s_net_addr : row == N_PORT ? s_net_port : T_DELAY[s_net_delay];
+    case PAGE_ROOM: return row == R_ADDR ? s_room_addr : s_room_name;
     }
     return "";
 }
@@ -510,6 +532,7 @@ static void page_hint(void)
         break;
     case PAGE_EXTRAS: status("Unlock everything applies the next time the game starts; Strong rumble at once in the F1 menu."); break;
     case PAGE_NETPLAY: status("Click the address or port and type. Host or Join saves and starts the game."); break;
+    case PAGE_ROOM: status("Click the address or name and type. Join the room saves and starts the game."); break;
     }
 }
 
@@ -598,6 +621,10 @@ static void do_reset(void)
         snprintf(s_net_port, sizeof s_net_port, "7000");
         s_net_delay = 2;
         status("UDP port 7000, input delay 2 frames. Click Save to keep it.");
+    } else if (s_page == PAGE_ROOM) {
+        status("The room's address and your name have no defaults: type them.");
+        refresh();
+        return;
     } else if (s_page == PAGE_TEXTURES) {
         s_tex_on = 1;
         status("Hi-res textures switched on. Click Save to keep it.");
@@ -610,7 +637,7 @@ static void do_reset(void)
 
 static int do_save(void)
 {
-    if (!save_video() || !save_keys() || !save_textures() || !save_extras() || !save_netplay()) {
+    if (!save_video() || !save_keys() || !save_textures() || !save_extras() || !save_netplay() || !save_room()) {
         MessageBoxA(s_main, "The settings could not be saved.", TITLE, MB_ICONERROR);
         return 0;
     }
@@ -809,7 +836,7 @@ static void text_row(HDC dc, const UiFonts *f, int x0, int x1, int y, int h, int
     SetRect(&lab, x0 + px(14), y, x0 + (x1 - x0) / 2, y + h);
     ui_text(dc, f->body, sel ? UI_WHITE : UI_TEXT, &lab, label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     SetRect(&box, x0 + (x1 - x0) / 2, y + px(3), x1 - px(8), y + h - px(3));
-    snprintf(t, sizeof t, "%s%s", row == N_ADDR ? s_net_addr : s_net_port, sel ? "_" : "");
+    snprintf(t, sizeof t, "%s%s", row_value(s_page, row), sel ? "_" : "");
     ui_key_slot(dc, f, &box, t[0] ? t : hint, sel, 0, s_hover_row == row);
     add_hit(H_ROW, row, 0, &r);
 }
@@ -845,20 +872,42 @@ static void draw_netplay(HDC dc, const UiFonts *f, int w)
         ui_button(dc, f, &s_net_r[i], i ? "JOIN GAME" : "HOST A GAME", 1, 0, s_hover_net == i);
 }
 
-/* Save, then start the game beside this program as host or joined. */
+static void draw_room(HDC dc, const UiFonts *f, int w)
+{
+    RECT sec, box;
+    int x0 = px(44), x1 = w - px(44), y;
+    SetRect(&sec, x0, px(124), x1, px(154));
+    ui_section(dc, f, &sec, "PLAY IN A ROOM");
+    SetRect(&box, x0, px(164), x1, px(400));
+    y = box.top + ui_note_box(dc, f, &box,
+        "A room is a server where several players take turns: get in line, and when your turn comes you play the "
+        "winner of the last match. Everyone else watches, and chats beside the game (F2 hides the panel, T types). "
+        "The one who runs the room gives you its address, like 192.168.1.20 or myroom.example.com:7400. Everyone needs "
+        "this same version of the game. Matches start from a fresh save; yours is not changed.") + px(12);
+    text_row(dc, f, x0, x1, y, px(36), R_ADDR, "Room's address", "type it here");
+    y += px(42);
+    text_row(dc, f, x0, x1, y, px(36), R_NAME, "Your name in the room", "your PC's name");
+    y += px(52);
+    SetRect(&s_net_r[2], x0 + (x1 - x0) / 4, y, x1 - (x1 - x0) / 4, y + px(42));
+    ui_button(dc, f, &s_net_r[2], "JOIN THE ROOM", 1, 0, s_hover_net == 2);
+}
+
+/* Save, then start the game beside this program as host or joined (join 2: in the room). */
 static void net_start(HWND h, int join)
 {
     char exe[MAX_PATH], dir[MAX_PATH], cmd[MAX_PATH + 160], *slash;
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     if (!net_port()) { status("The UDP port must be a number from 1 to 65535."); refresh(); return; }
-    if (join && !s_net_addr[0]) { s_sel = N_ADDR; status("Type the host's address first."); refresh(); return; }
+    if (join == 2 && !s_room_addr[0]) { s_sel = R_ADDR; status("Type the room's address first."); refresh(); return; }
+    if (join == 1 && !s_net_addr[0]) { s_sel = N_ADDR; status("Type the host's address first."); refresh(); return; }
     if (!do_save()) return;
     if (!GetModuleFileNameA(NULL, exe, sizeof exe) || (slash = strrchr(exe, '\\')) == NULL) return;
     *slash = 0;
     snprintf(dir, sizeof dir, "%s", exe);
     strcat(exe, "\\mvc2_recomp.exe");
-    if (join) snprintf(cmd, sizeof cmd, "\"%s\" --join %s:%d", exe, s_net_addr, net_port());
+    if (join == 2) snprintf(cmd, sizeof cmd, "\"%s\" --lobby %s", exe, s_room_addr);
+    else if (join) snprintf(cmd, sizeof cmd, "\"%s\" --join %s:%d", exe, s_net_addr, net_port());
     else snprintf(cmd, sizeof cmd, "\"%s\" --host %d", exe, net_port());
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
@@ -869,7 +918,8 @@ static void net_start(HWND h, int join)
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    status(join ? "The game started and is joining. Its window title shows the connection."
+    status(join == 2 ? "The game started and is joining the room. The panel at the right shows it."
+         : join ? "The game started and is joining. Its window title shows the connection."
                 : "The game started as host and waits for the other player. Its window title shows the connection.");
     refresh();
     (void)h;
@@ -889,13 +939,14 @@ static void draw(HDC dc, int w, int h)
     ui_header(dc, &f, &band, STRIP, "SETTINGS", TABS, PAGE_COUNT, s_page, s_hover_tab, s_tab_r);
     s_nhits = 0;
     SetRectEmpty(&s_dl_r);                        /* each page that has a button sets it */
-    SetRectEmpty(&s_net_r[0]); SetRectEmpty(&s_net_r[1]);
+    SetRectEmpty(&s_net_r[0]); SetRectEmpty(&s_net_r[1]); SetRectEmpty(&s_net_r[2]);
     switch (s_page) {
     case PAGE_VIDEO: draw_video(dc, &f, w); break;
     case PAGE_CONTROLS: draw_controls(dc, &f, w); break;
     case PAGE_TEXTURES: draw_textures(dc, &f, w); break;
     case PAGE_EXTRAS: draw_extras(dc, &f, w); break;
     case PAGE_NETPLAY: draw_netplay(dc, &f, w); break;
+    case PAGE_ROOM: draw_room(dc, &f, w); break;
     }
     /* the status line and the buttons */
     SetRect(&st, px(44), h - px(92), w - px(44), h - px(64));
@@ -1113,7 +1164,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         for (i = 0; i < B_COUNT; i++) if (PtInRect(&s_btn_r[i], p)) b = i;
         for (i = 0; i < PAGE_COUNT; i++) if (PtInRect(&s_tab_r[i], p)) t = i;
         dl = PtInRect(&s_dl_r, p);
-        nb = PtInRect(&s_net_r[0], p) ? 0 : PtInRect(&s_net_r[1], p) ? 1 : -1;
+        nb = PtInRect(&s_net_r[0], p) ? 0 : PtInRect(&s_net_r[1], p) ? 1 : PtInRect(&s_net_r[2], p) ? 2 : -1;
         if (row != s_hover_row || col != s_hover_col || b != s_hover_btn || t != s_hover_tab || dl != s_hover_dl
             || nb != s_hover_net) {
             s_hover_row = row; s_hover_col = col; s_hover_btn = b; s_hover_tab = t; s_hover_dl = dl; s_hover_net = nb;
@@ -1155,7 +1206,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 tex_job_toggle(h);
                 return 0;
             }
-            for (i = 0; i < 2; i++)
+            for (i = 0; i < 3; i++)
                 if (PtInRect(&s_net_r[i], p)) { net_start(h, i); return 0; }
         }
         ht = hit_at(x, y);
@@ -1197,12 +1248,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (s_listen) return 0;
         break;
     case WM_CHAR:                                /* the Netplay page's address and port */
-        if (s_page == PAGE_NETPLAY && (s_sel == N_ADDR || s_sel == N_PORT) && !s_listen) {
-            char *t = s_sel == N_ADDR ? s_net_addr : s_net_port;
-            size_t n = strlen(t), max = s_sel == N_ADDR ? sizeof s_net_addr - 1 : 5;
+        if (((s_page == PAGE_NETPLAY && (s_sel == N_ADDR || s_sel == N_PORT)) || (s_page == PAGE_ROOM && s_sel >= 0))
+            && !s_listen) {
+            int room = s_page == PAGE_ROOM, name = room && s_sel == R_NAME;
+            char *t = room ? (name ? s_room_name : s_room_addr) : s_sel == N_ADDR ? s_net_addr : s_net_port;
+            size_t n = strlen(t), max = room ? (name ? sizeof s_room_name - 1 : sizeof s_room_addr - 1)
+                                             : s_sel == N_ADDR ? sizeof s_net_addr - 1 : 5;
             if (w == '\b') { if (n) t[n - 1] = 0; }
-            else if (n < max && (s_sel == N_PORT ? (w >= '0' && w <= '9')
-                                                 : ((w < 128 && isalnum((int)w)) || w == '.' || w == '-' || w == ':'))) {
+            else if (n < max && (name ? (w >= 32 && w < 127 && w != '=' && w != ',')
+                                 : !room && s_sel == N_PORT ? (w >= '0' && w <= '9')
+                                 : ((w < 128 && isalnum((int)w)) || w == '.' || w == '-' || w == ':'))) {
                 t[n] = (char)w; t[n + 1] = 0;
             } else return 0;
             s_dirty = 1;
@@ -1258,6 +1313,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     load_textures();
     load_extras();
     load_netplay();
+    load_room();
     load_borders();
     s_badge = (HICON)LoadImageA(inst, MAKEINTRESOURCEA(1), IMAGE_ICON, 256, 256, 0);
     memset(&wc, 0, sizeof wc);

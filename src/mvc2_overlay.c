@@ -621,6 +621,15 @@ static int key_hook(unsigned w, long l, int down)
         if (down && !repeat) mvc2_fighters_toggle();
         return 1;
     }
+    {   /* the room panel (mvc2_panel.c), in a lobby room only: F2 hides or shows it, T types into its chat */
+        extern int mvc2_room_active(void);
+        extern void mvc2_panel_toggle(void);
+        extern int mvc2_panel_chat_key(void);
+        if (mvc2_room_active() && !s_active) {
+            if (w == VK_F2) { if (down && !repeat) mvc2_panel_toggle(); return 1; }
+            if (w == 'T') { if (down && !repeat) mvc2_panel_chat_key(); return 1; }
+        }
+    }
     if (w == VK_F1) {
         if (down && !repeat) {
             if (!s_active) open_overlay(1);

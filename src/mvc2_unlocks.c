@@ -64,6 +64,9 @@ void mvc2_unlocks_set(int on)
         WritePrivateProfileStringA("game", "unlock_all", on ? "1" : "0", path);
 }
 
+/* A lobby match: the room's rule for this run, whatever the setting (before anything reads it). */
+void mvc2_unlocks_force(int on) { s_active = on != 0; }
+
 /* What this run uses. */
 int mvc2_unlocks_active(void)
 {

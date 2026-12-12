@@ -382,7 +382,7 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
                const char *const *tabs, int ntabs, int active, int hover, RECT *tab_rects)
 {
     RECT strip, t;
-    int x, i, sh = ui_px(f, 24), ex = ui_px(f, 3);
+    int x, i, sh = ui_px(f, 24), ex = ui_px(f, 3), tab_pad;
     /* the white strip, its type in red at the right */
     SetRect(&strip, band->left - ui_px(f, 44), band->top, band->right + ui_px(f, 44), band->top + sh);
     fill(dc, &strip, UI_STRIP);
@@ -408,8 +408,17 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
     if (!tabs)
         return;
     x = t.left + ui_text_w(dc, f->title, title) + ui_px(f, 40);
+    {   /* too many tabs for the band: less room around and between the letters */
+        int pad = ui_px(f, 34), total = 0;
+        for (i = 0; i < ntabs; i++) total += spaced_w(dc, f->head, tabs[i], ex) + pad + ui_px(f, 8);
+        if (x + total > band->right) {
+            ex = ui_px(f, 1);
+            pad = ui_px(f, 18);
+        }
+        tab_pad = pad;
+    }
     for (i = 0; i < ntabs; i++) {
-        int w = spaced_w(dc, f->head, tabs[i], ex) + ui_px(f, 34);
+        int w = spaced_w(dc, f->head, tabs[i], ex) + tab_pad;
         RECT tr;
         SetRect(&tr, x, t.top + (t.bottom - t.top) / 2 - ui_px(f, 17), x + w, t.top + (t.bottom - t.top) / 2 + ui_px(f, 17));
         if (i == active)

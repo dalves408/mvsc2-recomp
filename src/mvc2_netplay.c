@@ -34,6 +34,8 @@
  *   MVC2_NET_FUZZ=<seed> (random input in matches), MVC2_BOT_NET=1 with MVC2_BOT=1 (the bot plays this PC's
  *   player in matches; after MVC2_NET_FEED's end when both are set).
  *   MVC2_PROBE=<file> with MVC2_NET_PLAY: input experiments from one moment of the replay (probe_run, for the bot).
+ *   MVC2_NET_WATCH=1          watch a lobby match: both players' inputs arrive from the lobby server (mvc2_room.c,
+ *                             mvc2_net_watch_feed) and are played from the session's first frame, a little behind.
  *
  * The rollback state is the game's own memory only (the .data section by default), copied at the top of the frame
  * loop where the main thread holds no game locks. Threads, GPU and sound keep running and are never rewound. */
@@ -68,7 +70,7 @@ extern void sub_00285ED0(void);
 #define RING        128             /* input ring, frames */
 #define MAX_RB      15
 
-enum { M_OFF, M_RECORD, M_PLAY, M_SYNCTEST, M_NET };
+enum { M_OFF, M_RECORD, M_PLAY, M_SYNCTEST, M_NET, M_WATCH };
 
 typedef struct { uint32_t lo, hi; } Range;
 
@@ -412,6 +414,11 @@ void mvc2_net_pad_hook(void)
     extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
     extern void mvc2_bot_team_hook(void);           /* MVC2_BOT_TEAM: the teams, set while a match loads */
     mvc2_bot_team_hook();
+    {   /* typing into the room's chat (mvc2_panel.c): the pads do nothing meanwhile */
+        extern int mvc2_panel_typing(void);
+        if (mvc2_panel_typing())
+            for (i = 0; i < RAW_COUNT; i++) G32(RAW_PADS + RAW_STRIDE * (uint32_t)i + 8) = 0;
+    }
     if (s_mode == M_OFF) { mvc2_bot_pad_hook(1); return; }
     if (!s_have_tmpl && GP(RAW_PADS)[0] == 1) {
         memcpy(s_tmpl, GP(RAW_PADS), 4);
@@ -661,8 +668,18 @@ static void note(const char *fmt, ...)
     xbox_fb_title_note = s_note;
 }
 
+/* The room's state, after the window title while no session shows its own (mvc2_room.c). */
+void mvc2_net_title(const char *s) { note("%s", s); }
+
 /* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
 int mvc2_net_session(void) { return s_mode == M_NET; }
+/* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
+uint32_t mvc2_net_frame_now(void) { return s_frame; }
+uint32_t mvc2_net_confirmed(void)
+{
+    uint32_t c = s_frame < s_remote_confirmed ? s_frame : s_remote_confirmed;
+    return c < s_local_next ? c : s_local_next;
+}
 void mvc2_net_status(char *out, size_t n)
 {
     const char *s = s_note_a;
@@ -678,6 +695,69 @@ void mvc2_net_set_delay(int d)
     if (d > 8) d = 8;
     if (d != s_delay) logf_("input delay %d -> %d (F1 menu) at frame %u", s_delay, d, s_frame);
     s_delay = d;
+}
+
+/* ---- getting connected through a lobby room (mvc2_room.c; the server: lobby/mvc2_lobby.c, "UDP") ------------------
+ * A match game registers its netplay socket with the room's server (UDP, the server's game port): "MVP1", its token,
+ * the match. The server answers "MVPE" with the other player's address and port as it sees them, which is the
+ * address their router shows the internet. The host sends small "MVPP" packets there, which opens its own router for
+ * the joiner's hellos (hole punching); the joiner says hello both to the address the server gave first (the host's
+ * own port, which works on a network or with a port forward) and to that one. Not connected 5 s after the server
+ * gave the host's address (the host is up): the joiner also says hello to the server, which then relays the two
+ * players' packets to each other (only theirs, for that match). MVC2_NET_RELAY=1 (tests): the relay only. */
+static void net_send(int type);
+static struct sockaddr_in s_lob, s_pub;
+static int      s_lob_on, s_pub_on, s_lob_relay_only, s_lob_relay_told;
+static char     s_lob_token[33];
+static uint32_t s_lob_match;
+static DWORD    s_lob_t0;
+static int same_addr(const struct sockaddr_in *a, const struct sockaddr_in *b)
+{
+    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
+}
+static void lob_init(void)
+{
+    extern int mvc2_room_match_info(char *server, size_t n, char *token, size_t tn, uint32_t *match);
+    char srv[256], host[256], port[16] = "7400";
+    const char *c;
+    struct addrinfo hints, *res = NULL;
+    if (!mvc2_room_match_info(srv, sizeof srv, s_lob_token, sizeof s_lob_token, &s_lob_match)) return;
+    c = strrchr(srv, ':');
+    if (c && !strchr(c + 1, ']')) {
+        snprintf(host, sizeof host, "%.*s", (int)(c - srv), srv);
+        snprintf(port, sizeof port, "%s", c + 1);
+    } else snprintf(host, sizeof host, "%s", srv);
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, port, &hints, &res) || !res) { logf_("lobby: cannot resolve %s for the UDP help", host); return; }
+    memcpy(&s_lob, res->ai_addr, sizeof s_lob);
+    freeaddrinfo(res);
+    s_lob_on = 1;
+    s_lob_t0 = GetTickCount();
+    s_lob_relay_only = getenv("MVC2_NET_RELAY") && atoi(getenv("MVC2_NET_RELAY"));
+}
+static void lob_tick(void)
+{
+    DWORD now = GetTickCount();
+    if (!s_lob_on) return;
+    {
+        char b[40];
+        memcpy(b, "MVP1", 4); memcpy(b + 4, s_lob_token, 32); memcpy(b + 36, &s_lob_match, 4);
+        sendto(s_sock, b, (int)sizeof b, 0, (struct sockaddr *)&s_lob, sizeof s_lob);
+    }
+    if (s_is_host) {
+        if (s_pub_on && !s_lob_relay_only) sendto(s_sock, "MVPP", 4, 0, (struct sockaddr *)&s_pub, sizeof s_pub);
+        return;
+    }
+    if (s_pub_on && !s_lob_relay_only && !same_addr(&s_pub, &s_peer)) {
+        struct sockaddr_in keep = s_peer;
+        s_peer = s_pub; net_send(P_HELLO); s_peer = keep;
+    }
+    if (s_lob_relay_only || (s_pub_on && now - s_lob_t0 > 5000)) {        /* the host is up: 5 s to connect directly */
+        struct sockaddr_in keep = s_peer;
+        if (!s_lob_relay_told++) logf_("no direct connection yet: also through the lobby server (relay)");
+        s_peer = s_lob; net_send(P_HELLO); s_peer = keep;
+    }
 }
 
 static void net_send(int type)
@@ -715,7 +795,22 @@ static void net_poll(void)
         struct sockaddr_in from;
         int fl = sizeof from, n = recvfrom(s_sock, (char *)&k, (int)sizeof k, 0, (struct sockaddr *)&from, &fl);
         uint32_t f, rp = (uint32_t)(1 - s_local_p);
-        if (n != (int)sizeof k || k.magic != MAGIC) break;
+        if (n < 0) break;
+        if (n >= 10 && !memcmp(&k, "MVPE", 4) && s_lob_on && same_addr(&from, &s_lob)) {   /* the other player's address */
+            uint8_t *b = (uint8_t *)&k;
+            struct sockaddr_in a;
+            memset(&a, 0, sizeof a);
+            a.sin_family = AF_INET;
+            memcpy(&a.sin_addr, b + 4, 4);
+            memcpy(&a.sin_port, b + 8, 2);
+            if (a.sin_addr.s_addr && a.sin_port && (!s_pub_on || !same_addr(&a, &s_pub))) {
+                if (!s_pub_on) s_lob_t0 = GetTickCount();
+                s_pub = a; s_pub_on = 1;
+                logf_("lobby: the other player is at %s:%u for the internet", inet_ntoa(a.sin_addr), ntohs(a.sin_port));
+            }
+            continue;
+        }
+        if (n != (int)sizeof k || k.magic != MAGIC) continue;
         s_last_rx = GetTickCount();
         if (k.ts_echo) {
             uint32_t r = s_last_rx - k.ts_echo - k.echo_hold;
@@ -745,6 +840,10 @@ static void net_poll(void)
         if (k.type == P_WELCOME && !s_is_host) {
             if (!s_connected) {
                 uint32_t g;
+                if (!same_addr(&from, &s_peer))
+                    logf_("connected through %s:%u%s", inet_ntoa(from.sin_addr), ntohs(from.sin_port),
+                          s_lob_on && same_addr(&from, &s_lob) ? " (the lobby server relays)" : "");
+                s_peer = from;
                 logf_("connected to host, delay %u", k.delay);
                 note("Netplay: player 2, connected (input delay %u)", k.delay);
                 if (k.delay <= 10 && (int)k.delay != s_delay) {   /* the host's delay: neutral first frames again */
@@ -816,6 +915,28 @@ static uint32_t test_input(uint32_t f, uint32_t p0)
     return p0;
 }
 
+/* Lobby matches (mvc2_room.c, [lobby] auto_versus): player 1 walks the menus from the boot to Versus' character
+ * select, by frame, as recorded in a session (both games start from the same fresh save and follow the same frames);
+ * player 2 waits meanwhile. Then the players' own pads. Taken from a recording of the menus: Start and A through the
+ * title and the mode menu, Versus, then the select screen. */
+static const struct { uint16_t frame, in; } AUTO_VS[] = {
+    {0, 0x0}, {1789, 0x8000}, {1791, 0x0}, {1855, 0x10}, {1864, 0x0}, {1950, 0x8000}, {1952, 0x0}, {2029, 0x10},
+    {2038, 0x0}, {2124, 0x8000}, {2128, 0x0}, {2209, 0x10}, {2218, 0x0}, {2779, 0x8}, {2791, 0x0}, {2959, 0x10},
+    {2971, 0x0}, {3180, 0x8}, {3188, 0x0},
+};
+#define AUTO_VS_END 3230u
+static int s_auto_vs;
+void mvc2_net_auto_versus(int on) { s_auto_vs = on != 0; }
+int mvc2_net_auto_versus_busy(void) { return s_auto_vs && s_mode == M_NET && s_frame < AUTO_VS_END; }
+static uint32_t auto_vs_input(uint32_t f)
+{
+    uint32_t in = 0;
+    size_t i;
+    if (s_local_p != 0) return 0;
+    for (i = 0; i < sizeof AUTO_VS / sizeof AUTO_VS[0] && AUTO_VS[i].frame <= f; i++) in = AUTO_VS[i].in;
+    return in;
+}
+
 static int net_delay_now(void)
 {
     int d = s_delay;
@@ -841,6 +962,10 @@ void mvc2_net_local_input(uint32_t p0, uint32_t p1)
      * receiver takes inputs by frame number, so each PC may change its own delay at any frame. */
     f = s_frame + (uint32_t)net_delay_now();
     if (s_feed || s_fuzz) p0 = test_input(s_local_next <= f ? f : s_local_next, p0);
+    if (s_auto_vs) {                          /* the walk to the character select wins over a test feed meanwhile */
+        uint32_t af = s_local_next <= f ? f : s_local_next;
+        if (af < AUTO_VS_END) p0 = auto_vs_input(af);
+    }
     if (s_local_next <= f) {
         while (s_local_next < f) { in_set(s_local_p, s_local_next, s_local_last_in); s_local_next++; }   /* delay grew */
         in_set(s_local_p, f, p0);
@@ -957,7 +1082,11 @@ static void net_frame(void)
     net_poll();
     if (!s_connected) {                       /* waiting for the other player: the game does not advance */
         static DWORD last;
-        if (!s_is_host && GetTickCount() - last > 250) { last = GetTickCount(); net_send(P_HELLO); }
+        if (GetTickCount() - last > 250) {
+            last = GetTickCount();
+            if (!s_is_host && !s_lob_relay_only) net_send(P_HELLO);
+            lob_tick();
+        }
         wait_vblank();
         return;
     }
@@ -1050,7 +1179,7 @@ static int s_readwait = 1;
 void mvc2_net_read_poll(uint32_t req)
 {
     DWORD t0;
-    if (!s_readwait || s_mode != M_NET || !req || (int8_t)GP(req + 1)[0] != 2 || GetCurrentThreadId() != s_main_tid) return;
+    if (!s_readwait || (s_mode != M_NET && s_mode != M_WATCH) || !req || (int8_t)GP(req + 1)[0] != 2 || GetCurrentThreadId() != s_main_tid) return;
     t0 = GetTickCount();
     while ((int8_t)GP(req + 1)[0] == 2 && GetTickCount() - t0 < 3000) Sleep(1);
     s_lw_waits++;
@@ -1330,8 +1459,82 @@ static void probe_run(void)
 }
 
 /* Replaces the main loop's call of the frame function. */
+/* ---- lobby: spectators, and the host's inputs for them -------------------------------------------------------- */
+/* A spectator's game (M_WATCH) runs the match from the session's first frame with both players' inputs as the host's
+ * game confirmed them; it starts after a short buffer and plays a little faster when far behind (joined mid-match). */
+static uint32_t *s_watch;                    /* in0, in1 per frame */
+static uint32_t  s_watch_n, s_watch_cap;     /* frames received (all of [0, s_watch_n)) */
+static int       s_watch_buffering = 1;
+#define WATCH_BUFFER 45                      /* frames held before playing (the host sends 4 batches a second) */
+
+int mvc2_net_watching(void) { return s_mode == M_WATCH; }
+void mvc2_net_watch_info(uint32_t *frame, uint32_t *have) { *frame = s_frame; *have = s_watch_n; }
+
+void mvc2_net_watch_feed(uint32_t first, uint32_t count, const uint8_t *d)
+{
+    uint32_t i;
+    if (first > s_watch_n || first + count <= s_watch_n) return;          /* a gap, or frames it has */
+    if (first + count > s_watch_cap) {
+        uint32_t cap = s_watch_cap ? s_watch_cap : 65536;
+        uint32_t *n;
+        while (cap < first + count) cap *= 2;
+        if (!(n = (uint32_t *)realloc(s_watch, (size_t)cap * 8))) return;
+        s_watch = n;
+        s_watch_cap = cap;
+    }
+    for (i = s_watch_n - first; i < count; i++) memcpy(&s_watch[(size_t)(first + i) * 2], d + (size_t)i * 8, 8);
+    s_watch_n = first + count;
+}
+
+static void watch_frame(void)
+{
+    uint32_t behind = s_watch_n - s_frame, runs, r;
+    if (s_watch_n <= s_frame) { s_watch_buffering = 1; wait_vblank(); return; }
+    if (s_watch_buffering) {
+        if (behind < WATCH_BUFFER) { wait_vblank(); return; }
+        s_watch_buffering = 0;
+    }
+    runs = behind > 600 ? 8 : behind > 3 * WATCH_BUFFER ? 2 : 1;           /* far behind: catch up */
+    for (r = 0; r < runs && s_frame < s_watch_n; r++) {
+        s_cur_in[0] = s_watch[(size_t)s_frame * 2];
+        s_cur_in[1] = s_watch[(size_t)s_frame * 2 + 1];
+        run_one(r + 1 < runs && behind > 600, s_frame);
+        s_frame++;
+    }
+    if (s_frame % 600 == 0) logf_("watch frame %u, %u received", s_frame, s_watch_n);
+}
+
+/* The host of a lobby match sends every frame whose inputs are final, both players', to the lobby server
+ * (mvc2_room.c batches them): never waits for it. */
+static uint32_t s_up_next;
+static void upload_inputs(void)
+{
+    extern int mvc2_room_streaming(void);
+    extern void mvc2_room_upload(uint32_t first, const uint32_t *in01, uint32_t count);
+    uint32_t upto = s_frame < s_remote_confirmed ? s_frame : s_remote_confirmed, f;
+    uint32_t buf[2 * 64];
+    if (!s_is_host || !mvc2_room_streaming()) return;
+    if (upto > s_local_next) upto = s_local_next;
+    while (s_up_next < upto) {
+        uint32_t n = 0;
+        for (f = s_up_next; f < upto && n < 64; f++, n++) {
+            if (!in_has(0, f) || !in_has(1, f)) { logf_("upload: frame %u's inputs are gone from the ring", f); s_up_next = upto; return; }
+            buf[n * 2] = s_in[0][f % RING];
+            buf[n * 2 + 1] = s_in[1][f % RING];
+        }
+        mvc2_room_upload(s_up_next, buf, n);
+        s_up_next += n;
+    }
+}
+
+void mvc2_net_upload_now(void) { upload_inputs(); }
+
 void mvc2_net_run_frame(void)
 {
+    {   /* the lobby (mvc2_room.c): messages, the match's start and result; once per real frame */
+        extern void mvc2_room_frame(void);
+        mvc2_room_frame();
+    }
     switch (s_mode) {
     case M_OFF:
         run_one(0, s_frame);
@@ -1373,6 +1576,10 @@ void mvc2_net_run_frame(void)
         return;
     case M_NET:
         net_frame();
+        upload_inputs();
+        return;
+    case M_WATCH:
+        watch_frame();
         return;
     }
 }
@@ -1400,6 +1607,22 @@ static void net_args(void)
             if (!getenv("MVC2_NET_MENURB")) _putenv_s("MVC2_NET_MENURB", "1");
         }
     }
+}
+
+/* Every PC of a session, spectators too, starts from the same, empty save: options and progress come from the save, and a
+ * difference would put the games out of step from the first menu. The player's own save is not touched. */
+static void fresh_save(void)
+{
+    extern const char *mvc2_data_dir(void);
+    char sd[MAX_PATH + 2];
+    SHFILEOPSTRUCTA op;
+    memset(sd, 0, sizeof sd);
+    snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
+    memset(&op, 0, sizeof op);
+    op.wFunc = FO_DELETE; op.pFrom = sd; op.fFlags = FOF_NO_UI;
+    if (GetFileAttributesA(sd) != INVALID_FILE_ATTRIBUTES) SHFileOperationA(&op);
+    CreateDirectoryA(sd, NULL);
+    _putenv_s("RECOMP_SAVE_DIR", sd);
 }
 
 void mvc2_net_init(void)
@@ -1466,6 +1689,10 @@ void mvc2_net_init(void)
         if (s_synctest_n < 1) s_synctest_n = 1;
         if (s_synctest_n > MAX_RB) s_synctest_n = MAX_RB;
         if (s_maxrb < s_synctest_n) s_maxrb = s_synctest_n;
+    } else if (getenv("MVC2_NET_WATCH")) {
+        s_mode = M_WATCH;
+        fresh_save();
+        note("Watching");
     } else if ((v = getenv("MVC2_NET")) != NULL) {
         WSADATA w;
         u_long nb = 1;
@@ -1497,20 +1724,9 @@ void mvc2_net_init(void)
             freeaddrinfo(res);
             s_have_peer = 1;
         }
+        lob_init();
         s_mode = M_NET;
-        /* Both PCs start from the same, empty save: options and progress come from the save, and a difference would put
-         * the two games out of step from the first menu. The player's own save is not touched. */
-        {
-            char sd[MAX_PATH + 2];
-            SHFILEOPSTRUCTA op;
-            memset(sd, 0, sizeof sd);
-            snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
-            memset(&op, 0, sizeof op);
-            op.wFunc = FO_DELETE; op.pFrom = sd; op.fFlags = FOF_NO_UI;
-            if (GetFileAttributesA(sd) != INVALID_FILE_ATTRIBUTES) SHFileOperationA(&op);
-            CreateDirectoryA(sd, NULL);
-            _putenv_s("RECOMP_SAVE_DIR", sd);
-        }
+        fresh_save();
         if (s_is_host) note("Netplay: waiting for player 2 (UDP port %u)", port);
         else note("Netplay: connecting to %s:%u", host, port);
         /* The first s_delay frames of each player are neutral. */

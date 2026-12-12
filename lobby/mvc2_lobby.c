@@ -7,10 +7,19 @@
  * spectators or the chat travels between them.
  *
  *   mvc2_lobby [--data <folder>] [--port <n>]
+ *   mvc2_lobby --install-service [--data <folder>] [--port <n>]     (Windows, as administrator; --uninstall-service)
  *
- * The data folder holds lobby.ini (settings), bans.txt, actions.log and history/<name>.jsonl (accepted matches).
+ * As a Windows service ("MvC2Lobby", runs as Local Service, starts with Windows) the data folder is by default
+ * %ProgramData%\MvC2 Lobby and the log goes to lobby.log in it. On Linux, packaging/mvc2-lobby.service runs it under
+ * systemd; packaging/Dockerfile builds the container (packaging/unraid/mvc2-lobby.xml is the Unraid template).
+ *
+ * The data folder holds lobby.ini (settings), bans.txt, actions.log, accounts.txt and sessions.txt (the web UI) and
+ * history/<name>.jsonl (accepted matches). The web UI (lobby_web.c) is on its own port, default 7401.
  * First-run settings can come from the environment (for Docker): MVC2_LOBBY_DATA, MVC2_LOBBY_NAME, MVC2_LOBBY_PORT,
  * MVC2_LOBBY_MAX, MVC2_LOBBY_STREAKCAP, MVC2_LOBBY_SELECT, MVC2_LOBBY_MOTD. Console commands on stdin: "help".
+ *
+ * The same port number on UDP helps the two players of a match connect (registration, hole punching, a relay when
+ * nothing else works): see "UDP" below.
  *
  * Protocol (TCP, one port): each message is a u32 little-endian length (of what follows), a type byte, a payload.
  * Control payloads are "key=value" lines (UTF-8); 'I' (inputs) is binary. Client to server:
@@ -23,14 +32,16 @@
  * Server to client:
  *   'W' welcome    proto, you=<your number>, room, max, build     'E' refused: the reason (then closed)
  *   'K' kicked     the reason (then closed)                       'P' ping: 8 bytes, to echo
- *   'L' room       room, max, paused, streakcap, select, match=<id> <p1> <p2> <state> (or 0), line=<numbers>,
+ *   'L' room       room, max, paused, streakcap, select, match=<id> <p1> <p2> <state> (or 0), people=<count>, line=<numbers>,
  *                  p=<number>\t<name>\t<ping>\t<streak>\t<flags> per person (flags: P playing, W waiting winner, M muted)
  *   'C' chat       id=<message id>, from=<number, 0 = server>, name, text
  *   'G' go         (to the two players) match, side=1|2, role=host|join, peer=<host address:port> (join),
- *                  port=<UDP port to host on>, select=<character select seconds>, p1, p2 (names)
+ *                  port=<UDP port to host on>, select=<character select seconds>, unlock=0|1, auto=0|1 (walk the
+ *                  menus to Versus' character select), p1, p2 (names)
  *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers): a match starts; its inputs follow
  *   'I' inputs     as sent by the host
  *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2
+ *   'D' delete     id=<chat message id>: a moderator removed that message
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdint.h>
@@ -41,6 +52,7 @@
 #include <time.h>
 #include <errno.h>
 #include <ctype.h>
+#include <math.h>
 
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
@@ -70,6 +82,7 @@ typedef SOCKET sock_t;
 #include <fcntl.h>
 #include <signal.h>
 #include <pthread.h>
+#include <sys/resource.h>
 typedef int sock_t;
 #define SOCK_BAD (-1)
 #define sock_close close
@@ -80,7 +93,7 @@ typedef int sock_t;
 #endif
 
 #define PROTO          1
-#define MAX_CONN       64            /* connections, people in the room and ones being refused */
+#define MAX_CONN       1024          /* connections: the room (at most 16), ones being refused, and the load test */
 #define ROOM_LIMIT     16            /* the most the room size setting allows */
 #define MAX_MSG        (256 * 1024)  /* the largest message a client may send */
 #define OUT_LIMIT      (8u << 20)    /* a client this far behind in reading is dropped (a stalled spectator) */
@@ -192,6 +205,10 @@ static void json_str(Buf *b, const char *s)
     buf_add(b, "\"", 1);
 }
 
+#include "lobby_crypto.c"
+static void web_log_add(const char *when, const char *by, const char *msg);
+static uint64_t g_bytes_out;          /* sent to clients, for the web UI's load figures */
+
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* settings, bans, the action log */
 
@@ -211,6 +228,12 @@ typedef struct {
     int paused;
     uint32_t match_seq;
     int test_unlimited;   /* test only: no room size limit (the load test) */
+    int web_port;         /* the web UI */
+    char web_access[32];  /* where the web UI may be reached from: local, lan, tailscale, lan+tailscale */
+    int mod_ban_mins;     /* the longest ban a moderator can give */
+    int unlock_all;       /* matches run with everything unlocked (characters, stages) */
+    int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
+    int resume_secs;      /* a dropped game (restarting for a match, or a network hiccup) keeps its place this long */
 } Settings;
 static Settings S;
 
@@ -226,6 +249,12 @@ static void settings_defaults(void)
     S.start_secs = 180;
     S.match_mins = 20;
     snprintf(S.history, sizeof S.history, "main");
+    S.web_port = 7401;
+    snprintf(S.web_access, sizeof S.web_access, "local");
+    S.mod_ban_mins = 1440;
+    S.unlock_all = 1;
+    S.auto_versus = 1;
+    S.resume_secs = 60;
 }
 
 static void settings_save(void)
@@ -240,6 +269,9 @@ static void settings_save(void)
     fprintf(f, "name=%s\nport=%d\nmax_players=%d\nstreak_cap=%d\nselect_secs=%d\nstart_secs=%d\nmatch_mins=%d\n",
             S.name, S.port, S.max_players, S.streak_cap, S.select_secs, S.start_secs, S.match_mins);
     fprintf(f, "motd=%s\nbuild=%s\nhistory=%s\npaused=%d\nmatch_seq=%u\n", S.motd, S.build, S.history, S.paused, S.match_seq);
+    fprintf(f, "# the web UI: its port (a change applies at the next start), where it may be reached from (local, lan,\n"
+               "# tailscale or lan+tailscale; this PC always), the longest ban a moderator can give (minutes)\n");
+    fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -271,6 +303,15 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "paused")) S.paused = atoi(v) != 0;
     else if (!strcmp(k, "match_seq")) S.match_seq = (uint32_t)strtoul(v, NULL, 10);
     else if (!strcmp(k, "test_unlimited")) S.test_unlimited = atoi(v) != 0;
+    else if (!strcmp(k, "web_port")) S.web_port = clampi(atoi(v), 1, 65535);
+    else if (!strcmp(k, "web_access")) {
+        if (strcmp(v, "local") && strcmp(v, "lan") && strcmp(v, "tailscale") && strcmp(v, "lan+tailscale")) return 0;
+        snprintf(S.web_access, sizeof S.web_access, "%s", v);
+    }
+    else if (!strcmp(k, "mod_ban_mins")) S.mod_ban_mins = clampi(atoi(v), 10, 10080);
+    else if (!strcmp(k, "unlock_all")) S.unlock_all = atoi(v) != 0;
+    else if (!strcmp(k, "auto_versus")) S.auto_versus = atoi(v) != 0;
+    else if (!strcmp(k, "resume_secs")) S.resume_secs = clampi(atoi(v), 2, 300);
     else return 0;
     return 1;
 }
@@ -282,6 +323,7 @@ static void settings_load(void)
     static const struct { const char *env, *key; } envs[] = {
         { "MVC2_LOBBY_NAME", "name" }, { "MVC2_LOBBY_PORT", "port" }, { "MVC2_LOBBY_MAX", "max_players" },
         { "MVC2_LOBBY_STREAKCAP", "streak_cap" }, { "MVC2_LOBBY_SELECT", "select_secs" }, { "MVC2_LOBBY_MOTD", "motd" },
+        { "MVC2_LOBBY_WEB_PORT", "web_port" }, { "MVC2_LOBBY_WEB_ACCESS", "web_access" },
     };
     settings_defaults();
     path_of(p, sizeof p, "lobby.ini");
@@ -304,7 +346,7 @@ static void settings_load(void)
     fclose(f);
 }
 
-typedef struct { char install[40], ip[64]; long long until; char reason[128]; } Ban;   /* until: unix time, 0 = for good */
+typedef struct { char install[40], ip[64]; long long until; char reason[128]; char name[32], by[33]; } Ban;   /* until: unix time, 0 = for good */
 static Ban g_bans[256];
 static int g_nbans;
 
@@ -316,8 +358,9 @@ static void bans_save(void)
     path_of(p, sizeof p, "bans.txt");
     f = fopen(p, "w");
     if (!f) return;
-    fprintf(f, "# install ID, IP address, until (unix time, 0 = for good), reason; tab separated\n");
-    for (i = 0; i < g_nbans; i++) fprintf(f, "%s\t%s\t%lld\t%s\n", g_bans[i].install, g_bans[i].ip, g_bans[i].until, g_bans[i].reason);
+    fprintf(f, "# install ID, IP address, until (unix time, 0 = for good), reason, name, banned by; tab separated\n");
+    for (i = 0; i < g_nbans; i++)
+        fprintf(f, "%s\t%s\t%lld\t%s\t%s\t%s\n", g_bans[i].install, g_bans[i].ip, g_bans[i].until, g_bans[i].reason, g_bans[i].name, g_bans[i].by);
     fclose(f);
 }
 
@@ -329,16 +372,18 @@ static void bans_load(void)
     g_nbans = 0;
     if (!(f = fopen(p, "r"))) return;
     while (fgets(line, sizeof line, f) && g_nbans < (int)(sizeof g_bans / sizeof g_bans[0])) {
-        char *fld[4], *q = line, *nl;
+        char *fld[6], *q = line, *nl;
         int n = 0;
         if (line[0] == '#') continue;
         if ((nl = strpbrk(line, "\r\n")) != NULL) *nl = 0;
-        while (n < 4) { fld[n++] = q; q = strchr(q, '\t'); if (!q) break; *q++ = 0; }
+        while (n < 6) { fld[n++] = q; q = strchr(q, '\t'); if (!q) break; *q++ = 0; }
         if (n < 3) continue;
         snprintf(g_bans[g_nbans].install, sizeof g_bans[0].install, "%s", fld[0]);
         snprintf(g_bans[g_nbans].ip, sizeof g_bans[0].ip, "%s", fld[1]);
         g_bans[g_nbans].until = atoll(fld[2]);
         snprintf(g_bans[g_nbans].reason, sizeof g_bans[0].reason, "%s", n > 3 ? fld[3] : "");
+        snprintf(g_bans[g_nbans].name, sizeof g_bans[0].name, "%s", n > 4 ? fld[4] : "");
+        snprintf(g_bans[g_nbans].by, sizeof g_bans[0].by, "%s", n > 5 ? fld[5] : "");
         g_nbans++;
     }
     fclose(f);
@@ -367,6 +412,7 @@ static void action_log(const char *by, const char *fmt, ...)
     va_end(ap);
     strftime(t, sizeof t, "%Y-%m-%d %H:%M:%S", localtime(&tt));
     logf_("[%s] %s", by, msg);
+    web_log_add(t, by, msg);
     path_of(p, sizeof p, "actions.log");
     if ((f = fopen(p, "a")) != NULL) { fprintf(f, "%s\t%s\t%s\n", t, by, msg); fclose(f); }
 }
@@ -391,6 +437,9 @@ typedef struct {
     int muted;
     uint64_t chat_t[5];      /* when its last 5 messages came: at most 5 in 5 s */
     int closing;             /* send what is queued, then close */
+    char token[33];          /* lets its game come back after a restart (the hello's resume=) */
+    int away;                /* its connection dropped: kept for RESUME_MS (no socket) */
+    uint64_t t_away;
 } Client;
 
 static Client g_c[MAX_CONN];
@@ -417,10 +466,13 @@ typedef struct {
     Buf inputs;               /* the match's frames so far, for spectators who join late */
     uint32_t frames;
     uint16_t frame_bytes;
+    struct sockaddr_in6 udp[2];   /* each player's netplay socket as this server sees it (registered over UDP) */
+    int udp_known[2];
+    uint64_t relayed[2];      /* bytes relayed from each side */
 } Match;
 static Match g_m;
 
-typedef struct { uint32_t id; int from; char name[NAME_LEN + 1]; char text[CHAT_LEN + 1]; } ChatLine;
+typedef struct { uint32_t id; int from; char name[NAME_LEN + 1]; char text[CHAT_LEN + 1]; long long when; int deleted; } ChatLine;
 static ChatLine g_chat[CHAT_KEEP];
 static int g_nchat, g_chat_pos;
 static uint32_t g_chat_seq;
@@ -442,6 +494,7 @@ static int room_count(void)
 
 static void send_msg(Client *c, char type, const void *d, size_t n)
 {
+    if (c->away) return;
     uint8_t h[5];
     uint32_t len = (uint32_t)n + 1;
     if (!c->used) return;
@@ -475,6 +528,8 @@ static void chat_post(int from, const char *name, const char *text)
     Buf b = { 0 };
     l->id = ++g_chat_seq;
     l->from = from;
+    l->when = (long long)time(NULL);
+    l->deleted = 0;
     snprintf(l->name, sizeof l->name, "%s", name);
     snprintf(l->text, sizeof l->text, "%s", text);
     g_chat_pos = (g_chat_pos + 1) % CHAT_KEEP;
@@ -530,24 +585,28 @@ static void send_room(void)
 {
     Buf b = { 0 };
     char t[256];
-    int i;
+    int i, k;
     snprintf(t, sizeof t, "room=%s\nmax=%d\npaused=%d\nstreakcap=%d\nselect=%d\n", S.name, S.max_players, S.paused, S.streak_cap, S.select_secs);
     buf_add(&b, t, strlen(t));
     if (g_m.state != MS_NONE) snprintf(t, sizeof t, "match=%u %d %d %s\n", g_m.id, g_m.num[0], g_m.num[1], g_m.state == MS_RUNNING ? "running" : "starting");
     else snprintf(t, sizeof t, "match=0\n");
     buf_add(&b, t, strlen(t));
+    snprintf(t, sizeof t, "people=%d\n", room_count());
+    buf_add(&b, t, strlen(t));
     buf_add(&b, "line=", 5);
     for (i = 0; i < g_nline; i++) { snprintf(t, sizeof t, i ? " %d" : "%d", g_line[i]); buf_add(&b, t, strlen(t)); }
     buf_add(&b, "\n", 1);
-    for (i = 0; i < MAX_CONN; i++) {
+    for (i = 0, k = 0; i < MAX_CONN; i++) {
         Client *c = &g_c[i];
         char fl[8];
-        int k = 0;
+        int f = 0;
         if (!c->used || !c->num || c->closing) continue;
-        if (in_match(c->num)) fl[k++] = 'P';
-        if (g_champ == c->num) fl[k++] = 'W';
-        if (c->muted) fl[k++] = 'M';
-        fl[k] = 0;
+        if (++k > 32) continue;                    /* only the load test has more (test_unlimited) */
+        if (in_match(c->num)) fl[f++] = 'P';
+        if (g_champ == c->num) fl[f++] = 'W';
+        if (c->muted) fl[f++] = 'M';
+        if (c->away) fl[f++] = 'A';
+        fl[f] = 0;
         snprintf(t, sizeof t, "p=%d\t%s\t%d\t%d\t%s\n", c->num, c->name, c->ping_ms, c->streak, fl);
         buf_add(&b, t, strlen(t));
     }
@@ -559,34 +618,7 @@ static void send_room(void)
 /* Closes a client now (its queued output is lost) or after its output is sent (graceful). */
 static void client_close(Client *c, int graceful);
 
-static void history_add(int winner_side, const char *result)
-{
-    char p[700], dir[600], t[64];
-    Buf b = { 0 };
-    FILE *f;
-    int k;
-    path_of(dir, sizeof dir, "history");
-    make_dir(dir);
-    snprintf(p, sizeof p, "%s/%s.jsonl", dir, S.history);
-    snprintf(t, sizeof t, "{\"match\":%u,\"time\":%lld,\"length_s\":%u,\"winner\":%d,\"result\":", g_m.id, (long long)time(NULL),
-             (unsigned)((now_ms() - g_m.t_start) / 1000u), winner_side + 1);
-    buf_add(&b, t, strlen(t));
-    json_str(&b, result);
-    for (k = 0; k < 2; k++) {
-        snprintf(t, sizeof t, ",\"p%d\":{\"id\":", k + 1);
-        buf_add(&b, t, strlen(t));
-        json_str(&b, g_m.install[k]);
-        buf_add(&b, ",\"name\":", 8);
-        json_str(&b, g_m.name[k]);
-        buf_add(&b, ",\"report\":", 10);
-        json_str(&b, g_m.report[k] ? g_m.report[k] : "");
-        buf_add(&b, "}", 1);
-    }
-    buf_add(&b, "}\n", 2);
-    if ((f = fopen(p, "ab")) != NULL) { fwrite(b.p, 1, b.n, f); fclose(f); }
-    else logf_("can't write %s: %s", p, strerror(errno));
-    buf_free(&b);
-}
+static void stats_record_match(int winner_side, const char *result);   /* lobby_stats.c */
 
 /* The match is over: winner_side 0 or 1, or -1 when it does not count. */
 static void match_end(int winner_side, const char *result)
@@ -596,10 +628,12 @@ static void match_end(int winner_side, const char *result)
     snprintf(t, sizeof t, "match=%u\nwinner=%d\nresult=%s\np1=%s\np2=%s", g_m.id, winner_side + 1, result, g_m.name[0], g_m.name[1]);
     send_all('X', t, strlen(t), -1);
     logf_("match %u ends: %s, winner %s", g_m.id, result, winner_side >= 0 ? g_m.name[winner_side] : "none");
+    if (g_m.relayed[0] || g_m.relayed[1])
+        logf_("match %u: relayed %llu and %llu KB", g_m.id, (unsigned long long)(g_m.relayed[0] / 1024), (unsigned long long)(g_m.relayed[1] / 1024));
     g_champ = 0;
     if (winner_side >= 0) {
         Client *w = by_num(g_m.num[winner_side]), *l = by_num(g_m.num[!winner_side]);
-        history_add(winner_side, result);
+        stats_record_match(winner_side, result);
         server_say("%s beats %s%s", g_m.name[winner_side], g_m.name[!winner_side], strcmp(result, "ok") ? " (the other player left)" : "");
         if (l) l->streak = 0;
         if (w) {
@@ -620,6 +654,29 @@ static void match_end(int winner_side, const char *result)
     buf_free(&g_m.inputs);
     memset(&g_m, 0, sizeof g_m);
     g_dirty = 1;
+}
+
+/* Tells a spectator about the match on ('V'); with catchup, also the match's inputs so far, in chunks of a minute. */
+static void send_view(Client *c, int catchup)
+{
+    char t[512];
+    uint32_t f = 0;
+    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
+             g_m.num[1], S.unlock_all);
+    send_text(c, 'V', t);
+    while (catchup && f < g_m.frames) {
+        uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
+        uint8_t h[12];
+        Buf m = { 0 };
+        h[0] = (uint8_t)g_m.id; h[1] = (uint8_t)(g_m.id >> 8); h[2] = (uint8_t)(g_m.id >> 16); h[3] = (uint8_t)(g_m.id >> 24);
+        h[4] = (uint8_t)f; h[5] = (uint8_t)(f >> 8); h[6] = (uint8_t)(f >> 16); h[7] = (uint8_t)(f >> 24);
+        h[8] = (uint8_t)cnt; h[9] = (uint8_t)(cnt >> 8); h[10] = (uint8_t)g_m.frame_bytes; h[11] = (uint8_t)(g_m.frame_bytes >> 8);
+        buf_add(&m, h, 12);
+        buf_add(&m, g_m.inputs.p + (size_t)f * g_m.frame_bytes, (size_t)cnt * g_m.frame_bytes);
+        send_msg(c, 'I', m.p, m.n);
+        buf_free(&m);
+        f += cnt;
+    }
 }
 
 static void match_try_start(void)
@@ -652,14 +709,13 @@ static void match_try_start(void)
     g_m.t_start = now_ms();
     for (k = 0; k < 2; k++) {
         if (k == 0)
-            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\np1=%s\np2=%s", g_m.id, pc[0]->netport, S.select_secs, g_m.name[0], g_m.name[1]);
+            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1]);
         else
-            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\np1=%s\np2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, g_m.name[0], g_m.name[1]);
+            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1]);
         send_text(pc[k], 'G', t);
     }
-    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0], g_m.num[1]);
     for (k = 0; k < MAX_CONN; k++)
-        if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_text(&g_c[k], 'V', t);
+        if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_view(&g_c[k], 0);
     server_say("Match %u: %s vs %s", g_m.id, g_m.name[0], g_m.name[1]);
     g_dirty = 1;
 }
@@ -682,11 +738,26 @@ static void room_leave(Client *c, const char *why)
 static void client_close(Client *c, int graceful)
 {
     if (!c->used) return;
-    if (graceful && c->out.n) { c->closing = 1; return; }
-    sock_close(c->s);
+    if (graceful && c->out.n && !c->away) { c->closing = 1; return; }
+    if (!c->away) sock_close(c->s);
     buf_free(&c->in);
     buf_free(&c->out);
     memset(c, 0, sizeof *c);
+}
+
+/* The connection dropped (or went quiet): someone in the room is kept as away for RESUME_MS, in line and in a match,
+ * so their game can restart (each match starts fresh games) or reconnect. Anyone else is closed. */
+static void client_drop(Client *c, const char *why)
+{
+    if (!c->num || c->closing || c->away) { room_leave(c, why); client_close(c, 0); return; }
+    sock_close(c->s);
+    buf_free(&c->in);
+    buf_free(&c->out);
+    c->away = 1;
+    c->t_away = now_ms();
+    c->ping_wait = 0;
+    logf_("%s's connection dropped (%s): keeping their place for %d s", c->name, why, S.resume_secs);
+    g_dirty = 1;
 }
 
 static void refuse(Client *c, const char *why)
@@ -721,6 +792,8 @@ static int act_ban(int num, long minutes, const char *reason, const char *by)
     b->until = minutes > 0 ? (long long)time(NULL) + (long long)minutes * 60 : 0;
     snprintf(b->reason, sizeof b->reason, "%s", reason ? reason : "");
     clean_text(b->reason, sizeof b->reason);
+    snprintf(b->name, sizeof b->name, "%s", c->name);
+    snprintf(b->by, sizeof b->by, "%s", by);
     bans_save();
     action_log(by, "banned %s (%s, %s) %s%s%s", c->name, c->install, c->ip, minutes > 0 ? "for a while" : "for good",
                reason && *reason ? ": " : "", reason ? reason : "");
@@ -799,6 +872,22 @@ static int act_set(const char *k, const char *v, const char *by)
     return 1;
 }
 
+static int act_delmsg(uint32_t id, const char *by)
+{
+    int k;
+    for (k = 0; k < g_nchat; k++) {
+        ChatLine *l = &g_chat[(g_chat_pos - g_nchat + k + CHAT_KEEP) % CHAT_KEEP];
+        char t[32];
+        if (l->id != id || l->deleted) continue;
+        action_log(by, "removed a chat message from %s: %s", l->name, l->text);
+        l->deleted = 1;
+        snprintf(t, sizeof t, "id=%u", id);
+        send_all('D', t, strlen(t), -1);
+        return 1;
+    }
+    return 0;
+}
+
 static void act_void(const char *by)
 {
     if (g_m.state == MS_NONE) return;
@@ -809,9 +898,38 @@ static void act_void(const char *by)
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* messages from clients */
 
+/* The welcome, the recent chat, and the match on (to watch from its start). */
+static void send_welcome(Client *c, int motd)
+{
+    char t[600];
+    Buf b = { 0 };
+    int k;
+    snprintf(t, sizeof t, "proto=%d\nyou=%d\nroom=%s\nmax=%d\nbuild=%s\nname=%s\ntoken=%s\nunlock=%d", PROTO, c->num, S.name,
+             S.max_players, g_room_build, c->name, c->token, S.unlock_all);
+    send_text(c, 'W', t);
+    for (k = 0; k < g_nchat; k++) {
+        const ChatLine *l = &g_chat[(g_chat_pos - g_nchat + k + CHAT_KEEP) % CHAT_KEEP];
+        if (l->deleted) continue;
+        b.n = 0;
+        chat_line_text(&b, l);
+        send_msg(c, 'C', b.p, b.n);
+    }
+    if (motd && S.motd[0]) {
+        ChatLine l;
+        memset(&l, 0, sizeof l);
+        snprintf(l.name, sizeof l.name, "Server");
+        snprintf(l.text, sizeof l.text, "%s", S.motd);
+        b.n = 0;
+        chat_line_text(&b, &l);
+        send_msg(c, 'C', b.p, b.n);
+    }
+    buf_free(&b);
+    if (g_m.state != MS_NONE && !in_match(c->num)) send_view(c, 1);
+}
+
 static void on_hello(Client *c, const char *text)
 {
-    char v[256], name[NAME_LEN + 1];
+    char v[256], tok[64], name[NAME_LEN + 1];
     const Ban *ban;
     int i, n, maxp;
     if (c->num) return;
@@ -829,6 +947,28 @@ static void on_hello(Client *c, const char *text)
         refuse(c, t);
         return;
     }
+    n = room_count();
+    if (!S.build[0] && n == 0) snprintf(g_room_build, sizeof g_room_build, "%.79s", v);   /* an empty room takes the first build */
+    if (S.build[0]) snprintf(g_room_build, sizeof g_room_build, "%s", S.build);
+    if (strcmp(v, g_room_build)) { refuse(c, "your game is a different build from the room's (everyone needs the same version)"); return; }
+    if (kv_get(text, "resume", tok, sizeof tok) && tok[0]) {   /* its game restarted (a match) or reconnected: its place back */
+        for (i = 0; i < MAX_CONN; i++) {
+            Client *o = &g_c[i];
+            if (o == c || !o->used || !o->num || strcmp(o->token, tok) || strcmp(o->install, c->install)) continue;
+            if (!o->away) { sock_close(o->s); buf_free(&o->in); buf_free(&o->out); }
+            c->num = o->num;
+            memcpy(c->name, o->name, sizeof c->name);          /* two slots of g_c: never the same one */
+            memcpy(c->token, o->token, sizeof c->token);
+            c->streak = o->streak;
+            c->muted = o->muted;
+            memcpy(c->chat_t, o->chat_t, sizeof c->chat_t);
+            memset(o, 0, sizeof *o);
+            send_welcome(c, 0);
+            logf_("%s is back (%s)", c->name, c->ip);
+            g_dirty = 1;
+            return;
+        }
+    }
     for (i = 0; i < MAX_CONN; i++)                 /* the same install connected again: the old connection goes */
         if (&g_c[i] != c && g_c[i].used && g_c[i].num && !strcmp(g_c[i].install, c->install)) {
             send_text(&g_c[i], 'K', "connected again from another window");
@@ -836,9 +976,6 @@ static void on_hello(Client *c, const char *text)
             client_close(&g_c[i], 1);
         }
     n = room_count();
-    if (!S.build[0] && n == 0) snprintf(g_room_build, sizeof g_room_build, "%.79s", v);   /* an empty room takes the first build */
-    if (S.build[0]) snprintf(g_room_build, sizeof g_room_build, "%s", S.build);
-    if (strcmp(v, g_room_build)) { refuse(c, "your game is a different build from the room's (everyone needs the same version)"); return; }
     maxp = S.test_unlimited ? MAX_CONN : S.max_players;
     if (n >= maxp) { refuse(c, "the room is full"); return; }
     /* a name already in use gets a number */
@@ -851,47 +988,11 @@ static void on_hello(Client *c, const char *text)
     }
     c->num = g_next_num++;
     {
-        char t[512];
-        Buf b = { 0 };
-        int k;
-        snprintf(t, sizeof t, "proto=%d\nyou=%d\nroom=%s\nmax=%d\nbuild=%s\nname=%s", PROTO, c->num, S.name, S.max_players, g_room_build, c->name);
-        send_text(c, 'W', t);
-        for (k = 0; k < g_nchat; k++) {           /* the recent chat */
-            const ChatLine *l = &g_chat[(g_chat_pos - g_nchat + k + CHAT_KEEP) % CHAT_KEEP];
-            b.n = 0;
-            chat_line_text(&b, l);
-            send_msg(c, 'C', b.p, b.n);
-        }
-        buf_free(&b);
-        if (S.motd[0]) {
-            ChatLine l;
-            memset(&l, 0, sizeof l);
-            snprintf(l.name, sizeof l.name, "Server");
-            snprintf(l.text, sizeof l.text, "%s", S.motd);
-            b.n = 0;
-            chat_line_text(&b, &l);
-            send_msg(c, 'C', b.p, b.n);
-            buf_free(&b);
-        }
-        if (g_m.state != MS_NONE) {               /* a match is on: it can watch from the start, catching up */
-            uint32_t f = 0;
-            snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0], g_m.num[1]);
-            send_text(c, 'V', t);
-            while (f < g_m.frames) {
-                uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
-                uint8_t h[12];
-                Buf m = { 0 };
-                h[0] = (uint8_t)g_m.id; h[1] = (uint8_t)(g_m.id >> 8); h[2] = (uint8_t)(g_m.id >> 16); h[3] = (uint8_t)(g_m.id >> 24);
-                h[4] = (uint8_t)f; h[5] = (uint8_t)(f >> 8); h[6] = (uint8_t)(f >> 16); h[7] = (uint8_t)(f >> 24);
-                h[8] = (uint8_t)cnt; h[9] = (uint8_t)(cnt >> 8); h[10] = (uint8_t)g_m.frame_bytes; h[11] = (uint8_t)(g_m.frame_bytes >> 8);
-                buf_add(&m, h, 12);
-                buf_add(&m, g_m.inputs.p + (size_t)f * g_m.frame_bytes, (size_t)cnt * g_m.frame_bytes);
-                send_msg(c, 'I', m.p, m.n);
-                buf_free(&m);
-                f += cnt;
-            }
-        }
+        uint8_t r[16];
+        random_bytes(r, sizeof r);
+        to_hex(r, sizeof r, c->token);
     }
+    send_welcome(c, 1);
     logf_("%s joined as %d from %s (install %s)", c->name, c->num, c->ip, c->install);
     server_say("%s joined", c->name);
     g_dirty = 1;
@@ -987,7 +1088,8 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     } else if (type == 'U') {
         if (g_champ == c->num) { g_champ = 0; server_say("%s gave up the winner's spot", c->name); g_dirty = 1; }
         line_remove(c->num);
-    } else if (type == 'C') on_chat(c, text);
+    } else if (type == 'Q') { room_leave(c, "left"); client_close(c, 1); }
+    else if (type == 'C') on_chat(c, text);
     else if (type == 'S') on_status(c, text);
     else if (type == 'M') on_result(c, text);
     free(text);
@@ -1044,6 +1146,9 @@ static void console_status(void)
     fflush(stdout);
 }
 
+static void console_accounts(void);
+static void console_passwd(char *arg);
+
 static void console_cmd(char *line)
 {
     char *nl = strpbrk(line, "\r\n"), *arg, *rest;
@@ -1058,7 +1163,8 @@ static void console_cmd(char *line)
     rest = rest ? rest + 1 : arg + strlen(arg);
     if (!strcmp(line, "help")) {
         printf("status | say <text> | kick <n> [reason] | ban <n> <minutes, 0 = for good> [reason] | unban <install ID or IP>\n"
-               "bans | mute <n> | unmute <n> | move <n> <place> | out <n> | pause | resume | void | set <setting> <value> | quit\n"
+               "bans | mute <n> | unmute <n> | move <n> <place> | out <n> | pause | resume | void | set <setting> <value>\n"
+               "accounts | passwd <account> <new password> (the web UI's accounts) | quit\n"
                "(<n> is the person's number in status)\n");
     } else if (!strcmp(line, "status")) console_status();
     else if (!strcmp(line, "say")) { if (*arg) chat_post(0, "Server", arg); }
@@ -1083,7 +1189,9 @@ static void console_cmd(char *line)
         size_t kl = strcspn(arg, " ");
         snprintf(k, sizeof k, "%.*s", (int)(kl < sizeof k ? kl : sizeof k - 1), arg);
         printf("%s\n", act_set(k, arg[kl] ? arg + kl + 1 : "", "console") ? "set" : "unknown setting or value");
-    } else if (!strcmp(line, "quit")) g_quit = 1;
+    } else if (!strcmp(line, "accounts")) console_accounts();
+    else if (!strcmp(line, "passwd")) console_passwd(arg);
+    else if (!strcmp(line, "quit")) g_quit = 1;
     else printf("unknown command (help lists them)\n");
     fflush(stdout);
 }
@@ -1132,6 +1240,84 @@ static void addr_text(const struct sockaddr_storage *ss, char *out, size_t n)
     } else inet_ntop(AF_INET, &((const struct sockaddr_in *)ss)->sin_addr, out, (socklen_t)n);
 }
 
+/* ---- UDP, on the game port: helping the two players of a match connect ----------------------------------------------
+ * Each match game registers its netplay socket: "MVP1", its token (32 hex), the match (u32 LE). The answer, "MVPE",
+ * carries the other player's IPv4 address and port as seen here (4 + 2 bytes, network order; zero while unknown): the
+ * host sends to it to open its router for the joiner (hole punching), the joiner says hello to it. Anything else that
+ * comes from one registered player of the current match goes to the other: the relay, when no direct connection can
+ * be made. Nothing is relayed for anyone else. Handled before everything else in the loop: it is the match. */
+static sock_t g_us = SOCK_BAD;
+static sock_t udp_on(int port)
+{
+    struct sockaddr_in6 a;
+    sock_t s = socket(AF_INET6, SOCK_DGRAM, 0);
+    int zero = 0;
+    if (s == SOCK_BAD) return SOCK_BAD;
+    setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
+    memset(&a, 0, sizeof a);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_any;
+    a.sin6_port = htons((uint16_t)port);
+    if (bind(s, (struct sockaddr *)&a, sizeof a)) { sock_close(s); return SOCK_BAD; }
+    set_nonblock(s);
+    return s;
+}
+static int udp_same(const struct sockaddr_in6 *a, const struct sockaddr_in6 *b)
+{
+    return a->sin6_port == b->sin6_port && !memcmp(&a->sin6_addr, &b->sin6_addr, sizeof a->sin6_addr);
+}
+static void udp_drain(void)
+{
+    static const uint8_t v4map[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+    uint8_t b[1600];
+    int k;
+    for (k = 0; k < 512; k++) {
+        struct sockaddr_in6 from;
+        socklen_t fl = sizeof from;
+        int n = (int)recvfrom(g_us, (char *)b, sizeof b, 0, (struct sockaddr *)&from, &fl);
+        int side;
+        if (n < 0) break;
+        if (g_m.state == MS_NONE) continue;
+        if (n == 40 && !memcmp(b, "MVP1", 4)) {
+            char tok[33];
+            uint32_t id;
+            Client *c;
+            uint8_t r[10];
+            memcpy(tok, b + 4, 32); tok[32] = 0;
+            memcpy(&id, b + 36, 4);
+            if (id != g_m.id) continue;
+            for (side = 0; side < 2; side++) {
+                c = by_num(g_m.num[side]);
+                if (c && c->token[0] && !strcmp(c->token, tok)) break;
+            }
+            if (side == 2) continue;
+            if (!g_m.udp_known[side] || !udp_same(&g_m.udp[side], &from)) {
+                char at[64];
+                struct sockaddr_storage ss;
+                memset(&ss, 0, sizeof ss);
+                memcpy(&ss, &from, sizeof from);
+                addr_text(&ss, at, sizeof at);
+                logf_("match %u: player %d's netplay is at %s port %u", g_m.id, side + 1, at, ntohs(from.sin6_port));
+            }
+            g_m.udp[side] = from;
+            g_m.udp_known[side] = 1;
+            memset(r, 0, sizeof r);
+            memcpy(r, "MVPE", 4);
+            if (g_m.udp_known[!side] && !memcmp(g_m.udp[!side].sin6_addr.s6_addr, v4map, 12)) {
+                memcpy(r + 4, &g_m.udp[!side].sin6_addr.s6_addr[12], 4);
+                memcpy(r + 8, &g_m.udp[!side].sin6_port, 2);
+            }
+            sendto(g_us, (const char *)r, sizeof r, 0, (struct sockaddr *)&from, fl);
+            continue;
+        }
+        for (side = 0; side < 2; side++) if (g_m.udp_known[side] && udp_same(&g_m.udp[side], &from)) break;
+        if (side == 2 || !g_m.udp_known[!side] || n < 8) continue;
+        if (!g_m.relayed[0] && !g_m.relayed[1]) logf_("match %u: relaying the players' packets (no direct connection between them)", g_m.id);
+        g_m.relayed[side] += (uint64_t)n;
+        sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_m.udp[!side], sizeof g_m.udp[!side]);
+    }
+}
+
 static void on_accept(sock_t ls)
 {
     for (;;) {
@@ -1158,7 +1344,7 @@ static void on_readable(Client *c)
     for (;;) {
         int r = (int)recv(c->s, (char *)tmp, sizeof tmp, 0);
         if (r > 0) { buf_add(&c->in, tmp, (size_t)r); c->t_rx = now_ms(); continue; }
-        if (r == 0 || !ERR_AGAIN(sock_err())) { room_leave(c, "disconnected"); client_close(c, 0); return; }
+        if (r == 0 || !ERR_AGAIN(sock_err())) { client_drop(c, "disconnected"); return; }
         break;
     }
     while (c->used && c->in.n >= 5) {
@@ -1175,10 +1361,9 @@ static void on_writable(Client *c)
 {
     while (c->out.n) {
         int w = (int)send(c->s, (const char *)c->out.p, (int)(c->out.n > 65536 ? 65536 : c->out.n), 0);
-        if (w > 0) { buf_drop(&c->out, (size_t)w); continue; }
+        if (w > 0) { buf_drop(&c->out, (size_t)w); g_bytes_out += (uint64_t)w; continue; }
         if (w < 0 && ERR_AGAIN(sock_err())) return;
-        room_leave(c, "disconnected");
-        client_close(c, 0);
+        client_drop(c, "disconnected");
         return;
     }
     if (c->closing) client_close(c, 0);
@@ -1192,10 +1377,14 @@ static void tick(void)
     for (i = 0; i < MAX_CONN; i++) {
         Client *c = &g_c[i];
         if (!c->used) continue;
+        if (c->away) {
+            if (now - c->t_away > (uint64_t)S.resume_secs * 1000u) { logf_("%s did not come back", c->name); room_leave(c, "left"); client_close(c, 0); }
+            continue;
+        }
         if (c->out.n > OUT_LIMIT) { logf_("%s is too far behind reading, dropped", c->name[0] ? c->name : c->ip); room_leave(c, "too slow"); client_close(c, 0); continue; }
         if (c->closing) { if (now - c->t_rx > 5000) client_close(c, 0); continue; }
         if (!c->num && now - c->t_conn > HELLO_MS) { client_close(c, 0); continue; }
-        if (now - c->t_rx > IDLE_MS) { room_leave(c, "timed out"); client_close(c, 0); continue; }
+        if (now - c->t_rx > IDLE_MS) { client_drop(c, "timed out"); continue; }
         if (c->num && now - c->t_ping >= PING_MS) {
             int k;
             for (k = 0; k < 8; k++) c->ping_tok[k] = (uint8_t)rand();
@@ -1213,8 +1402,17 @@ static void tick(void)
         match_end(-1, "void-one-result");
     }
     match_try_start();
-    if (g_dirty || now - t_room > PING_MS) { send_room(); t_room = now; }
+    if ((g_dirty && now - t_room >= 250) || now - t_room > PING_MS) { send_room(); t_room = now; }   /* at most 4 a second */
 }
+
+/* the web UI, and the stats and history files it shows */
+typedef struct Account Account;
+typedef struct WebConn WebConn;
+static void history_state_json(Buf *b, const Account *a);
+static const char *history_action(const Account *a, const char *act, const char *body, WebConn *w);
+static void history_get(WebConn *w, const Account *a, const char *what);
+#include "lobby_web.c"
+#include "lobby_stats.c"
 
 #ifdef _WIN32
 static BOOL WINAPI on_ctrl(DWORD t) { (void)t; g_quit = 1; return TRUE; }
@@ -1240,7 +1438,159 @@ static void default_data_dir(const char *argv0)
 #endif
 }
 
+#ifdef _WIN32
+/* ---- Windows service -------------------------------------------------------------------------------------------- */
+#include <aclapi.h>
+#define SVC_NAME "MvC2Lobby"
+static int g_service;
+static SERVICE_STATUS_HANDLE g_svc;
+static SERVICE_STATUS g_svc_st;
+static int g_svc_argc;
+static char **g_svc_argv;
+static int server_main(int argc, char **argv);
+
+static void svc_set(DWORD state, DWORD code)
+{
+    g_svc_st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_st.dwCurrentState = state;
+    g_svc_st.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
+    g_svc_st.dwWin32ExitCode = code ? ERROR_SERVICE_SPECIFIC_ERROR : 0;
+    g_svc_st.dwServiceSpecificExitCode = code;
+    g_svc_st.dwWaitHint = state == SERVICE_STOP_PENDING ? 5000 : 0;
+    SetServiceStatus(g_svc, &g_svc_st);
+}
+static DWORD WINAPI svc_ctrl(DWORD c, DWORD t, LPVOID e, LPVOID x)
+{
+    (void)t; (void)e; (void)x;
+    if (c == SERVICE_CONTROL_STOP || c == SERVICE_CONTROL_SHUTDOWN) { g_quit = 1; svc_set(SERVICE_STOP_PENDING, 0); }
+    return NO_ERROR;
+}
+static void WINAPI svc_main(DWORD n, LPSTR *a)
+{
+    int r;
+    (void)n; (void)a;
+    if (!(g_svc = RegisterServiceCtrlHandlerExA(SVC_NAME, svc_ctrl, NULL))) return;
+    svc_set(SERVICE_RUNNING, 0);
+    r = server_main(g_svc_argc, g_svc_argv);
+    svc_set(SERVICE_STOPPED, (DWORD)r);
+}
+
+static void svc_data_default(char *out, size_t n)
+{
+    const char *pd = getenv("ProgramData");
+    snprintf(out, n, "%s\\MvC2 Lobby", pd && *pd ? pd : "C:\\ProgramData");
+}
+
+/* --install-service: the data folder (Local Service may change it), then the service, started now and with Windows. */
+static int svc_install(const char *data, int port)
+{
+    char exe[MAX_PATH], dir[600], cmd[1400];
+    SC_HANDLE m, h;
+    PSID sid = NULL;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    EXPLICIT_ACCESSA ea;
+    PACL acl = NULL;
+    DWORD e;
+    if (!(m = OpenSCManagerA(NULL, NULL, SC_MANAGER_CREATE_SERVICE))) {
+        printf("can't open the service manager (error %lu): run this as administrator\n", GetLastError());
+        return 1;
+    }
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (data && *data) snprintf(dir, sizeof dir, "%s", data); else svc_data_default(dir, sizeof dir);
+    CreateDirectoryA(dir, NULL);
+    if (AllocateAndInitializeSid(&nt, 1, SECURITY_LOCAL_SERVICE_RID, 0, 0, 0, 0, 0, 0, 0, &sid)) {
+        memset(&ea, 0, sizeof ea);
+        ea.grfAccessPermissions = GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE;
+        ea.grfAccessMode = GRANT_ACCESS;
+        ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea.Trustee.ptstrName = (LPSTR)sid;
+        {
+            PACL old = NULL;
+            PSECURITY_DESCRIPTOR sd = NULL;
+            if (GetNamedSecurityInfoA(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &old, NULL, &sd) == ERROR_SUCCESS
+                && SetEntriesInAclA(1, &ea, old, &acl) == ERROR_SUCCESS)
+                SetNamedSecurityInfoA(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL);
+            if (sd) LocalFree(sd);
+        }
+        if (acl) LocalFree(acl);
+        FreeSid(sid);
+    }
+    if (port) snprintf(cmd, sizeof cmd, "\"%s\" --service --data \"%s\" --port %d", exe, dir, port);
+    else snprintf(cmd, sizeof cmd, "\"%s\" --service --data \"%s\"", exe, dir);
+    h = CreateServiceA(m, SVC_NAME, "MvC2 lobby server", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                       SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, "NT AUTHORITY\\LocalService", NULL);
+    if (!h) {
+        e = GetLastError();
+        printf(e == ERROR_SERVICE_EXISTS ? "the service is already installed (--uninstall-service removes it)\n"
+                                         : "can't make the service (error %lu)\n", e);
+        CloseServiceHandle(m);
+        return 1;
+    }
+    {
+        SERVICE_DESCRIPTIONA d = { "The MvC2 recomp's lobby room (quarters): the line, matches, chat, spectators, stats." };
+        SERVICE_FAILURE_ACTIONSA fa;
+        SC_ACTION act[2] = { { SC_ACTION_RESTART, 5000 }, { SC_ACTION_RESTART, 60000 } };
+        ChangeServiceConfig2A(h, SERVICE_CONFIG_DESCRIPTION, &d);
+        memset(&fa, 0, sizeof fa);
+        fa.dwResetPeriod = 86400; fa.cActions = 2; fa.lpsaActions = act;
+        ChangeServiceConfig2A(h, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
+    }
+    if (!StartServiceA(h, 0, NULL)) printf("installed, but it did not start (error %lu): see %s\\lobby.log\n", GetLastError(), dir);
+    else printf("installed and started. Data and log (lobby.log): %s\n"
+                "The web UI's first password is in lobby.log. Let the game port (TCP) in through the firewall.\n", dir);
+    CloseServiceHandle(h);
+    CloseServiceHandle(m);
+    return 0;
+}
+
+static int svc_uninstall(void)
+{
+    SC_HANDLE m, h;
+    SERVICE_STATUS st;
+    int k;
+    if (!(m = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT))) { printf("can't open the service manager: run this as administrator\n"); return 1; }
+    if (!(h = OpenServiceA(m, SVC_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE))) {
+        printf("the service is not installed (or run this as administrator)\n");
+        CloseServiceHandle(m);
+        return 1;
+    }
+    if (ControlService(h, SERVICE_CONTROL_STOP, &st))
+        for (k = 0; k < 50 && QueryServiceStatus(h, &st) && st.dwCurrentState != SERVICE_STOPPED; k++) Sleep(200);
+    printf(DeleteService(h) ? "removed (the data folder is kept)\n" : "can't remove it (error %lu)\n", GetLastError());
+    CloseServiceHandle(h);
+    CloseServiceHandle(m);
+    return 0;
+}
+
 int main(int argc, char **argv)
+{
+    int i, port = 0;
+    const char *data = NULL;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[i + 1];
+        if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[i + 1]);
+    }
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--install-service")) return svc_install(data, port);
+        if (!strcmp(argv[i], "--uninstall-service")) return svc_uninstall();
+        if (!strcmp(argv[i], "--service")) {
+            SERVICE_TABLE_ENTRYA t[] = { { SVC_NAME, svc_main }, { NULL, NULL } };
+            g_service = 1;
+            g_svc_argc = argc; g_svc_argv = argv;
+            if (!StartServiceCtrlDispatcherA(t)) { printf("--service is for the service manager (--install-service installs it)\n"); return 1; }
+            return 0;
+        }
+    }
+    return server_main(argc, argv);
+}
+#else
+static int server_main(int argc, char **argv);
+int main(int argc, char **argv) { return server_main(argc, argv); }
+#endif
+
+static int server_main(int argc, char **argv)
 {
     sock_t ls;
     int i, port_arg = 0;
@@ -1248,26 +1598,54 @@ int main(int argc, char **argv)
     WSADATA wd;
     WSAStartup(MAKEWORD(2, 2), &wd);
     InitializeCriticalSection(&g_cmd_lock);
-    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    if (!g_service) SetConsoleCtrlHandler(on_ctrl, TRUE);
+    else {
+        char d[MAX_PATH];
+        svc_data_default(d, sizeof d);
+        snprintf(g_data, sizeof g_data, "%s", d);
+    }
 #else
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 #endif
+#ifdef _WIN32
+    if (!g_service)
+#endif
     default_data_dir(argv[0]);
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(g_data, sizeof g_data, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port_arg = atoi(argv[++i]);
-        else { printf("usage: mvc2_lobby [--data <folder>] [--port <n>]\n"); return 2; }
+        else if (!strcmp(argv[i], "--service")) continue;
+        else {
+            printf("usage: mvc2_lobby [--data <folder>] [--port <n>]\n"
+#ifdef _WIN32
+                   "       mvc2_lobby --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
+                   "       mvc2_lobby --uninstall-service\n"
+#endif
+                   );
+            return 2;
+        }
     }
     make_dir(g_data);
+#ifdef _WIN32
+    if (g_service) {                                  /* no console: the log goes to a file */
+        char lp[600];
+        path_of(lp, sizeof lp, "lobby.log");
+        if (!freopen(lp, "a", stdout)) { /* nowhere to log */ }
+    }
+#endif
     settings_load();
     if (port_arg) S.port = port_arg;
     bans_load();
     srand((unsigned)time(NULL));
     ls = listen_on(S.port);
     if (ls == SOCK_BAD) { logf_("can't listen on port %d (in use?)", S.port); return 1; }
+    g_us = udp_on(S.port);
+    if (g_us == SOCK_BAD) logf_("can't use UDP port %d: players' games connect only directly", S.port);
     logf_("MvC2 lobby \"%s\" on port %d, data in %s, room size %d (type help for commands)", S.name, S.port, g_data, S.max_players);
+    web_init();
+    stats_init();
     {
 #ifdef _WIN32
         HANDLE th = CreateThread(NULL, 0, stdin_thread, NULL, 0, NULL);
@@ -1278,29 +1656,34 @@ int main(int argc, char **argv)
 #endif
     }
     while (!g_quit) {
-        struct pollfd pf[MAX_CONN + 1];
-        int map[MAX_CONN + 1], n = 0, r;
+        struct pollfd pf[MAX_CONN + WEB_MAX + 3];
+        int map[MAX_CONN + WEB_MAX + 3], n = 0, r;
+        if (g_us != SOCK_BAD) { udp_drain(); pf[n].fd = g_us; pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -3; }
         pf[n].fd = ls; pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -1;
         for (i = 0; i < MAX_CONN; i++) {
-            if (!g_c[i].used) continue;
+            if (!g_c[i].used || g_c[i].away) continue;
             pf[n].fd = g_c[i].s;
             pf[n].events = (short)((g_c[i].closing ? 0 : POLLIN) | (g_c[i].out.n ? POLLOUT : 0));
             pf[n].revents = 0;
             map[n++] = i;
         }
+        n = web_poll_fill(pf, map, n);
         r = poll_fn(pf, (unsigned)n, 50);
         if (r > 0) {
             for (i = 0; i < n; i++) {
                 Client *c;
                 if (!pf[i].revents) continue;
-                if (map[i] < 0) { on_accept(ls); continue; }
+                if (map[i] == -3) { udp_drain(); continue; }
+                if (map[i] == -1) { on_accept(ls); continue; }
+                if (map[i] < -1) { web_poll_event(map[i], pf[i].revents); continue; }
                 c = &g_c[map[i]];
                 if (!c->used) continue;
                 if (pf[i].revents & (POLLIN | POLLERR | POLLHUP)) on_readable(c);
                 if (c->used && (pf[i].revents & POLLOUT)) on_writable(c);
             }
         }
-        for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && g_c[i].out.n) on_writable(&g_c[i]);
+        for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away && g_c[i].out.n) on_writable(&g_c[i]);
+        web_flush();
         for (;;) {                                  /* console commands */
             char line[512];
             int have = 0;
@@ -1311,9 +1694,10 @@ int main(int argc, char **argv)
             console_cmd(line);
         }
         tick();
+        web_tick();
     }
     logf_("shutting down");
-    for (i = 0; i < MAX_CONN; i++) if (g_c[i].used) { send_text(&g_c[i], 'K', "the server is shutting down"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
+    for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'K', "the server is shutting down"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
     settings_save();
     sock_close(ls);
     return 0;
