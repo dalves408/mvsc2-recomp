@@ -414,8 +414,14 @@ void mvc2_net_pad_hook(void)
     extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
     extern void mvc2_bot_team_hook(void);           /* MVC2_BOT_TEAM: the teams, set while a match loads */
     mvc2_bot_team_hook();
-    {   /* typing into the room's chat (mvc2_panel.c): the pads do nothing meanwhile */
+    {   /* typing into the room's chat (mvc2_panel.c), on the keyboard or the pad's letter dial: the pads do nothing
+         * in the game meanwhile */
         extern int mvc2_panel_typing(void);
+        extern int mvc2_panel_pad(uint32_t b, int playing);
+        uint32_t real = 0;
+        for (i = 0; i < 4 && i < RAW_COUNT; i++)
+            if (GP(RAW_PADS + RAW_STRIDE * (uint32_t)i)[0] == 1) real |= G32(RAW_PADS + RAW_STRIDE * (uint32_t)i + 8);
+        mvc2_panel_pad(real, s_mode == M_NET);
         if (mvc2_panel_typing())
             for (i = 0; i < RAW_COUNT; i++) G32(RAW_PADS + RAW_STRIDE * (uint32_t)i + 8) = 0;
     }
@@ -624,14 +630,16 @@ static uint32_t game_flags(void)
     return mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u;
 }
 
-static uint32_t build_id(void)
+/* Which build this is: from the exe's own header (link time, image size, checksum), which a copy to another PC keeps.
+ * (The file's write time, used before, changes when the file is copied, so two PCs with the same game refused each
+ * other.) mvc2_room.c's room check uses the same. */
+uint32_t mvc2_net_build_id(void)
 {
-    char path[MAX_PATH];
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return 0;
-    return a.nFileSizeLow ^ a.ftLastWriteTime.dwLowDateTime ^ a.ftLastWriteTime.dwHighDateTime;
+    const IMAGE_DOS_HEADER *d = (const IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)d + d->e_lfanew);
+    return nt->FileHeader.TimeDateStamp ^ (nt->OptionalHeader.SizeOfImage * 2654435761u) ^ nt->OptionalHeader.CheckSum;
 }
+static uint32_t build_id(void) { return mvc2_net_build_id(); }
 
 /* MVC2_NET_SIMLAG=<ms>[:<jitter ms>], MVC2_NET_SIMLOSS=<percent>: a bad connection, for testing on one PC. */
 static int s_simlag, s_simjit, s_simloss;
@@ -917,14 +925,15 @@ static uint32_t test_input(uint32_t f, uint32_t p0)
 
 /* Lobby matches (mvc2_room.c, [lobby] auto_versus): player 1 walks the menus from the boot to Versus' character
  * select, by frame, as recorded in a session (both games start from the same fresh save and follow the same frames);
- * player 2 waits meanwhile. Then the players' own pads. Taken from a recording of the menus: Start and A through the
+ * player 2 waits meanwhile; at the end both press A, which opens the character select. Then the players' own pads. Taken from a recording of the menus: Start and A through the
  * title and the mode menu, Versus, then the select screen. */
 static const struct { uint16_t frame, in; } AUTO_VS[] = {
     {0, 0x0}, {1789, 0x8000}, {1791, 0x0}, {1855, 0x10}, {1864, 0x0}, {1950, 0x8000}, {1952, 0x0}, {2029, 0x10},
     {2038, 0x0}, {2124, 0x8000}, {2128, 0x0}, {2209, 0x10}, {2218, 0x0}, {2779, 0x8}, {2791, 0x0}, {2959, 0x10},
-    {2971, 0x0}, {3180, 0x8}, {3188, 0x0},
+    {2971, 0x0}, {3180, 0x8}, {3188, 0x0}, {3242, 0x10}, {3254, 0x0},
 };
-#define AUTO_VS_END 3230u
+#define AUTO_VS_END 3300u
+#define AUTO_VS_BOTH 3242u                   /* from here both players press: A opens the character select */
 static int s_auto_vs;
 void mvc2_net_auto_versus(int on) { s_auto_vs = on != 0; }
 int mvc2_net_auto_versus_busy(void) { return s_auto_vs && s_mode == M_NET && s_frame < AUTO_VS_END; }
@@ -932,7 +941,7 @@ static uint32_t auto_vs_input(uint32_t f)
 {
     uint32_t in = 0;
     size_t i;
-    if (s_local_p != 0) return 0;
+    if (s_local_p != 0 && f < AUTO_VS_BOTH) return 0;
     for (i = 0; i < sizeof AUTO_VS / sizeof AUTO_VS[0] && AUTO_VS[i].frame <= f; i++) in = AUTO_VS[i].in;
     return in;
 }
@@ -1461,11 +1470,14 @@ static void probe_run(void)
 /* Replaces the main loop's call of the frame function. */
 /* ---- lobby: spectators, and the host's inputs for them -------------------------------------------------------- */
 /* A spectator's game (M_WATCH) runs the match from the session's first frame with both players' inputs as the host's
- * game confirmed them; it starts after a short buffer and plays a little faster when far behind (joined mid-match). */
+ * game confirmed them, about 2 s behind the players: the inputs come in batches through the server, at uneven times,
+ * so the game keeps a buffer and plays a little slower when it runs low and a little faster when it has too much
+ * (like a video player), instead of stopping each time a batch is late. Far behind (joined mid-match): it catches up
+ * fast, without drawing. */
 static uint32_t *s_watch;                    /* in0, in1 per frame */
 static uint32_t  s_watch_n, s_watch_cap;     /* frames received (all of [0, s_watch_n)) */
 static int       s_watch_buffering = 1;
-#define WATCH_BUFFER 45                      /* frames held before playing (the host sends 4 batches a second) */
+#define WATCH_BUFFER 120                     /* frames held before playing, and the amount it aims to keep */
 
 int mvc2_net_watching(void) { return s_mode == M_WATCH; }
 void mvc2_net_watch_info(uint32_t *frame, uint32_t *have) { *frame = s_frame; *have = s_watch_n; }
@@ -1494,11 +1506,21 @@ static void watch_frame(void)
         if (behind < WATCH_BUFFER) { wait_vblank(); return; }
         s_watch_buffering = 0;
     }
-    runs = behind > 600 ? 8 : behind > 3 * WATCH_BUFFER ? 2 : 1;           /* far behind: catch up */
+    {
+        static uint32_t tick;
+        tick++;
+        if (behind > 600) runs = 8;                                          /* far behind: catch up */
+        else if (behind < WATCH_BUFFER / 4) runs = tick % 4 ? 1 : 0;         /* running low: 75% speed */
+        else if (behind < WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 0;        /* 90% */
+        else if (behind > 3 * WATCH_BUFFER) runs = tick % 4 ? 1 : 2;         /* too much: 125% */
+        else if (behind > 3 * WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 2;    /* 110% */
+        else runs = 1;
+    }
+    if (!runs) { wait_vblank(); return; }
     for (r = 0; r < runs && s_frame < s_watch_n; r++) {
         s_cur_in[0] = s_watch[(size_t)s_frame * 2];
         s_cur_in[1] = s_watch[(size_t)s_frame * 2 + 1];
-        run_one(r + 1 < runs && behind > 600, s_frame);
+        run_one(r + 1 < runs, s_frame);                                    /* the extra ones: not drawn */
         s_frame++;
     }
     if (s_frame % 600 == 0) logf_("watch frame %u, %u received", s_frame, s_watch_n);

@@ -389,12 +389,13 @@ static int bot_step(int may_play, int force_side, int write, uint32_t *out)
     return 1;
 }
 
+static int pick_step(int sd, uint32_t *in);
 void mvc2_bot_pad_hook(int may_play) { uint32_t in; bot_step(may_play, -1, 1, &in); }
 
 /* Netplay tests (MVC2_BOT_NET=1, mvc2_netplay.c): the bot plays this PC's player. Called once per new frame (never
  * while frames are re-run), from what that frame shows; it changes nothing in the game's memory, so both PCs stay
  * the same and the input goes through rollback like a person's. Returns 1 with *in set during a match. */
-int mvc2_bot_net_input(int side, uint32_t *in) { return bot_step(1, side, 0, in); }
+int mvc2_bot_net_input(int side, uint32_t *in) { return pick_step(side, in) || bot_step(1, side, 0, in); }
 
 /* Teams (MVC2_BOT_TEAM): "13,14,15/17,10,01" sets player 1's and player 2's three characters (hex IDs, the Dreamcast
  * list; a side left out or "-" keeps what the player picks), "random" picks both sides from the characters the move
@@ -481,6 +482,201 @@ static void team_parse(const char *v)
         if (*v == '-') { m++; v++; continue; }
         { char *e; long id = strtol(v, &e, 16); if (e == v) break; if (m < 3 && team_known((int)id)) s_team[sd][m] = (int)id; m++; v = e; }
     }
+}
+
+/* ---- picking a team on the select screen (netplay: MVC2_BOT_NET) ---------------------------------------------------
+ * The bot picks like a player, with the cursor and A (inputs, which go through netplay, so every PC and spectator
+ * sees the same), never by writing the game's memory. It has a wish list of its own (a per-bot draw, weighted toward
+ * the stronger characters), and each pick is scored on the team rather than on strength alone: a point character
+ * that builds meter, a strong assist behind it, an anchor that uses meter, a mix of styles, an anti-air or beam assist
+ * when the team has none. It waits a moment for the other side's pick in the same slot and answers it: rushdown and
+ * teleports against zoners, zoning and flight against grapplers, anti-air and beams against flyers and rushdown. */
+enum { T_ZONE = 1, T_RUSH = 2, T_GRAB = 4, T_FLY = 8, T_TELE = 16, T_AA = 32, T_BEAM = 64, T_AST = 128, T_POINT = 256,
+       T_ANCHOR = 512 };
+static const struct { uint8_t id, tier; uint16_t t; } TRAITS[] = {
+    {0x00,2,T_ZONE|T_AST},           {0x01,1,T_GRAB},                  {0x02,2,T_ZONE|T_AA|T_AST},
+    {0x03,3,T_ZONE|T_FLY|T_AST},     {0x04,1,T_ZONE},                  {0x05,4,T_RUSH|T_TELE|T_ANCHOR},
+    {0x06,4,T_ZONE|T_BEAM|T_AA|T_AST|T_POINT}, {0x07,3,T_RUSH},        {0x08,3,T_RUSH|T_TELE|T_AA|T_AST},
+    {0x09,3,T_ZONE|T_BEAM|T_AST},    {0x0A,2,T_RUSH},                  {0x0B,4,T_RUSH|T_AST|T_POINT},
+    {0x0C,3,T_RUSH|T_AST},           {0x0D,3,T_GRAB|T_AA|T_AST},       {0x0E,2,T_RUSH},
+    {0x0F,4,T_ZONE|T_FLY|T_AST|T_POINT}, {0x10,3,T_ZONE|T_AST},        {0x11,2,T_RUSH},
+    {0x12,2,T_RUSH},                 {0x13,3,T_ZONE},                  {0x14,3,T_ZONE|T_AST},
+    {0x15,1,0},                      {0x16,2,T_RUSH},                  {0x17,5,T_ZONE|T_BEAM|T_AA|T_AST|T_ANCHOR},
+    {0x1B,2,T_RUSH},                 {0x1C,2,T_ZONE},                  {0x1D,1,0},
+    {0x1E,3,T_RUSH|T_TELE|T_AA|T_AST}, {0x1F,3,T_ZONE},                {0x20,2,T_RUSH},
+    {0x21,2,T_ZONE|T_AA},            {0x22,2,T_RUSH},                  {0x23,1,0},
+    {0x24,3,T_RUSH|T_AST},           {0x25,2,T_ZONE|T_TELE},           {0x26,3,T_RUSH|T_TELE},
+    {0x27,2,T_RUSH},                 {0x28,2,T_ZONE},                  {0x29,3,T_GRAB|T_AST},
+    {0x2A,5,T_ZONE|T_BEAM|T_FLY|T_RUSH|T_AST|T_POINT|T_ANCHOR}, {0x2B,3,T_RUSH|T_AST},
+    {0x2C,5,T_RUSH|T_FLY|T_BEAM|T_POINT|T_ANCHOR}, {0x2D,2,T_AST},     {0x2E,3,T_ZONE|T_BEAM|T_FLY|T_AST},
+    {0x2F,3,T_ZONE|T_ANCHOR},        {0x30,2,T_GRAB},                  {0x31,3,T_ZONE|T_TELE},
+    {0x32,3,T_GRAB|T_AST},           {0x33,3,T_ZONE|T_BEAM|T_FLY|T_AST}, {0x34,5,T_ZONE|T_FLY|T_AST|T_POINT|T_ANCHOR},
+    {0x35,3,T_ZONE|T_AST},           {0x36,3,T_ZONE|T_GRAB},           {0x37,2,T_GRAB},
+    {0x38,4,T_ZONE|T_AA|T_AST|T_ANCHOR}, {0x39,2,T_RUSH},              {0x3A,1,0},
+};
+static int trait_of(int id, int *tier)
+{
+    size_t i;
+    for (i = 0; i < sizeof TRAITS / sizeof TRAITS[0]; i++) if (TRAITS[i].id == id) { if (tier) *tier = TRAITS[i].tier; return TRAITS[i].t; }
+    if (tier) *tier = 2;
+    return 0;
+}
+static int s_pk_side = -1, s_pk_want[3] = { -1, -1, -1 }, s_pk_hold, s_pk_wait, s_pk_tries, s_pk_listed, s_pk_still, s_pk_seen;
+static uint32_t s_pk_frame, s_pk_rng, s_pk_last;
+static uint8_t s_pk_aff[64];
+static uint32_t pk_rnd(void) { s_pk_rng = s_pk_rng * 1103515245u + 12345u; return s_pk_rng >> 16; }
+static uint8_t *member(int sd, int m) { return GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(sd, m)); }
+static int roles(int t) { return t & (T_ZONE | T_RUSH | T_GRAB); }
+static int bits(int v) { int n = 0; for (; v; v &= v - 1) n++; return n; }
+
+/* The score of character c for slot m, with this side's earlier picks (mine) and the other side's (theirs). */
+static int pick_score(int c, int m, const int *mine, int nmine, const int *theirs, int ntheirs, char *why, size_t wn)
+{
+    int tier, t = trait_of(c, &tier), score = tier * 4 + s_pk_aff[c], have = 0, i, oz = 0, orr = 0, og = 0, of = 0;
+    why[0] = 0;
+#define WHY(txt) do { size_t l_ = strlen(why); snprintf(why + l_, wn - l_, "%s%s", l_ ? ", " : "", txt); } while (0)
+    for (i = 0; i < nmine; i++) have |= trait_of(mine[i], NULL);
+    for (i = 0; i < ntheirs; i++) {
+        int o = trait_of(theirs[i], NULL);
+        oz += !!(o & (T_ZONE | T_BEAM)); orr += !!(o & T_RUSH); og += !!(o & T_GRAB); of += !!(o & T_FLY);
+    }
+    if (m == 0 && (t & T_POINT)) { score += 4; WHY("point, builds meter"); }
+    if (m == 1 && (t & T_AST)) { score += 4; WHY("strong assist"); }
+    if (m == 2 && (t & T_ANCHOR)) { score += 4; WHY("anchor, uses meter"); }
+    if (m == 2 && (t & T_AST) && !(have & T_AST)) { score += 3; WHY("the team's assist"); }
+    if (m > 0 && (t & (T_AA | T_BEAM)) && !(have & (T_AA | T_BEAM))) { score += 2; WHY("anti-air/beam cover"); }
+    if (m > 0 && roles(t) && !(roles(t) & roles(have))) { score += 2; WHY("a different style"); }
+    score -= 2 * bits(roles(t) & roles(have));
+    if (oz && (t & (T_RUSH | T_TELE | T_FLY))) { score += 2 * oz; WHY("gets in on their zoners"); }
+    if (og && (t & (T_ZONE | T_FLY))) { score += 2 * og; WHY("keeps their grapplers out"); }
+    if (of && (t & (T_AA | T_BEAM))) { score += 2 * of; WHY("anti-air for their flyers"); }
+    if (orr && (t & (T_AA | T_ZONE))) { score += orr; WHY("walls their rushdown"); }
+    if (oz && (t & T_GRAB) && !(t & (T_FLY | T_TELE))) score -= 2 * oz;
+    if (!why[0]) WHY(tier >= 4 ? "strong" : "a favourite");
+#undef WHY
+    return score * 8 + (int)(pk_rnd() % 6);                    /* a little variety between close choices */
+}
+
+static int pick_choose(int sd, int m)
+{
+    int mine[3], theirs[3], nm = 0, nt = 0, i, best = -1, bs = -1000000, c;
+    char why[160], bwhy[160] = "";
+    for (i = 0; i < 3; i++) {
+        if (GP(SEL_PICKS + (uint32_t)sd)[0] >> i & 1) mine[nm++] = member(sd, i)[1];
+        if (GP(SEL_PICKS + (uint32_t)(1 - sd))[0] >> i & 1) theirs[nt++] = member(1 - sd, i)[1];
+    }
+    for (c = 0; c < 64; c++) {
+        int s, dup = 0;
+        if (!team_known(c) || grid_cell(c) < 0) continue;
+        for (i = 0; i < nm; i++) if (mine[i] == c) dup = 1;
+        if (dup) continue;
+        s = pick_score(c, m, mine, nm, theirs, nt, why, sizeof why);
+        if (s > bs) { bs = s; best = c; snprintf(bwhy, sizeof bwhy, "%s", why); }
+    }
+    if (best >= 0) {
+        char seen[64] = "";
+        for (i = 0; i < nt; i++) { size_t l = strlen(seen); snprintf(seen + l, sizeof seen - l, "%s%s", i ? ", " : "", mvc2_char_name(theirs[i])); }
+        fprintf(stderr, "[BOT] pick %d: %s (%s)%s%s\n", m + 1, mvc2_char_name(best), bwhy, nt ? "; they have " : "", seen);
+    }
+    return best;
+}
+
+/* One frame of picking: 1 with *in set while the select screen is up for this side. */
+static int pick_step(int sd, uint32_t *in)
+{
+    uint8_t picks;
+    int m, a, want, cell, row, col;
+    *in = 0;
+    {
+        static uint32_t lm = ~0u; static uint8_t lp = 0xFF, lc = 0xFF;
+        uint32_t md = *(volatile uint32_t *)GP(MVC2_GAME_MODE);
+        if (getenv("MVC2_BOT_TEAMDBG") && (md != lm || GP(SEL_PICKS + (uint32_t)sd)[0] != lp || member(sd, 0)[1] != lc)) {
+            lm = md; lp = GP(SEL_PICKS + (uint32_t)sd)[0]; lc = member(sd, 0)[1];
+            fprintf(stderr, "[BOT] select check: mode %u, picks %02X, member 1 %02X, cursor %u,%u\n", md, lp, lc,
+                    GP(SEL_COL + (uint32_t)sd)[0], GP(SEL_ROW + (uint32_t)sd)[0]);
+        }
+    }
+    if (!s_on || *(volatile uint32_t *)GP(MVC2_GAME_MODE) != 0) { s_pk_side = -1; return 0; }
+    picks = GP(SEL_PICKS + (uint32_t)sd)[0];
+    if (!member(sd, 0)[1] && !picks) return 0;                         /* not on the select screen */
+    if (s_pk_side != sd) {                                             /* a new select screen */
+        const char *who = getenv("MVC2_LOBBY_NAME");
+        uint32_t h = 2166136261u;
+        int c, i, list[64], n = 0;
+        if (!who) who = getenv("COMPUTERNAME");
+        for (; who && *who; who++) h = (h ^ (uint8_t)*who) * 16777619u;
+        s_pk_rng = h ^ s_seed * 2654435761u ^ (uint32_t)sd * 7919u;
+        for (c = 0; c < 64; c++) s_pk_aff[c] = (uint8_t)(pk_rnd() % 9);   /* the bot's own taste: its wish list */
+        s_pk_rng ^= GetTickCount();                                    /* this match's small variety */
+        s_pk_side = sd; s_pk_want[0] = s_pk_want[1] = s_pk_want[2] = -1; s_pk_hold = 0; s_pk_frame = 0; s_pk_tries = 0;
+        s_pk_still = 0; s_pk_seen = -1;
+        s_pk_wait = 40 + (int)(pk_rnd() % 60); s_pk_last = 0;
+        if (!s_pk_listed++) {
+            for (c = 0; c < 64; c++) if (team_known(c) && grid_cell(c) >= 0) list[n++] = c;
+            for (i = 1; i < n; i++) {                                  /* by tier and taste */
+                int k = list[i], j = i, tk, tj; trait_of(k, &tk);
+                while (j > 0 && (trait_of(list[j - 1], &tj), tj * 4 + s_pk_aff[list[j - 1]] < tk * 4 + s_pk_aff[k])) { list[j] = list[j - 1]; j--; }
+                list[j] = k;
+            }
+            {
+                char b[200] = ""; size_t l;
+                for (i = 0; i < n && i < 8; i++) { l = strlen(b); snprintf(b + l, sizeof b - l, "%s%s", i ? ", " : "", mvc2_char_name(list[i])); }
+                fprintf(stderr, "[BOT] wish list: %s\n", b);
+            }
+        }
+    }
+    s_pk_frame++;
+    if (s_pk_hold > 0) { s_pk_hold--; *in = s_pk_last; return 1; }    /* a press is held for a few frames */
+    if (!picks && !GP(SEL_PICKS + (uint32_t)(1 - sd))[0]) {
+        /* The record card (WIN / LOSE / DRAW / HANDICAP) comes before the grid, in the same mode, with each team showing
+         * the placeholders 00 02 04 / 01 03 05. Left and right there change the handicap, up and down the profile: only
+         * A, which closes the card. */
+        int card = 1;
+        for (m = 0; m < 3; m++) if (member(0, m)[1] != 2 * m || member(1, m)[1] != 2 * m + 1) card = 0;
+        if (card) {
+            s_pk_frame = 0; s_pk_still = 0; s_pk_seen = -1;
+            if (s_pk_wait > 0) { s_pk_wait--; return 1; }
+            s_pk_last = MVC2_IN_LK; s_pk_hold = 3; s_pk_wait = 60; *in = s_pk_last; return 1;
+        }
+    }
+    if (s_pk_wait > 0) { s_pk_wait--; return 1; }                      /* thinking, or letting the screen react */
+    for (m = 0; m < 3 && (picks >> m & 1); m++) {}
+    for (a = 0; a < 3 && (picks >> (4 + a) & 1); a++) {}
+    if (a < m) {                                                       /* member a picked, its assist type not yet */
+        s_pk_last = MVC2_IN_LK; s_pk_hold = 3; s_pk_wait = 25; *in = s_pk_last; return 1;
+    }
+    if (m == 3) {                                                      /* all picked: A now and then until it loads */
+        s_pk_last = MVC2_IN_LK; s_pk_hold = 3; s_pk_wait = 110; *in = s_pk_last; return 1;
+    }
+    if (s_pk_want[m] < 0) {
+        int theirs = 0, i;
+        for (i = 0; i < 3; i++) theirs += GP(SEL_PICKS + (uint32_t)(1 - sd))[0] >> i & 1;
+        if (theirs <= m && s_pk_frame < 150u * (uint32_t)(m + 1)) return 1;   /* give them a moment to show their pick */
+        s_pk_want[m] = pick_choose(sd, m);
+        s_pk_tries = 0;
+        if (s_pk_want[m] < 0) s_pk_want[m] = member(sd, m)[1];
+    }
+    want = s_pk_want[m];
+    if (s_pk_frame < 120) return 1;                                    /* the screen opening: it takes no cursor yet */
+    if (member(sd, m)[1] != (uint8_t)s_pk_seen) { s_pk_seen = member(sd, m)[1]; s_pk_still = 0; }
+    else if (s_pk_still >= 6) {        /* steps that move nothing: this side has not joined the screen yet (player 2
+                                        * presses A to come in), so A, which joins and picks nothing */
+        s_pk_still = 0; s_pk_tries = 0;
+        fprintf(stderr, "[BOT] the cursor does not move: A to join the select screen\n");
+        s_pk_last = MVC2_IN_LK; s_pk_hold = 3; s_pk_wait = 40; *in = s_pk_last; return 1;
+    }
+    if (member(sd, m)[1] == (uint8_t)want || ++s_pk_tries > 60) {      /* on it (or lost: take what is there) */
+        if (member(sd, m)[1] != (uint8_t)want) fprintf(stderr, "[BOT] could not reach %s: picking %s\n", mvc2_char_name(want), mvc2_char_name(member(sd, m)[1]));
+        s_pk_last = MVC2_IN_LK; s_pk_hold = 3; s_pk_wait = 30 + (int)(pk_rnd() % 30); *in = s_pk_last; return 1;
+    }
+    cell = grid_cell(want); row = cell / 8; col = cell % 8;
+    {   /* the cursor's cell (it reads 0,0 until the cursor first moves: then one step anywhere sets it) */
+        int r = GP(SEL_ROW + (uint32_t)sd)[0], c = GP(SEL_COL + (uint32_t)sd)[0];
+        if (r >= 8 || c >= 8 || GP(SEL_GRID)[r * 8 + c] != member(sd, m)[1]) s_pk_last = MVC2_IN_RIGHT;
+        else s_pk_last = c < col ? MVC2_IN_RIGHT : c > col ? MVC2_IN_LEFT : r < row ? MVC2_IN_DOWN : r > row ? MVC2_IN_UP : MVC2_IN_RIGHT;
+    }
+    s_pk_hold = 2; s_pk_wait = 8; *in = s_pk_last; s_pk_still++;
+    return 1;
 }
 
 int mvc2_bot_on(void) { return s_on; }

@@ -1,0 +1,97 @@
+diff --git a/src/video/fb_present.c b/src/video/fb_present.c
+--- a/src/video/fb_present.c
++++ b/src/video/fb_present.c
+@@ -236,9 +236,20 @@
+ int  (*xbox_fb_key_hook)(unsigned vk, long lparam, int down);
+ void (*xbox_fb_tick_hook)(void);
+ static HWND s_fb_hwnd;
++/* RECOMP_FB_PARENT=<window handle, decimal>: the window is a child of that window instead of a top-level window (patch
++ * 0039, after CounterStrikeXB's 0022). For a title whose host program keeps one window and starts the game in a process
++ * of its own, again and again, inside it. The parent places and sizes the child, owns fullscreen (F11 and Alt+Enter are
++ * posted to it as WM_APP + 0x46; the state is read from its style) and RECOMP_FULLSCREEN is its business. */
++static HWND s_fb_parent;
++#define WM_FB_TOGGLE_FULLSCREEN (WM_APP + 0x46)
+ 
+ HWND xbox_fb_window(void) { return s_fb_hwnd; }
+-int  xbox_fb_is_fullscreen(void) { return s_fb_full; }
++int  xbox_fb_is_fullscreen(void)
++{
++    if (s_fb_parent)
++        return IsWindow(s_fb_parent) && !(GetWindowLongPtrA(s_fb_parent, GWL_STYLE) & WS_CAPTION);
++    return s_fb_full;
++}
+ 
+ /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
+  * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
+@@ -247,6 +258,10 @@
+ {
+     static RECT saved;
+     static LONG_PTR saved_style;
++    if (s_fb_parent) {
++        PostMessageA(s_fb_parent, WM_FB_TOGGLE_FULLSCREEN, 0, 0);
++        return;
++    }
+     if (!s_fb_full) {
+         MONITORINFO mi;
+         mi.cbSize = sizeof mi;
+@@ -273,7 +288,7 @@
+     if (!s_fb_hwnd)
+         return;
+     fb_toggle_fullscreen(s_fb_hwnd);
+-    if (xbox_fb_fullscreen_changed)
++    if (xbox_fb_fullscreen_changed && !s_fb_parent)       /* a parent keeps its own */
+         xbox_fb_fullscreen_changed(s_fb_full);
+ }
+ 
+@@ -291,7 +306,7 @@
+     if ((m == WM_SYSKEYDOWN && w == VK_RETURN && (l & (1 << 29)) && !(l & (1 << 30)))
+         || (m == WM_KEYDOWN && w == VK_F11 && !(l & (1 << 30)))) {
+         fb_toggle_fullscreen(h);
+-        if (xbox_fb_fullscreen_changed)
++        if (xbox_fb_fullscreen_changed && !s_fb_parent)
+             xbox_fb_fullscreen_changed(s_fb_full);
+         return 0;
+     }
+@@ -375,6 +390,8 @@
+             int vk = xbox_InputWin32MouseVk(m, (uint32_t)w, &down);
+             if (vk)
+                 xbox_InputKeySet(vk, down);
++            if (down && s_fb_parent && GetFocus() != h)
++                SetFocus(h);            /* a child is not focused by being clicked */
+             if (down)
+                 SetCapture(h);
+             else if (!(w & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)))
+@@ -548,6 +565,24 @@
+                                && r.bottom - r.top <= work.bottom - work.top))
+                 break;
+         }
++        {
++            const char *pe = getenv("RECOMP_FB_PARENT");
++            HWND parent = pe && *pe ? (HWND)(uintptr_t)_strtoui64(pe, NULL, 10) : NULL;
++            if (parent && IsWindow(parent))
++                s_fb_parent = parent;
++            else if (parent)
++                fprintf(stderr, "  [FBWIN] RECOMP_FB_PARENT=%s is not a window: top-level window\n", pe);
++        }
++        if (s_fb_parent) {
++            RECT pc;
++            GetClientRect(s_fb_parent, &pc);
++            hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
++                                   WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0,
++                                   pc.right - pc.left, pc.bottom - pc.top,
++                                   s_fb_parent, NULL, GetModuleHandleA(NULL), NULL);
++            if (hwnd && GetForegroundWindow() == s_fb_parent)
++                SetFocus(hwnd);
++        } else
+         hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
+                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
+@@ -563,7 +598,7 @@
+     s_fb_hwnd = hwnd;
+     {
+         const char *fs = getenv("RECOMP_FULLSCREEN");
+-        if (fs && *fs && *fs != '0')
++        if (fs && *fs && *fs != '0' && !s_fb_parent)
+             fb_toggle_fullscreen(hwnd);
+     }
+ 

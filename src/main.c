@@ -484,6 +484,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     { extern void mvc2_gpu_backend_install(void); mvc2_gpu_backend_install(); }
     { extern void mvc2_keymap_init(void); mvc2_keymap_init(); }     /* the player's keys from config.exe */
     { extern void mvc2_room_init(void); mvc2_room_init(); }         /* a lobby room, with --lobby (mvc2_room.c): before netplay and unlocks */
+    {   /* --lobby without --lobby-child: this process is the room's window, and the game runs in it as a second process */
+        extern int mvc2_room_role(void);
+        extern int mvc2_room_lobby_main(void);
+        if (mvc2_room_role() == 1) return mvc2_room_lobby_main();
+    }
     { extern void mvc2_unlocks_init(void); mvc2_unlocks_init(); }   /* "Unlock everything", read once (mvc2_unlocks.c) */
     { extern void mvc2_net_init(void); mvc2_net_init(); }           /* netplay / input record / sync test, off unless MVC2_NET* is set (mvc2_netplay.c) */
     { extern void mvc2_vibrate_init(void); mvc2_vibrate_init(); }   /* VIBRATE kept between runs, strong rumble (mvc2_vibrate.c) */

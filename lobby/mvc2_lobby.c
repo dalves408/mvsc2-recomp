@@ -1306,6 +1306,15 @@ static void udp_drain(void)
             if (g_m.udp_known[!side] && !memcmp(g_m.udp[!side].sin6_addr.s6_addr, v4map, 12)) {
                 memcpy(r + 4, &g_m.udp[!side].sin6_addr.s6_addr[12], 4);
                 memcpy(r + 8, &g_m.udp[!side].sin6_port, 2);
+                /* The other player runs on this server's PC (seen as 127.x): give this player the server's address
+                 * as this player reaches it instead (its connection's local end), where that game is too. */
+                if (r[4] == 127 && from.sin6_addr.s6_addr[12] != 127) {
+                    struct sockaddr_in6 me;
+                    socklen_t ml = sizeof me;
+                    if (!getsockname(c->s, (struct sockaddr *)&me, &ml) && me.sin6_family == AF_INET6 &&
+                        !memcmp(me.sin6_addr.s6_addr, v4map, 12))
+                        memcpy(r + 4, &me.sin6_addr.s6_addr[12], 4);
+                }
             }
             sendto(g_us, (const char *)r, sizeof r, 0, (struct sockaddr *)&from, fl);
             continue;
