@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14161c">
+<title>MvC2 lobby</title>
+<style>
+:root { --bg:#14161c; --panel:#1d2029; --panel2:#252935; --line:#323746; --text:#e8eaf0; --dim:#9aa1b2; --acc:#4f8cff;
+        --good:#3ecf8e; --warn:#f2b84b; --bad:#ff5d6c; --r:10px; }
+* { box-sizing:border-box; }
+html,body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+button,input,select { font:inherit; color:inherit; }
+button { background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:8px 12px; cursor:pointer; min-height:40px; }
+button:hover { border-color:var(--acc); }
+a button { color:var(--text); }
+button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+button.danger { color:var(--bad); }
+button.small { min-height:32px; padding:4px 9px; font-size:13px; }
+input,select { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; min-height:40px; width:100%; }
+label { display:block; color:var(--dim); font-size:13px; margin:10px 0 4px; }
+.hidden { display:none !important; }
+#login { max-width:340px; margin:12vh auto; padding:24px; background:var(--panel); border-radius:var(--r); }
+#login h1 { margin:0 0 6px; font-size:20px; }
+#app { display:flex; flex-direction:column; min-height:100vh; }
+header { display:flex; align-items:center; gap:10px; padding:10px 14px; background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+header h1 { font-size:16px; margin:0; flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.chip { font-size:12px; color:var(--dim); background:var(--panel2); border-radius:20px; padding:3px 9px; white-space:nowrap; }
+.chip.live { color:var(--good); }
+nav { display:flex; gap:4px; padding:6px 10px; background:var(--panel); border-bottom:1px solid var(--line); overflow-x:auto; }
+nav button { border:none; background:none; color:var(--dim); white-space:nowrap; }
+nav button.on { color:var(--text); background:var(--panel2); }
+main { flex:1; padding:14px; max-width:1100px; width:100%; margin:0 auto; }
+.card { background:var(--panel); border-radius:var(--r); padding:14px; margin-bottom:14px; }
+.card h2 { font-size:14px; color:var(--dim); margin:0 0 10px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+.row { display:flex; align-items:center; gap:10px; padding:9px 4px; border-bottom:1px solid var(--line); }
+.row:last-child { border-bottom:none; }
+.row .grow { flex:1; min-width:0; }
+.name { font-weight:600; }
+.sub { color:var(--dim); font-size:13px; }
+.tag { font-size:11px; padding:2px 7px; border-radius:20px; background:var(--panel2); color:var(--dim); margin-left:4px; }
+.tag.p { color:var(--acc); } .tag.w { color:var(--warn); } .tag.m { color:var(--bad); }
+.vs { display:flex; align-items:center; justify-content:center; gap:16px; font-size:20px; font-weight:700; padding:6px 0 12px; flex-wrap:wrap; }
+.vs .x { color:var(--dim); font-size:14px; }
+.btns { display:flex; gap:8px; flex-wrap:wrap; }
+.chat { display:flex; flex-direction:column; gap:2px; max-height:60vh; overflow:auto; }
+.msg { padding:6px 4px; display:flex; gap:8px; align-items:flex-start; border-bottom:1px solid var(--line); }
+.msg .who { font-weight:600; white-space:nowrap; } .msg .srv { color:var(--warn); }
+.msg .t { flex:1; word-break:break-word; }
+.inline { display:flex; gap:8px; margin-top:10px; } .inline input { flex:1; }
+table { width:100%; border-collapse:collapse; font-size:14px; }
+th,td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+th { color:var(--dim); font-weight:600; font-size:12px; }
+.scroll { overflow-x:auto; }
+.grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:0 16px; }
+.log { font:12px/1.5 ui-monospace,Consolas,monospace; color:var(--dim); white-space:pre-wrap; max-height:65vh; overflow:auto; }
+#sheet { position:fixed; inset:0; background:rgba(0,0,0,.5); display:flex; align-items:flex-end; justify-content:center; z-index:20; }
+#sheet .box { background:var(--panel); width:100%; max-width:480px; border-radius:16px 16px 0 0; padding:16px 16px calc(16px + env(safe-area-inset-bottom)); }
+#sheet .box h3 { margin:0 0 4px; } #sheet .box .btns button { flex:1 1 45%; }
+#toast { position:fixed; left:50%; transform:translateX(-50%); bottom:80px; background:var(--panel2); border:1px solid var(--line); padding:10px 16px; border-radius:20px; z-index:30; }
+.bar { height:6px; background:var(--panel2); border-radius:3px; overflow:hidden; } .bar i { display:block; height:100%; background:var(--acc); }
+@media (max-width:700px) {
+  nav { position:fixed; bottom:0; left:0; right:0; border-top:1px solid var(--line); border-bottom:none; padding:6px 6px calc(6px + env(safe-area-inset-bottom)); z-index:10; }
+  nav button { flex:1 0 auto; font-size:13px; padding:8px 6px; }
+  main { padding:10px 10px 90px; }
+  .hide-m { display:none; }
+}
+</style>
+</head>
+<body>
+<div id="login" class="hidden">
+  <h1>MvC2 lobby</h1>
+  <div class="sub">Sign in to moderate the room.</div>
+  <form id="loginForm">
+    <label>Name</label><input id="lname" autocomplete="username" autocapitalize="none" required>
+    <label>Password</label><input id="lpw" type="password" autocomplete="current-password" required>
+    <p id="lerr" class="sub" style="color:var(--bad)"></p>
+    <button class="primary" style="width:100%">Sign in</button>
+  </form>
+</div>
+
+<div id="app" class="hidden">
+  <header><h1 id="roomName">Room</h1><span id="liveChip" class="chip">connecting</span><span id="countChip" class="chip"></span>
+    <button class="small" id="meBtn"></button></header>
+  <nav id="tabs"></nav>
+  <main id="main"></main>
+</div>
+<div id="sheet" class="hidden"><div class="box" id="sheetBox"></div></div>
+<div id="toast" class="hidden"></div>
+
+<script>
+'use strict';
+const CHARS = ["Ryu","Zangief","Guile","Morrigan","Anakaris","Strider","Cyclops","Wolverine","Psylocke","Iceman","Rogue",
+ "Captain America","Spider-Man","Hulk","Venom","Dr. Doom","Tron Bonne","Jill","Hayato","Ruby Heart","SonSon","Amingo",
+ "Marrow","Cable","Abyss 1","Abyss 2","Abyss 3","Chun-Li","Mega Man","Roll","Akuma","B.B. Hood","Felicia","Charlie",
+ "Sakura","Dan","Cammy","Dhalsim","M. Bison","Ken","Gambit","Juggernaut","Storm","Sabretooth","Magneto","Shuma-Gorath",
+ "War Machine","Silver Samurai","Omega Red","Spiral","Colossus","Iron Man","Sentinel","Blackheart","Thanos","Jin",
+ "Captain Commando","Bonerine","Kobun"];
+const charName = id => CHARS[id] || ('char ' + id.toString(16));
+const team = s => s ? s.split(',').map(h => charName(parseInt(h, 16))).join(', ') : '';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let lastKey = '', lastDraw = 0, statPick = null, formDirty = false;
+let S = null, tab = 'room', es = null, histView = null, histData = null, chatStick = true;
+
+function toast(t) { const e = $('toast'); e.textContent = t; e.classList.remove('hidden'); clearTimeout(e._t); e._t = setTimeout(() => e.classList.add('hidden'), 2600); }
+async function post(path, data) {
+  const r = await fetch(path, { method:'POST', headers:{ 'X-MVC2':'1', 'Content-Type':'application/x-www-form-urlencoded' },
+                                body:new URLSearchParams(data), credentials:'same-origin' });
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (r.status === 401 && path !== '/api/login') { showLogin(); throw new Error('signed out'); }
+  if (!r.ok) throw new Error(j.error || ('error ' + r.status));
+  return j;
+}
+async function act(data, done) { try { await post('/api/action', data); if (done) toast(done); } catch (e) { toast(e.message); } }
+const isOp = () => S && S.me.role === 'operator';
+const canStats = () => S && S.me.stats;
+const person = n => S.people.find(p => p.num === n);
+const ago = t => { const s = Math.max(0, Date.now()/1000 - t); return s < 60 ? 'now' : s < 3600 ? Math.floor(s/60) + ' min ago' : s < 86400 ? Math.floor(s/3600) + ' h ago' : Math.floor(s/86400) + ' d ago'; };
+const dur = s => s >= 3600 ? Math.floor(s/3600) + ' h ' + Math.floor(s%3600/60) + ' min' : s >= 60 ? Math.floor(s/60) + ' min ' + (s%60) + ' s' : s + ' s';
+const when = t => new Date(t * 1000).toLocaleString();
+
+function showLogin() { if (es) { es.close(); es = null; } $('app').classList.add('hidden'); $('login').classList.remove('hidden'); }
+$('loginForm').onsubmit = async ev => {
+  ev.preventDefault(); $('lerr').textContent = '';
+  try { await post('/api/login', { name:$('lname').value, password:$('lpw').value }); $('lpw').value = ''; start(); }
+  catch (e) { $('lerr').textContent = e.message; }
+};
+
+async function start() {
+  const r = await fetch('/api/state', { credentials:'same-origin' });
+  if (r.status === 401) { showLogin(); return; }
+  S = await r.json();
+  $('login').classList.add('hidden'); $('app').classList.remove('hidden');
+  render();
+  es = new EventSource('/api/events');
+  es.onmessage = ev => {
+    S = JSON.parse(ev.data); $('liveChip').textContent = 'live'; $('liveChip').classList.add('live');
+    // Redraw when something real changed; the counters (time here, match time, load) only every 5 s, so buttons
+    // are not replaced under a finger.
+    const key = JSON.stringify(S, (k, v) => (k === 'secs' || k === 'load' || k === 'last' || k === 'frames') ? undefined : v);
+    if (key !== lastKey || Date.now() - lastDraw > 5000) { lastKey = key; render(); }
+  };
+  es.addEventListener('signedout', () => { toast('Signed out'); showLogin(); });
+  es.onerror = () => { $('liveChip').textContent = 'reconnecting'; $('liveChip').classList.remove('live'); };
+}
+
+function tabs() {
+  const t = [['room','Room'],['line','Line'],['chat','Chat'],['stats','Stats'],['bans','Bans']];
+  if (isOp() || canStats()) t.push(['history','History']);
+  t.push(['log','Log']);
+  if (isOp()) t.push(['team','Team'], ['settings','Settings']);
+  return t;
+}
+
+function render() {
+  if (!S) return;
+  lastDraw = Date.now();
+  $('roomName').textContent = S.room.name;
+  $('countChip').textContent = S.people.length + '/' + S.room.max_players + (S.room.paused ? ' · paused' : '');
+  $('meBtn').textContent = S.me.name;
+  $('meBtn').onclick = () => sheet(`<h3>${esc(S.me.name)}</h3><div class="sub">${esc(S.me.role)}${S.me.stats && S.me.role !== 'operator' ? ', can change stats and history' : ''}</div>
+    <label>New password</label><input id="npw" type="password" autocomplete="new-password">
+    <div class="btns" style="margin-top:12px"><button id="pwGo">Change password</button><button class="danger" id="outGo">Sign out</button></div>`, () => {
+      $('pwGo').onclick = () => { act({ a:'acct_pw', name:S.me.name, password:$('npw').value }, 'Password changed'); closeSheet(); };
+      $('outGo').onclick = async () => { closeSheet(); try { await post('/api/logout', {}); } catch (e) {} showLogin(); };
+    });
+  const tl = tabs();
+  if (!tl.find(x => x[0] === tab)) tab = 'room';
+  $('tabs').innerHTML = tl.map(([k, n]) => `<button class="${k === tab ? 'on' : ''}" data-t="${k}">${n}</button>`).join('');
+  $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => { tab = b.dataset.t; histView = null; histData = null; statPick = null; formDirty = false; render(); });
+  const m = $('main');
+  if (formDirty) return;                 // unsaved edits on this tab: leave it as it is
+  const keepScroll = tab === 'chat' && m.querySelector('.chat');
+  if (keepScroll) { const c = m.querySelector('.chat'); chatStick = c.scrollTop + c.clientHeight >= c.scrollHeight - 30; }
+  const active = document.activeElement && document.activeElement.id;
+  const typed = active && $(active) && $(active).value;
+  ({ room:roomTab, line:lineTab, chat:chatTab, stats:statsTab, bans:bansTab, history:historyTab, log:logTab, team:teamTab, settings:settingsTab })[tab](m);
+  if (active && $(active) && typed !== undefined && $(active).tagName === 'INPUT') { $(active).value = typed; $(active).focus(); }
+  if (tab === 'chat') { const c = m.querySelector('.chat'); if (c && chatStick) c.scrollTop = c.scrollHeight; }
+}
+
+function personRow(p, extra) {
+  const tags = (p.playing ? '<span class="tag p">playing</span>' : '') + (p.waiting ? '<span class="tag w">winner</span>' : '') +
+    (p.line ? `<span class="tag">line #${p.line}</span>` : '') + (p.muted ? '<span class="tag m">muted</span>' : '') + (p.away ? '<span class="tag">restarting</span>' : '');
+  return `<div class="row"><div class="grow"><span class="name">${esc(p.name)}</span>${tags}
+    <div class="sub">#${p.num} · ${p.ping} ms · streak ${p.streak} · here ${dur(p.secs)}<span class="hide-m"> · ${esc(p.ip)}</span></div></div>
+    ${extra || `<button class="small" data-p="${p.num}">Actions</button>`}</div>`;
+}
+function bindPeople(m) { m.querySelectorAll('[data-p]').forEach(b => b.onclick = () => personSheet(+b.dataset.p)); }
+
+function personSheet(num) {
+  const p = person(num); if (!p) return;
+  const maxBan = isOp() ? 0 : S.room.mod_ban_mins;
+  const opts = [[10,'10 minutes'],[60,'1 hour'],[360,'6 hours'],[1440,'1 day'],[10080,'1 week']].filter(o => !maxBan || o[0] <= maxBan);
+  if (isOp()) opts.push([0, 'For good']);
+  sheet(`<h3>${esc(p.name)}</h3><div class="sub">#${p.num} · ${esc(p.ip)} · install ${esc(p.install.slice(0,12))}…</div>
+    <label>Reason (shown to them)</label><input id="why" maxlength="120">
+    <div class="btns" style="margin-top:12px">
+      <button id="aKick">Kick</button>
+      <button id="aMute">${p.muted ? 'Unmute' : 'Mute'}</button>
+      ${p.line ? `<button id="aFront">Move to front</button><button id="aOut">Take out of line</button>` : (!p.playing && !p.waiting ? `<button id="aIn">Put in line</button>` : '')}
+    </div>
+    <label>Ban for</label><select id="banFor">${opts.map(o => `<option value="${o[0]}">${o[1]}</option>`).join('')}</select>
+    <div class="btns" style="margin-top:12px"><button class="danger" id="aBan">Ban</button><button id="aClose">Close</button></div>`, () => {
+      const why = () => $('why').value;
+      $('aKick').onclick = () => { if (confirm(`Kick ${p.name}?`)) { act({ a:'kick', num, reason:why() }, 'Kicked'); closeSheet(); } };
+      $('aMute').onclick = () => { act({ a:p.muted ? 'unmute' : 'mute', num }, p.muted ? 'Unmuted' : 'Muted'); closeSheet(); };
+      if ($('aFront')) $('aFront').onclick = () => { act({ a:'move', num, pos:1 }); closeSheet(); };
+      if ($('aOut')) $('aOut').onclick = () => { act({ a:'out', num }); closeSheet(); };
+      if ($('aIn')) $('aIn').onclick = () => { act({ a:'move', num, pos:S.line.length + 1 }); closeSheet(); };
+      $('aBan').onclick = () => { const sel = $('banFor'); if (confirm(`Ban ${p.name} (${sel.options[sel.selectedIndex].text})?`)) { act({ a:'ban', num, minutes:sel.value, reason:why() }, 'Banned'); closeSheet(); } };
+      $('aClose').onclick = closeSheet;
+    });
+}
+function sheet(html, bind) { $('sheetBox').innerHTML = html; $('sheet').classList.remove('hidden'); bind && bind(); }
+function closeSheet() { $('sheet').classList.add('hidden'); }
+$('sheet').onclick = e => { if (e.target.id === 'sheet') closeSheet(); };
+$('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k) formDirty = true; });
+
+function roomTab(m) {
+  const mt = S.match;
+  const now = mt ? `<div class="vs"><span>${esc(mt.p1)}</span><span class="x">vs</span><span>${esc(mt.p2)}</span></div>
+     <div class="sub" style="text-align:center">Match ${mt.id} · ${mt.state} · ${dur(mt.secs)}${mt.ping ? ' · ' + mt.ping + ' ms between them' : ''} · ${mt.frames} frames to spectators</div>
+     <div class="btns" style="justify-content:center;margin-top:10px"><button class="danger small" id="voidBtn">Void match</button></div>`
+    : `<div class="sub">No match right now${S.room.paused ? ' (the line is paused)' : S.line.length ? '' : ' — nobody in line'}.</div>`;
+  const champ = S.people.find(p => p.waiting);
+  m.innerHTML = `<div class="card"><h2>Now playing</h2>${now}${champ && !mt ? `<div class="sub" style="margin-top:8px">${esc(champ.name)} is waiting as the winner.</div>` : ''}</div>
+    <div class="card"><h2>People (${S.people.length} of ${S.room.max_players})</h2>${S.people.map(p => personRow(p)).join('') || '<div class="sub">Nobody here.</div>'}</div>
+    <div class="card"><h2>Server</h2><div class="grid2"><div class="sub">CPU ${S.load.cpu.toFixed(1)}%</div><div class="sub">Sending ${S.load.out_kbs.toFixed(1)} KB/s</div>
+     <div class="sub">${S.load.spectators} spectating</div><div class="sub">History: ${esc(S.room.history)}</div></div></div>`;
+  if ($('voidBtn')) $('voidBtn').onclick = () => { if (confirm('Void this match? It will not count.')) act({ a:'void' }, 'Match voided'); };
+  bindPeople(m);
+}
+
+function lineTab(m) {
+  const rows = S.line.map((n, i) => { const p = person(n); if (!p) return '';
+    return personRow(p, `<div class="btns"><button class="small" data-up="${n}" ${i ? '' : 'disabled'}>▲</button><button class="small" data-dn="${n}" ${i < S.line.length - 1 ? '' : 'disabled'}>▼</button>
+      <button class="small" data-fr="${n}" ${i ? '' : 'disabled'}>Front</button><button class="small danger" data-out="${n}">Out</button></div>`); }).join('');
+  m.innerHTML = `<div class="card"><h2>The line</h2><div class="btns" style="margin-bottom:8px">${S.room.paused ? '<button class="primary" id="resume">Resume the line</button>' : '<button id="pause">Pause the line</button>'}</div>
+    ${rows || '<div class="sub">Nobody is in line.</div>'}</div>`;
+  if ($('pause')) $('pause').onclick = () => act({ a:'pause' }, 'Paused: no new match starts');
+  if ($('resume')) $('resume').onclick = () => act({ a:'resume' }, 'Resumed');
+  m.querySelectorAll('[data-up]').forEach(b => b.onclick = () => act({ a:'move', num:b.dataset.up, pos:S.line.indexOf(+b.dataset.up) }));
+  m.querySelectorAll('[data-dn]').forEach(b => b.onclick = () => act({ a:'move', num:b.dataset.dn, pos:S.line.indexOf(+b.dataset.dn) + 2 }));
+  m.querySelectorAll('[data-fr]').forEach(b => b.onclick = () => act({ a:'move', num:b.dataset.fr, pos:1 }));
+  m.querySelectorAll('[data-out]').forEach(b => b.onclick = () => act({ a:'out', num:b.dataset.out }));
+}
+
+function chatTab(m) {
+  m.innerHTML = `<div class="card"><h2>Chat</h2><div class="chat">${S.chat.map(c => `<div class="msg"><span class="who ${c.from ? '' : 'srv'}">${esc(c.name)}</span>
+      <span class="t">${esc(c.text)}</span>${c.from ? `<button class="small danger" data-del="${c.id}" title="Remove">✕</button>` : ''}</div>`).join('') || '<div class="sub">No messages yet.</div>'}</div>
+    <form class="inline" id="sayForm"><input id="sayText" maxlength="300" placeholder="Post as Server" autocomplete="off"><button class="primary">Send</button></form></div>`;
+  m.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { if (confirm('Remove this message for everyone?')) act({ a:'delmsg', id:b.dataset.del }); });
+  $('sayForm').onsubmit = e => { e.preventDefault(); const t = $('sayText').value.trim(); if (t) { act({ a:'say', text:t }); $('sayText').value = ''; chatStick = true; } };
+}
+
+function bansTab(m) {
+  m.innerHTML = `<div class="card"><h2>Bans</h2>${S.bans.map(b => `<div class="row"><div class="grow"><span class="name">${esc(b.name || b.install.slice(0, 12))}</span>
+      <div class="sub">${b.until ? 'until ' + when(b.until) : 'for good'}${b.reason ? ' · ' + esc(b.reason) : ''}${b.by ? ' · by ' + esc(b.by) : ''} · ${esc(b.ip)}</div></div>
+      ${isOp() ? `<button class="small" data-unban="${esc(b.install)}">Unban</button>` : ''}</div>`).join('') || '<div class="sub">No bans.</div>'}</div>`;
+  m.querySelectorAll('[data-unban]').forEach(b => b.onclick = () => { if (confirm('Unban?')) act({ a:'unban', key:b.dataset.unban }, 'Unbanned'); });
+}
+
+async function loadHist(name) {
+  const r = await fetch('/api/history/' + encodeURIComponent(name), { credentials:'same-origin' });
+  if (!r.ok) { toast('Could not load the history'); return null; }
+  return r.json();
+}
+
+function statsTab(m) {
+  const names = S.histories.map(h => h.name);
+  const sel = histView || S.room.history;
+  m.innerHTML = `<div class="card"><h2>Leaderboard</h2><select id="hsel">${names.map(n => `<option ${n === sel ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select>
+    <div id="lb" class="scroll" style="margin-top:10px"><div class="sub">Loading…</div></div></div><div id="pdetail"></div>`;
+  $('hsel').onchange = () => { histView = $('hsel').value; histData = null; statPick = null; render(); };
+  const show = d => {
+    if (!d) return;
+    $('lb').innerHTML = d.players.length ? `<table><tr><th>#</th><th>Player</th><th>Rating</th><th>W</th><th>L</th><th>Win %</th><th class="hide-m">Best streak</th><th class="hide-m">Main</th></tr>
+      ${d.players.map((p, i) => { const main = p.chars.slice().sort((a, b) => b[1] - a[1])[0];
+        return `<tr data-id="${esc(p.id)}" style="cursor:pointer"><td>${p.provisional ? '–' : i + 1}</td><td>${esc(p.name)}</td><td>${p.rating}${p.provisional ? '?' : ''}</td><td>${p.wins}</td><td>${p.losses}</td>
+        <td>${p.matches ? Math.round(100 * p.wins / p.matches) : 0}%</td><td class="hide-m">${p.best}</td><td class="hide-m">${main ? esc(charName(main[0])) : ''}</td></tr>`; }).join('')}</table>
+      <div class="sub" style="margin-top:6px">${d.matches} matches. A rating with ? is provisional (fewer than 10 matches). Tap a player for their record.</div>` : '<div class="sub">No matches yet.</div>';
+    $('lb').querySelectorAll('[data-id]').forEach(tr => tr.onclick = () => { statPick = tr.dataset.id; playerDetail(d, statPick, true); });
+    if (statPick) playerDetail(d, statPick, false);
+  };
+  if (histData && histData.name === sel) show(histData); else loadHist(sel).then(d => { histData = d; show(d); });
+}
+function playerDetail(d, id, scroll) {
+  const p = d.players.find(x => x.id === id); if (!p) return;
+  const pc = (w, n) => n ? Math.round(100 * w / n) + '%' : '–';
+  $('pdetail').innerHTML = `<div class="card"><h2>${esc(p.name)}</h2>
+    <div class="grid2"><div>Rating <b>${p.rating}</b>${p.provisional ? ' (provisional)' : ''}</div><div>${p.wins} wins, ${p.losses} losses (${pc(p.wins, p.matches)})</div>
+     <div>Streak ${p.streak}, best ${p.best}</div><div>Damage dealt ${p.dmg}, taken ${p.dmg_taken}</div><div>Perfect wins ${p.perfects}</div>
+     <div>Tag-ins ${p.tags} · supers ${p.supers} · assists ${p.assists}</div><div>Throws ${p.throws} · longest combo ${p.combo}</div></div>
+    <h2 style="margin-top:14px">Characters</h2><div class="scroll"><table><tr><th>Character</th><th>Matches</th><th>Win %</th></tr>${p.chars.slice().sort((a, b) => b[1] - a[1]).map(c => `<tr><td>${esc(charName(c[0]))}</td><td>${c[1]}</td><td>${pc(c[2], c[1])}</td></tr>`).join('') || '<tr><td colspan="3" class="sub">No character data yet</td></tr>'}</table></div>
+    <h2 style="margin-top:14px">Teams</h2><div class="scroll"><table><tr><th>Team</th><th>Matches</th><th>Win %</th></tr>${p.teams.slice().sort((a, b) => b[1] - a[1]).map(t => `<tr><td>${esc(team(t[0]))}</td><td>${t[1]}</td><td>${pc(t[2], t[1])}</td></tr>`).join('') || '<tr><td colspan="3" class="sub">No team data yet</td></tr>'}</table></div>
+    <h2 style="margin-top:14px">Head to head</h2><div class="scroll"><table><tr><th>Against</th><th>W</th><th>L</th></tr>${p.h2h.map(h => `<tr><td>${esc(h[1])}</td><td>${h[2]}</td><td>${h[3]}</td></tr>`).join('')}</table></div>
+    ${canStats() ? `<div class="btns" style="margin-top:12px"><button class="small" id="mergeBtn">Merge another record into this one…</button></div>` : ''}</div>`;
+  if ($('mergeBtn')) $('mergeBtn').onclick = () => {
+    const others = d.players.filter(x => x.id !== id);
+    sheet(`<h3>Merge into ${esc(p.name)}</h3><div class="sub">For a player who reinstalled the game: the other record's matches count for ${esc(p.name)} in every history.</div>
+      <label>Record to merge</label><select id="mfrom">${others.map(o => `<option value="${esc(o.id)}">${esc(o.name)} (${o.matches} matches, ${esc(o.id.slice(0, 10))}…)</option>`).join('')}</select>
+      <div class="btns" style="margin-top:12px"><button class="primary" id="mGo">Merge</button><button id="mNo">Cancel</button></div>`, () => {
+        $('mGo').onclick = () => { if (confirm('Merge these records?')) { act({ a:'hist_merge', name:S.room.history, from:$('mfrom').value, to:id }, 'Merged'); histData = null; closeSheet(); setTimeout(render, 300); } };
+        $('mNo').onclick = closeSheet; });
+  };
+  if (scroll) $('pdetail').scrollIntoView({ behavior:'smooth' });
+}
+
+function historyTab(m) {
+  const sel = histView || S.room.history;
+  m.innerHTML = `<div class="card"><h2>History files</h2>${S.histories.map(h => `<div class="row"><div class="grow"><span class="name">${esc(h.name)}</span>
+      ${h.active ? '<span class="tag p">in use</span>' : ''}${h.archived ? '<span class="tag">archived</span>' : ''}<div class="sub">created ${when(h.created)}</div></div>
+      <div class="btns"><button class="small" data-view="${esc(h.name)}">Matches</button>
+      ${canStats() ? `${!h.active && !h.archived ? `<button class="small" data-use="${esc(h.name)}">Use</button>` : ''}
+        <button class="small" data-more="${esc(h.name)}">More…</button>` : ''}
+      <a href="/api/history/${encodeURIComponent(h.name)}/download"><button class="small">Download</button></a></div></div>`).join('')}
+    ${canStats() ? `<form class="inline" id="newHist"><input id="newName" placeholder="New history, e.g. Season-2" pattern="[A-Za-z0-9_-]+"><button>Create</button></form>` : ''}</div>
+    <div class="card"><h2>Matches in ${esc(sel)}</h2><div id="mlist" class="scroll"><div class="sub">Loading…</div></div></div>`;
+  m.querySelectorAll('[data-view]').forEach(b => b.onclick = () => { histView = b.dataset.view; histData = null; render(); });
+  m.querySelectorAll('[data-use]').forEach(b => b.onclick = () => { if (confirm(`New matches go into "${b.dataset.use}" from the next match. OK?`)) act({ a:'hist_use', name:b.dataset.use }, 'Switched'); });
+  m.querySelectorAll('[data-more]').forEach(b => b.onclick = () => histSheet(S.histories.find(h => h.name === b.dataset.more)));
+  if ($('newHist')) $('newHist').onsubmit = e => { e.preventDefault(); act({ a:'hist_new', name:$('newName').value }, 'Created'); };
+  const show = d => {
+    if (!d) return;
+    $('mlist').innerHTML = d.list.length ? `<table><tr><th>#</th><th>When</th><th>Player 1</th><th>Player 2</th><th>Winner</th><th class="hide-m">Length</th>${canStats() ? '<th></th>' : ''}</tr>
+      ${d.list.map(x => `<tr style="${x.void ? 'opacity:.45;text-decoration:line-through' : ''}"><td>${x.id}</td><td>${ago(x.time)}</td>
+        <td>${esc(x.p1)}<div class="sub hide-m">${esc(team(x.chars1))}</div></td><td>${esc(x.p2)}<div class="sub hide-m">${esc(team(x.chars2))}</div></td>
+        <td>${esc(x.winner === 1 ? x.p1 : x.p2)}${x.result !== 'ok' ? `<div class="sub">${esc(x.result)}</div>` : ''}</td><td class="hide-m">${dur(x.length)}</td>
+        ${canStats() ? `<td><button class="small" data-m="${x.id}">Edit</button></td>` : ''}</tr>`).join('')}</table>` : '<div class="sub">No matches.</div>';
+    $('mlist').querySelectorAll('[data-m]').forEach(b => b.onclick = () => matchSheet(sel, d.list.find(x => x.id === +b.dataset.m)));
+  };
+  if (histData && histData.name === sel) show(histData); else loadHist(sel).then(d => { histData = d; show(d); });
+}
+function matchSheet(name, x) {
+  sheet(`<h3>Match ${x.id}: ${esc(x.p1)} vs ${esc(x.p2)}</h3><div class="sub">${when(x.time)} · winner ${esc(x.winner === 1 ? x.p1 : x.p2)}${x.void ? ' · voided' : ''}</div>
+    <div class="btns" style="margin-top:12px"><button id="w1">${esc(x.p1)} won</button><button id="w2">${esc(x.p2)} won</button>
+    <button class="danger" id="vd">${x.void ? 'Restore' : 'Void'}</button><button id="cl">Close</button></div>`, () => {
+      const done = () => { histData = null; closeSheet(); setTimeout(render, 300); };
+      $('w1').onclick = () => { if (confirm(`Record ${x.p1} as the winner?`)) { act({ a:'hist_winner', name, id:x.id, winner:1 }, 'Corrected'); done(); } };
+      $('w2').onclick = () => { if (confirm(`Record ${x.p2} as the winner?`)) { act({ a:'hist_winner', name, id:x.id, winner:2 }, 'Corrected'); done(); } };
+      $('vd').onclick = () => { if (confirm(x.void ? 'Count this match again?' : 'Void this match? It will not count.')) { act({ a:x.void ? 'hist_unvoid' : 'hist_void', name, id:x.id }, 'Done'); done(); } };
+      $('cl').onclick = closeSheet; });
+}
+function histSheet(h) {
+  sheet(`<h3>${esc(h.name)}</h3><label>Rename to</label><input id="rn" value="${esc(h.name)}">
+    <div class="btns" style="margin-top:12px"><button id="rnGo">Rename</button>
+    ${h.active ? '' : `<button id="arGo">${h.archived ? 'Unarchive' : 'Archive'}</button>`}
+    ${h.archived ? '' : '<button class="danger" id="rsGo">Reset…</button>'}
+    ${h.archived && isOp() ? '<button class="danger" id="delGo">Delete for good…</button>' : ''}<button id="cl">Close</button></div>`, () => {
+      $('rnGo').onclick = () => { act({ a:'hist_rename', name:h.name, to:$('rn').value }, 'Renamed'); closeSheet(); };
+      if ($('arGo')) $('arGo').onclick = () => { act({ a:'hist_archive', name:h.name, on:h.archived ? 0 : 1 }, 'Done'); closeSheet(); };
+      if ($('rsGo')) $('rsGo').onclick = () => { if (confirm(`Clear every match in "${h.name}"? A copy is saved first as an archived history.`)) { act({ a:'hist_reset', name:h.name }, 'Reset (copy saved)'); histData = null; closeSheet(); } };
+      if ($('delGo')) $('delGo').onclick = () => { if (prompt(`This deletes "${h.name}" for good and can't be undone. Type its name to confirm:`) === h.name) { act({ a:'hist_delete', name:h.name }, 'Deleted'); closeSheet(); } };
+      $('cl').onclick = closeSheet; });
+}
+
+function logTab(m) { m.innerHTML = `<div class="card"><h2>Action log</h2><div class="log">${S.log.slice().reverse().map(esc).join('\n') || 'Nothing yet.'}</div></div>`; }
+
+function teamTab(m) {
+  m.innerHTML = `<div class="card"><h2>Moderators</h2>${S.accounts.map(a => `<div class="row"><div class="grow"><span class="name">${esc(a.name)}</span>
+      <span class="tag">${a.role}</span>${a.role === 'moderator' && a.stats ? '<span class="tag p">stats & history</span>' : ''}</div>
+      ${a.role === 'moderator' ? `<div class="btns"><button class="small" data-perm="${esc(a.name)}" data-on="${a.stats ? 0 : 1}">${a.stats ? 'Stop stats changes' : 'Allow stats changes'}</button>
+        <button class="small" data-pw="${esc(a.name)}">Password…</button><button class="small danger" data-del="${esc(a.name)}">Remove</button></div>` : ''}</div>`).join('')}
+    <div class="btns" style="margin-top:10px"><button class="small" id="allOn">Allow all moderators to change stats</button><button class="small" id="allOff">Stop all</button></div>
+    <h2 style="margin-top:16px">Add a moderator</h2><form id="addMod" class="grid2"><div><label>Name</label><input id="mn" autocapitalize="none" required></div>
+     <div><label>Password (8+ characters)</label><input id="mp" type="password" autocomplete="new-password" required></div>
+     <div><label><input id="ms" type="checkbox" style="width:auto;min-height:0"> Can change stats and history</label></div><div><label>&nbsp;</label><button class="primary">Add moderator</button></div></form></div>
+    <div class="card"><h2>Signed in</h2>${S.sessions.map(s => `<div class="row"><div class="grow"><span class="name">${esc(s.account)}</span><div class="sub">${esc(s.ip)} · last used ${ago(s.last)}</div></div>
+      <button class="small danger" data-so="${esc(s.id)}">Sign out</button></div>`).join('')}</div>`;
+  m.querySelectorAll('[data-perm]').forEach(b => b.onclick = () => act({ a:'acct_stats', name:b.dataset.perm, on:b.dataset.on }, 'Updated'));
+  m.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { if (confirm(`Remove moderator ${b.dataset.del}?`)) act({ a:'acct_del', name:b.dataset.del }, 'Removed'); });
+  m.querySelectorAll('[data-pw]').forEach(b => b.onclick = () => { const p = prompt(`New password for ${b.dataset.pw} (8+ characters)`); if (p) act({ a:'acct_pw', name:b.dataset.pw, password:p }, 'Password set'); });
+  m.querySelectorAll('[data-so]').forEach(b => b.onclick = () => act({ a:'signout', id:b.dataset.so }, 'Signed out'));
+  $('allOn').onclick = () => act({ a:'acct_stats', name:'*', on:1 }, 'All moderators can change stats');
+  $('allOff').onclick = () => act({ a:'acct_stats', name:'*', on:0 }, 'Only chosen moderators can change stats');
+  $('addMod').onsubmit = e => { e.preventDefault(); act({ a:'acct_add', name:$('mn').value, password:$('mp').value, stats:$('ms').checked ? 1 : 0 }, 'Moderator added').then(() => { formDirty = false; render(); }); };
+}
+
+function settingsTab(m) {
+  const r = S.room;
+  const f = (k, label, type, extra) => `<div><label>${label}</label><input data-k="${k}" type="${type || 'text'}" value="${esc(r[k])}" ${extra || ''}></div>`;
+  m.innerHTML = `<div class="card"><h2>Room</h2><div class="grid2">
+    ${f('name', 'Room name', 'text', 'maxlength="63"')}${f('max_players', 'Room size (2-16)', 'number', 'min="2" max="16"')}
+    ${f('streak_cap', 'Win-streak cap (0 = off)', 'number', 'min="0" max="20"')}${f('select_secs', 'Character select time limit (s)', 'number', 'min="10" max="120"')}
+    ${f('start_secs', 'Time for both games to reach the match (s)', 'number', 'min="30" max="600"')}${f('match_mins', 'Longest match (min)', 'number', 'min="5" max="120"')}
+    ${f('mod_ban_mins', 'Longest ban a moderator can give (min)', 'number', 'min="10" max="10080"')}
+    ${f('resume_secs', 'Time a restarting or dropped game keeps its place (s)', 'number', 'min="2" max="300"')}
+    <div><label>Matches run with everything unlocked (from the next match)</label><select data-k="unlock_all"><option value="1" ${r.unlock_all ? 'selected' : ''}>On</option><option value="0" ${r.unlock_all ? '' : 'selected'}>Off</option></select></div>
+    <div><label>Games go to the character select by themselves (from the next match)</label><select data-k="auto_versus"><option value="1" ${r.auto_versus ? 'selected' : ''}>On</option><option value="0" ${r.auto_versus ? '' : 'selected'}>Off</option></select></div>
+    <div><label>Message of the day</label><input data-k="motd" value="${esc(r.motd)}" maxlength="255"></div></div>
+    <h2 style="margin-top:16px">Web UI</h2><div class="grid2">
+    <div><label>Reachable from (this PC always)</label><select data-k="web_access">${[['local','This PC only'],['lan','The local network'],['tailscale','Tailscale'],['lan+tailscale','Local network and Tailscale']]
+      .map(o => `<option value="${o[0]}" ${o[0] === r.web_access ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
+    ${f('web_port', 'Web UI port (applies at the next start)', 'number', 'min="1" max="65535"')}${f('port', 'Lobby port (applies at the next start)', 'number', 'min="1" max="65535"')}</div>
+    <div class="btns" style="margin-top:14px"><button class="primary" id="saveSet">Save</button></div>
+    <div class="sub" style="margin-top:10px">Game build in use: ${esc(r.build || '(set by the first person to join)')}</div></div>`;
+  $('saveSet').onclick = async () => {
+    const changed = [...m.querySelectorAll('[data-k]')].filter(el => String(el.value) !== String(r[el.dataset.k]));
+    if (changed.find(el => el.dataset.k === 'web_access') && !confirm('Change where the web UI can be reached from?')) return;
+    for (const el of changed) { try { await post('/api/action', { a:'set', key:el.dataset.k, value:el.value }); } catch (e) { toast(el.dataset.k + ': ' + e.message); return; } }
+    toast(changed.length ? 'Saved' : 'Nothing changed');
+    formDirty = false; render();
+  };
+}
+
+start();
+</script>
+</body>
+</html>

@@ -1,0 +1,635 @@
+/* mvc2_panel.c -- the room panel: the right side of the game window while in a lobby room (docs/LOBBY.md, "The game
+ * window"), like watching a stream: the game on the left, the room on the right, nothing drawn over the game.
+ *
+ * A child window of the game's window, on a thread of its own, drawn with the GDI look of the F1 menu (mvc2_ui.c).
+ * The toolkit leaves it the window's right strip (gpu_present_set_reserve_right, patch 0039) and fits the 4:3 game into
+ * the rest: in a 16:9 window the panel takes the bars beside the game, so the game keeps its size; a narrower window
+ * shrinks the game. Top to bottom: the room, now playing, Ready / Leave line, the line, the chat and its text box.
+ *
+ * F2 hides or shows it (settings.ini [lobby] panel); hidden, the game takes the whole window and the taskbar button
+ * flashes when it is this player's turn next or a message comes. T (or a click in the box) types into chat: the
+ * keyboard goes to the box, and the pads are held at nothing (mvc2_panel_typing, the pad hook) so typing never moves
+ * a fighter. Enter sends, Esc goes back to the game.
+ *
+ * Chat with only a controller (the letter dial, after NHL Hitz Pro's lobby): Back opens it when this game is not
+ * playing in the match (watching, or waiting in the room). The d-pad or stick points at one of 8 slices of 4 letters,
+ * and A, B, X, Y type the letter drawn where that button sits; White deletes (held: again and again), Black adds a
+ * space, LT switches capitals, RT takes the suggested word, Start sends, Back closes it. The pads do nothing in the
+ * game while it is open (mvc2_panel_pad, from the pad hook).
+ */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include "mvc2_ui.h"
+#include "mvc2_room.h"
+#include "video/gpu_present.h"
+
+extern HWND xbox_fb_window(void);
+extern const char *mvc2_data_dir(void);
+/* The panel lives in the lobby process (the room's window, mvc2_room.c); in the game beside it these calls go there. */
+extern int  mvc2_room_role(void);                 /* 1 the lobby, 2 a game in its window */
+extern HWND mvc2_room_frame_hwnd(void);
+extern int  mvc2_room_game_pad(uint32_t b, int playing);
+extern int  mvc2_room_game_typing(void);
+extern void mvc2_room_game_key(char k);
+#define IN_GAME() (mvc2_room_role() == 2)
+
+#define ID_EDIT  101
+#define MIN_W    300
+#define MAX_W    560
+
+static HWND s_parent, s_wnd, s_edit;
+static WNDPROC s_edit_proc;
+static volatile LONG s_shown = 1, s_typing, s_want_focus;
+static int s_w;                         /* the panel's width now, 0 hidden */
+static RoomView s_v;                    /* the room as last drawn */
+static uint32_t s_seq_drawn = ~0u, s_chat_drawn = ~0u;
+static UiFonts s_f;
+static float s_scale;
+static RECT s_btn;                      /* Ready / Leave line */
+static HBRUSH s_edit_bg;
+static int s_hover_btn;
+
+/* the letter dial */
+#define PAD_UP 0x1u
+#define PAD_DOWN 0x2u
+#define PAD_LEFT 0x4u
+#define PAD_RIGHT 0x8u
+#define PAD_A 0x10u
+#define PAD_B 0x20u
+#define PAD_BLACK 0x40u
+#define PAD_LT 0x80u
+#define PAD_X 0x100u
+#define PAD_Y 0x200u
+#define PAD_WHITE 0x400u
+#define PAD_RT 0x800u
+#define PAD_BACK 0x4000u
+#define PAD_START 0x8000u
+#define DIAL_MAX 200
+static const char *const DIAL[8] = { "abcd", "efgh", "ijkl", "mnop", "qrst", "uvwx", "yz.,", "?!'-" };
+static const char *const WORDS[] = {   /* the more common first */
+    "gg", "good", "game", "nice", "the", "you", "that", "this", "what", "wow", "lol", "haha", "yes", "yeah", "no",
+    "not", "now", "next", "rematch", "ready", "again", "one", "more", "thanks", "sorry", "close", "clutch", "comeback",
+    "combo", "combos", "infinite", "reset", "assist", "assists", "team", "teams", "pick", "picks", "point", "anchor",
+    "magneto", "storm", "sentinel", "cable", "strider", "doom", "cyclops", "psylocke", "spiral", "captain", "commando",
+    "wolverine", "hyper", "super", "snapback", "chip", "guard", "block", "blocked", "punish", "punished", "lag",
+    "laggy", "rollback", "beam", "beams", "rushdown", "zoning", "keepaway", "tag", "happy", "birthday", "hello", "hey",
+    "hi", "how", "here", "have", "with", "was", "are", "who", "win", "won", "wins", "lost", "lose", "beat", "best",
+    "fast", "fun", "funny", "really", "well", "luck", "lucky", "later", "brb", "bye", "let's", "go", "great",
+    "amazing", "awesome", "insane", "crazy", "sick", "clean", "dirty", "cheap", "broken", "streak", "line", "turn",
+    "my", "me", "and", "but", "for", "from", "of", "to", "in", "is", "it", "be", "so", "too", "very", "why", "when",
+    "where", "all", "any", "some", "sure", "cool", "okay", "ok", "can", "can't", "don't", "it's", "i'm", "that's",
+};
+static CRITICAL_SECTION s_dlock;
+static volatile LONG s_dial, s_drelease;  /* open; closed but buttons still held (kept from the game) */
+static char s_dtext[DIAL_MAX + 1];
+static int s_dslice = -1, s_dcaps;
+static uint32_t s_dprev;
+static DWORD s_drep;
+static int s_dtest;                       /* MVC2_PANEL_DIAL_TEST: the slice stays where the test put it */
+
+int mvc2_panel_typing(void) { return IN_GAME() ? mvc2_room_game_typing() : (s_typing || s_dial || s_drelease); }
+int mvc2_panel_width_now(void) { return s_wnd && IsWindowVisible(s_wnd) ? s_w : 0; }
+
+/* The suggested word for what is being typed (or NULL). */
+static const char *dial_word(const char *text)
+{
+    const char *w = strrchr(text, ' ');
+    size_t n, i, k;
+    w = w ? w + 1 : text;
+    n = strlen(w);
+    if (!n) return NULL;
+    for (i = 0; i < sizeof WORDS / sizeof WORDS[0]; i++) {
+        if (strlen(WORDS[i]) <= n) continue;
+        for (k = 0; k < n && tolower((unsigned char)w[k]) == WORDS[i][k]; k++) {}
+        if (k == n) return WORDS[i];
+    }
+    return NULL;
+}
+
+static void dial_put(const char *t)
+{
+    size_t n = strlen(s_dtext), m = strlen(t);
+    if (n + m <= DIAL_MAX) memcpy(s_dtext + n, t, m + 1);
+}
+
+/* From the pad hook, every frame: b the pads' buttons (the game's bits, all pads together). 1: the pads must do
+ * nothing in the game this frame. */
+int mvc2_panel_pad(uint32_t b, int playing)
+{
+    uint32_t press = b & ~s_dprev;
+    int changed = 0, slice = -1;
+    if (IN_GAME()) return mvc2_room_game_pad(b, playing);
+    s_dprev = b;
+    if (!s_wnd) return 0;
+    if (!s_dial) {
+        if (s_drelease) { if (!(b & 0xFFFFu)) InterlockedExchange(&s_drelease, 0); return 1; }
+        if (!(press & PAD_BACK) || playing || s_typing) return 0;
+        EnterCriticalSection(&s_dlock);
+        s_dslice = -1;
+        LeaveCriticalSection(&s_dlock);
+        if (!s_shown) InterlockedExchange(&s_shown, 1);
+        InterlockedExchange(&s_dial, 1);
+        InvalidateRect(s_wnd, NULL, FALSE);
+        return 1;
+    }
+    if (playing || (press & PAD_BACK)) {                     /* closed (or this game starts playing) */
+        InterlockedExchange(&s_dial, 0);
+        InterlockedExchange(&s_drelease, 1);
+        InvalidateRect(s_wnd, NULL, FALSE);
+        return 1;
+    }
+    if (b & (PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT)) {
+        int u = b & PAD_UP, d = b & PAD_DOWN, l = b & PAD_LEFT, r = b & PAD_RIGHT;
+        slice = u ? (r ? 1 : l ? 7 : 0) : d ? (r ? 3 : l ? 5 : 4) : r ? 2 : 6;
+    }
+    EnterCriticalSection(&s_dlock);
+    if (s_dtest) slice = s_dslice;
+    if (slice != s_dslice) { s_dslice = slice; changed = 1; }
+    if ((press & (PAD_A | PAD_B | PAD_X | PAD_Y)) && slice >= 0) {
+        int k = press & PAD_A ? 0 : press & PAD_B ? 1 : press & PAD_X ? 2 : 3;
+        char c[2] = { DIAL[slice][k], 0 };
+        if (s_dcaps && c[0] >= 'a' && c[0] <= 'z') c[0] = (char)(c[0] - 32);
+        dial_put(c);
+        changed = 1;
+    }
+    if (press & PAD_WHITE) { size_t n = strlen(s_dtext); if (n) s_dtext[n - 1] = 0; s_drep = GetTickCount() + 400; changed = 1; }
+    else if ((b & PAD_WHITE) && (LONG)(GetTickCount() - s_drep) >= 0) {
+        size_t n = strlen(s_dtext); if (n) s_dtext[n - 1] = 0; s_drep = GetTickCount() + 70; changed = 1;
+    }
+    if (press & PAD_BLACK) { dial_put(" "); changed = 1; }
+    if (press & PAD_LT) { s_dcaps ^= 1; changed = 1; }
+    if (press & PAD_RT) {
+        const char *w = dial_word(s_dtext);
+        if (w) {
+            char *cur = strrchr(s_dtext, ' '), t[64];
+            int cap;
+            cur = cur ? cur + 1 : s_dtext;
+            cap = cur[0] >= 'A' && cur[0] <= 'Z';
+            snprintf(t, sizeof t, "%s ", w);
+            if (cap && t[0] >= 'a' && t[0] <= 'z') t[0] = (char)(t[0] - 32);
+            *cur = 0;
+            dial_put(t);
+            changed = 1;
+        }
+    }
+    if (press & PAD_START) {
+        char t[DIAL_MAX + 1];
+        snprintf(t, sizeof t, "%s", s_dtext);
+        s_dtext[0] = 0;
+        changed = 1;
+        LeaveCriticalSection(&s_dlock);
+        { char *e = t + strlen(t); while (e > t && e[-1] == ' ') *--e = 0; }
+        if (t[0]) mvc2_room_chat(t);
+        EnterCriticalSection(&s_dlock);
+    }
+    LeaveCriticalSection(&s_dlock);
+    if (changed) InvalidateRect(s_wnd, NULL, FALSE);
+    return 1;
+}
+
+/* The dial in a square of side d at (x, y), and the keys under it. */
+static void draw_dial(HDC dc, int x, int y, int d)
+{
+    static const COLORREF KEYC[4] = { RGB(64, 176, 72), RGB(214, 52, 52), RGB(44, 112, 226), RGB(236, 196, 28) };
+    static const int DX[4] = { 0, 1, -1, 0 }, DY[4] = { 1, 0, 0, -1 };    /* A bottom, B right, X left, Y top */
+    const double PI = 3.14159265358979;
+    double cx = x + d / 2.0, cy = y + d / 2.0, R = d / 2.0 - 2, r0 = d * 0.15;
+    int i, k, sel, caps;
+    HPEN pen = CreatePen(PS_SOLID, 1, UI_BOX_EDGE), op = (HPEN)SelectObject(dc, pen);
+    HFONT of = (HFONT)SelectObject(dc, s_f.body);
+    EnterCriticalSection(&s_dlock);
+    sel = s_dslice; caps = s_dcaps;
+    LeaveCriticalSection(&s_dlock);
+    SetBkMode(dc, TRANSPARENT);
+    for (i = 0; i < 8; i++) {
+        POINT p[21];
+        double a0 = (-90 + i * 45 - 22.5) * PI / 180, a1 = a0 + 45 * PI / 180;
+        HBRUSH br = CreateSolidBrush(i == sel ? UI_YELLOW : i % 2 ? UI_PANEL : UI_BOX_HOT), ob;
+        int n = 0;
+        for (k = 0; k <= 16; k++) { double a = a0 + (a1 - a0) * k / 16; p[n].x = (LONG)(cx + R * cos(a)); p[n++].y = (LONG)(cy + R * sin(a)); }
+        for (k = 0; k <= 3; k++) { double a = a1 - (a1 - a0) * k / 3; p[n].x = (LONG)(cx + r0 * cos(a)); p[n++].y = (LONG)(cy + r0 * sin(a)); }
+        ob = (HBRUSH)SelectObject(dc, br);
+        Polygon(dc, p, n);
+        SelectObject(dc, ob);
+        DeleteObject(br);
+    }
+    {
+        HBRUSH br = CreateSolidBrush(UI_BOX), ob = (HBRUSH)SelectObject(dc, br);
+        Ellipse(dc, (int)(cx - r0 + 3), (int)(cy - r0 + 3), (int)(cx + r0 - 3), (int)(cy + r0 - 3));
+        SelectObject(dc, ob); DeleteObject(br);
+    }
+    for (i = 0; i < 8; i++) {
+        double a = (-90 + i * 45) * PI / 180, mx = cx + R * 0.64 * cos(a), my = cy + R * 0.64 * sin(a);
+        double off = (i == sel ? 0.17 : 0.12) * R;
+        for (k = 0; k < 4; k++) {
+            char t[2] = { DIAL[i][k], 0 };
+            int lx = (int)(mx + DX[k] * off), ly = (int)(my + DY[k] * off), rr = (int)(R * 0.085);
+            RECT r = { lx - rr - 4, ly - rr - 4, lx + rr + 4, ly + rr + 4 };
+            if (caps && t[0] >= 'a' && t[0] <= 'z') t[0] = (char)(t[0] - 32);
+            if (i == sel) {
+                HBRUSH br = CreateSolidBrush(KEYC[k]), ob = (HBRUSH)SelectObject(dc, br);
+                HPEN np = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+                Ellipse(dc, lx - rr - 2, ly - rr - 2, lx + rr + 3, ly + rr + 3);
+                SelectObject(dc, np); SelectObject(dc, ob); DeleteObject(br);
+                SetTextColor(dc, k == 3 ? UI_BOX : UI_WHITE);
+            } else
+                SetTextColor(dc, i % 2 ? UI_WHITE : UI_TEXT);
+            DrawTextA(dc, t, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+    SelectObject(dc, of);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
+static void ini_path(char *out, size_t n) { snprintf(out, n, "%s\\settings.ini", mvc2_data_dir()); }
+
+static int line_pos(const RoomView *v)
+{
+    int i;
+    for (i = 0; i < v->nline; i++) if (v->line[i] == v->you) return i + 1;
+    return 0;
+}
+static const RoomPerson *person(const RoomView *v, int num)
+{
+    int i;
+    for (i = 0; i < v->npeople; i++) if (v->people[i].num == num) return &v->people[i];
+    return NULL;
+}
+static const char *name_of(const RoomView *v, int num) { const RoomPerson *p = person(v, num); return p ? p->name : "?"; }
+
+/* The panel's width for a client area cw x ch: the bars a 4:3 game leaves, at least MIN_W. */
+static int panel_width(int cw, int ch)
+{
+    int bars = cw - ch * 4 / 3, w = bars;
+    if (w < MIN_W) w = MIN_W;
+    if (w > MAX_W) w = MAX_W;
+    if (cw - w < 320) w = cw / 3;       /* a tiny window: the game keeps most of it */
+    return w;
+}
+
+static void layout(void)
+{
+    RECT c;
+    int w;
+    if (!s_parent || !GetClientRect(s_parent, &c)) return;
+    w = s_shown ? panel_width(c.right, c.bottom) : 0;
+    if (w != s_w || !s_wnd) {
+        s_w = w;
+        if (mvc2_room_role() != 1) gpu_present_set_reserve_right((uint32_t)w);   /* the lobby's window: the game is beside it */
+    }
+    if (s_wnd) {
+        RECT r;
+        GetWindowRect(s_wnd, &r);
+        MapWindowPoints(NULL, s_parent, (POINT *)&r, 2);
+        if (w && (r.left != c.right - w || r.right - r.left != w || r.bottom - r.top != c.bottom)) {
+            float sc = (float)c.bottom / 900.0f;
+            if (sc < 0.7f) sc = 0.7f;
+            if (sc > 1.3f) sc = 1.3f;
+            if (sc != s_scale) {
+                if (s_scale) ui_fonts_free(&s_f);
+                ui_fonts_make(&s_f, sc);
+                s_scale = sc;
+                SendMessageA(s_edit, WM_SETFONT, (WPARAM)s_f.body, TRUE);
+            }
+            MoveWindow(s_wnd, c.right - w, 0, w, c.bottom, TRUE);
+        }
+        if (w && !IsWindowVisible(s_wnd)) ShowWindow(s_wnd, SW_SHOWNA);
+        if (!w && IsWindowVisible(s_wnd)) { ShowWindow(s_wnd, SW_HIDE); if (s_typing) SetFocus(s_parent); }
+    }
+}
+
+/* Chat lines from the newest up, wrapped, until the space runs out. */
+static void draw_chat(HDC dc, const RECT *area)
+{
+    int y = area->bottom, k;
+    HFONT old = (HFONT)SelectObject(dc, s_f.body);
+    for (k = 0; k < s_v.nchat && y > area->top; k++) {
+        const RoomChat *c = &s_v.chat[(s_v.chat_pos - 1 - k + ROOM_CHAT) % ROOM_CHAT];
+        char line[420];
+        RECT r = { area->left, 0, area->right, 0 };
+        int h;
+        if (c->deleted) continue;
+        snprintf(line, sizeof line, "%s: %s", c->name, c->text);
+        DrawTextA(dc, line, -1, &r, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        h = r.bottom - r.top + ui_px(&s_f, 4);
+        y -= h;
+        r.top = y; r.bottom = y + h; r.left = area->left; r.right = area->right;
+        if (r.top < area->top) break;
+        {   /* the name in colour, then the text */
+            RECT nr = r;
+            char nm[60];
+            int nw;
+            snprintf(nm, sizeof nm, "%s: ", c->name);
+            nw = ui_text_w(dc, s_f.body, nm);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, c->from ? UI_WHITE : UI_YELLOW);
+            DrawTextA(dc, line, -1, &r, DT_WORDBREAK | DT_NOPREFIX);     /* whole line white (server yellow) */
+            nr.right = nr.left + nw;
+            nr.bottom = nr.top + (r.bottom - r.top > 0 ? ui_px(&s_f, 22) : 0);
+            SetTextColor(dc, c->from ? UI_EDGE : UI_YELLOW);
+            DrawTextA(dc, nm, -1, &nr, DT_SINGLELINE | DT_NOPREFIX | DT_TOP);
+        }
+    }
+    SelectObject(dc, old);
+}
+
+static void paint(HDC dc, int w, int h)
+{
+    RECT r, row;
+    int pad = ui_px(&s_f, 14), y = pad, lh = ui_px(&s_f, 26), pos = line_pos(&s_v), playing = 0, i;
+    const RoomPerson *me = person(&s_v, s_v.you);
+    char t[300];
+    r.left = 0; r.top = 0; r.right = w; r.bottom = h;
+    ui_background(dc, &r);
+    if (me && strpbrk(me->flags, "PW")) playing = 1;
+    /* the room */
+    row.left = pad; row.right = w - pad; row.top = y; row.bottom = y + ui_px(&s_f, 34);
+    ui_heading(dc, s_f.head, UI_YELLOW, &row, s_v.room[0] ? s_v.room : "Room", DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS, 1);
+    y = row.bottom;
+    row.top = y; row.bottom = y + lh;
+    if (s_v.refused[0]) snprintf(t, sizeof t, "%s", s_v.refused);
+    else if (!s_v.connected) snprintf(t, sizeof t, "Connecting...");
+    else snprintf(t, sizeof t, "%d here%s  -  you are %s", s_v.people_total, s_v.paused ? " (line paused)" : "", s_v.you_name);
+    ui_text(dc, s_f.fine, s_v.refused[0] ? UI_RED_HOT : UI_DIM, &row, t, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    y = row.bottom + pad / 2;
+    /* now playing */
+    row.top = y; row.bottom = y + ui_px(&s_f, 30);
+    ui_section(dc, &s_f, &row, "NOW PLAYING");
+    y = row.bottom + pad / 2;
+    row.top = y; row.bottom = y + ui_px(&s_f, 40);
+    if (s_v.match_id) {
+        const RoomPerson *a = person(&s_v, s_v.match_p[0]), *b = person(&s_v, s_v.match_p[1]);
+        snprintf(t, sizeof t, "%s  vs  %s", a ? a->name : "?", b ? b->name : "?");
+        ui_comic_text(dc, s_f.head, UI_WHITE, &row, t, DT_CENTER, 2);
+        y = row.bottom;
+        row.top = y; row.bottom = y + lh;
+        snprintf(t, sizeof t, "%s%s", s_v.match_running ? "Fighting" : "Getting ready", a && a->streak ? "" : "");
+        if (a && a->streak) snprintf(t + strlen(t), sizeof t - strlen(t), "  -  %s has won %d in a row", a->name, a->streak);
+        else if (b && b->streak) snprintf(t + strlen(t), sizeof t - strlen(t), "  -  %s has won %d in a row", b->name, b->streak);
+        ui_text(dc, s_f.fine, UI_DIM, &row, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    } else {
+        ui_text(dc, s_f.body, UI_DIM, &row, s_v.nline >= 2 || s_v.paused ? "Next match coming up" : "Waiting for two players in line",
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+    y = row.bottom + pad;
+    /* you: Ready / Leave line */
+    s_btn.left = pad; s_btn.right = w - pad; s_btn.top = y; s_btn.bottom = y + ui_px(&s_f, 40);
+    if (playing) snprintf(t, sizeof t, me && strchr(me->flags, 'P') ? "You're playing" : "You won: waiting for a challenger");
+    else if (pos) snprintf(t, sizeof t, "Leave the line (you're %d%s)", pos, pos == 1 ? "st" : pos == 2 ? "nd" : pos == 3 ? "rd" : "th");
+    else snprintf(t, sizeof t, "Ready: get in line");
+    ui_button(dc, &s_f, &s_btn, t, !playing && !pos, 0, s_hover_btn && !playing);
+    if (playing) SetRectEmpty(&s_btn);
+    y += ui_px(&s_f, 40) + pad;
+    /* the line */
+    row.top = y; row.bottom = y + ui_px(&s_f, 30);
+    snprintf(t, sizeof t, "THE LINE (%d)", s_v.nline);
+    ui_section(dc, &s_f, &row, t);
+    y = row.bottom + pad / 3;
+    for (i = 0; i < s_v.nline && i < 5; i++) {
+        row.top = y; row.bottom = y + lh;
+        snprintf(t, sizeof t, "%d.  %s", i + 1, name_of(&s_v, s_v.line[i]));
+        ui_text(dc, s_f.body, s_v.line[i] == s_v.you ? UI_YELLOW : UI_TEXT, &row, t, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y = row.bottom;
+    }
+    if (s_v.nline > 5) {
+        row.top = y; row.bottom = y + lh;
+        snprintf(t, sizeof t, "+%d more", s_v.nline - 5);
+        ui_text(dc, s_f.fine, UI_DIM, &row, t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        y = row.bottom;
+    }
+    if (!s_v.nline) {
+        row.top = y; row.bottom = y + lh;
+        ui_text(dc, s_f.fine, UI_DIM, &row, "Nobody waiting", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        y = row.bottom;
+    }
+    y += pad / 2;
+    /* chat, down to the box */
+    row.top = y; row.bottom = y + ui_px(&s_f, 30);
+    ui_section(dc, &s_f, &row, "CHAT");
+    y = row.bottom + pad / 3;
+    if (s_dial) {                                                /* the letter dial, the keys, the word, above the box */
+        int fl = ui_px(&s_f, 20), boxt = h - ui_px(&s_f, 68), d = w - 2 * pad, top;
+        char text[DIAL_MAX + 1];
+        const char *word;
+        RECT kr;
+        EnterCriticalSection(&s_dlock);
+        snprintf(text, sizeof text, "%s", s_dtext);
+        LeaveCriticalSection(&s_dlock);
+        word = dial_word(text);
+        if (d > ui_px(&s_f, 250)) d = ui_px(&s_f, 250);
+        top = boxt - 4 * fl - ui_px(&s_f, 8) - d;
+        if (top < y + ui_px(&s_f, 40)) { d -= y + ui_px(&s_f, 40) - top; top = y + ui_px(&s_f, 40); }
+        {
+            RECT ca = { pad, y, w - pad, top - ui_px(&s_f, 6) };
+            draw_chat(dc, &ca);
+        }
+        if (d > 60) draw_dial(dc, (w - d) / 2, top, d);
+        kr.left = pad; kr.right = w - pad; kr.top = top + d + ui_px(&s_f, 4); kr.bottom = kr.top + fl;
+        snprintf(t, sizeof t, "A B X Y: type    White: delete");
+        ui_text(dc, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        kr.top += fl; kr.bottom += fl;
+        snprintf(t, sizeof t, "Black: space    LT: %s", s_dcaps ? "small letters" : "capitals");
+        ui_text(dc, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        kr.top += fl; kr.bottom += fl;
+        snprintf(t, sizeof t, "Start: send    Back: close");
+        ui_text(dc, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        kr.top += fl; kr.bottom += fl;
+        if (word) {
+            snprintf(t, sizeof t, "RT: %s", word);
+            ui_text(dc, s_f.fine, UI_YELLOW, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        }
+        {
+            RECT eb = { pad - ui_px(&s_f, 4), boxt, w - pad + ui_px(&s_f, 4), h - ui_px(&s_f, 30) }, tr;
+            char shown[DIAL_MAX + 2];
+            ui_round(dc, &eb, ui_px(&s_f, 6), UI_BOX, UI_YELLOW, 2);
+            snprintf(shown, sizeof shown, "%s_", text);
+            tr = eb; tr.left += ui_px(&s_f, 10); tr.right -= ui_px(&s_f, 6);
+            {   /* the end of a long message stays in view */
+                const char *v = shown;
+                while (*v && ui_text_w(dc, s_f.body, v) > tr.right - tr.left) v++;
+                ui_text(dc, s_f.body, UI_WHITE, &tr, v, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+        }
+        row.top = h - ui_px(&s_f, 30); row.bottom = h - ui_px(&s_f, 6);
+        ui_text(dc, s_f.fine, UI_DIM, &row, "Stick or d-pad: point at the letters", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        return;
+    }
+    {
+        RECT ca = { pad, y, w - pad, h - ui_px(&s_f, 92) };
+        draw_chat(dc, &ca);
+    }
+    {   /* the chat box's frame (the edit control sits inside it) */
+        RECT eb = { pad - ui_px(&s_f, 4), h - ui_px(&s_f, 68), w - pad + ui_px(&s_f, 4), h - ui_px(&s_f, 30) };
+        ui_round(dc, &eb, ui_px(&s_f, 6), UI_BOX, s_typing ? UI_YELLOW : UI_BOX_EDGE, s_typing ? 2 : 1);
+    }
+    row.top = h - ui_px(&s_f, 30); row.bottom = h - ui_px(&s_f, 6);
+    ui_text(dc, s_f.fine, UI_DIM, &row, s_typing ? "Enter sends, Esc goes back to the game" :
+            playing ? "T: chat    F2: hide this panel" : "T or Back on a pad: chat    F2: hide this panel",
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+}
+
+static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
+        if (w == VK_RETURN) {
+            char t[400];
+            GetWindowTextA(h, t, sizeof t);
+            if (t[0]) mvc2_room_chat(t);
+            SetWindowTextA(h, "");
+        }
+        SetFocus(s_parent);
+        return 0;
+    }
+    if (m == WM_CHAR && (w == '\r' || w == 27)) return 0;      /* no beep */
+    return CallWindowProcA(s_edit_proc, h, m, w, l);
+}
+
+static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_CREATE:
+        s_edit = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, h, (HMENU)(INT_PTR)ID_EDIT, NULL, NULL);
+        SendMessageA(s_edit, EM_LIMITTEXT, 300, 0);
+        s_edit_proc = (WNDPROC)SetWindowLongPtrA(s_edit, GWLP_WNDPROC, (LONG_PTR)edit_proc);
+        s_edit_bg = CreateSolidBrush(UI_BOX);
+        SetTimer(h, 1, 100, NULL);
+        return 0;
+    case WM_SIZE: {
+        int pad = ui_px(&s_f, 14);
+        MoveWindow(s_edit, pad, HIWORD(l) - ui_px(&s_f, 64), LOWORD(l) - 2 * pad, ui_px(&s_f, 30), TRUE);
+        s_seq_drawn = ~0u;
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+    case WM_TIMER: {
+        static uint32_t last_chat;
+        static int last_pos;
+        int pos;
+        layout();
+        if (s_want_focus) { s_want_focus = 0; if (s_shown) SetFocus(s_edit); }
+        if (!!IsWindowVisible(s_edit) == !!s_dial) ShowWindow(s_edit, s_dial ? SW_HIDE : SW_SHOWNA);
+        if (!mvc2_room_view_copy(&s_v)) return 0;
+        pos = line_pos(&s_v);
+        if (!s_shown && ((pos == 1 && last_pos != 1) || (s_v.chat_seq != last_chat && last_chat))) {
+            FLASHWINFO fi = { sizeof fi, s_parent, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0 };
+            FlashWindowEx(&fi);
+        }
+        last_pos = pos;
+        last_chat = s_v.chat_seq;
+        if (s_v.seq != s_seq_drawn || s_v.chat_seq != s_chat_drawn) {
+            s_seq_drawn = s_v.seq; s_chat_drawn = s_v.chat_seq;
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(w) == ID_EDIT && (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS)) {
+            InterlockedExchange(&s_typing, HIWORD(w) == EN_SETFOCUS);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w, UI_WHITE);
+        SetBkColor((HDC)w, UI_BOX);
+        return (LRESULT)s_edit_bg;
+    case WM_MOUSEMOVE: {
+        POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
+        int hv = PtInRect(&s_btn, p);
+        if (hv != s_hover_btn) { s_hover_btn = hv; InvalidateRect(h, &s_btn, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
+        if (PtInRect(&s_btn, p)) mvc2_room_ready(!line_pos(&s_v));
+        SetFocus(s_parent);                                      /* a click anywhere else: back to the game */
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT c;
+        HDC dc = BeginPaint(h, &ps), mem;
+        HBITMAP bm, ob;
+        GetClientRect(h, &c);
+        mem = CreateCompatibleDC(dc);
+        bm = CreateCompatibleBitmap(dc, c.right, c.bottom);
+        ob = (HBITMAP)SelectObject(mem, bm);
+        if (s_scale) paint(mem, c.right, c.bottom);
+        BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, ob);
+        DeleteObject(bm);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcA(h, m, w, l);
+}
+
+static DWORD WINAPI panel_thread(LPVOID unused)
+{
+    WNDCLASSA wc;
+    MSG msg;
+    (void)unused;
+    while (!(s_parent = mvc2_room_role() == 1 ? mvc2_room_frame_hwnd() : xbox_fb_window())) Sleep(100);   /* the window, once up */
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = panel_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "MvC2RoomPanel";
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassA(&wc);
+    ui_fonts_make(&s_f, 1.0f);
+    s_scale = 1.0f;
+    s_wnd = CreateWindowExA(0, wc.lpszClassName, "", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 10, 10, s_parent, NULL, wc.hInstance, NULL);
+    if (!s_wnd) { fprintf(stderr, "[PANEL] could not make the room panel (error %lu)\n", GetLastError()); return 0; }
+    /* the parent must not draw over its child (the D3D11 present leaves the strip black anyway) */
+    SetWindowLongPtrA(s_parent, GWL_STYLE, GetWindowLongPtrA(s_parent, GWL_STYLE) | WS_CLIPCHILDREN);
+    layout();
+    fprintf(stderr, "[PANEL] room panel on (F2 hides it)\n");
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    return 0;
+}
+
+/* F2: hide or show, kept in settings.ini. */
+void mvc2_panel_toggle(void)
+{
+    char ini[MAX_PATH];
+    if (!mvc2_room_active()) return;
+    if (IN_GAME()) { mvc2_room_game_key('2'); return; }
+    InterlockedExchange(&s_shown, !s_shown);
+    ini_path(ini, sizeof ini);
+    WritePrivateProfileStringA("lobby", "panel", s_shown ? "1" : "0", ini);
+}
+
+/* T: type into chat (the panel's thread moves the focus). */
+int mvc2_panel_chat_key(void)
+{
+    if (IN_GAME()) { mvc2_room_game_key('T'); return 1; }
+    if (!mvc2_room_active() || !s_wnd) return 0;
+    if (!s_shown) InterlockedExchange(&s_shown, 1);
+    InterlockedExchange(&s_want_focus, 1);
+    return 1;
+}
+
+void mvc2_panel_init(void)
+{
+    char ini[MAX_PATH];
+    HANDLE th;
+    if (!mvc2_room_active() || IN_GAME()) return;                 /* offline: the window as always; a game: the lobby's */
+    ini_path(ini, sizeof ini);
+    s_shown = GetPrivateProfileIntA("lobby", "panel", 1, ini) != 0;
+    InitializeCriticalSection(&s_dlock);
+    {   /* MVC2_PANEL_DIAL_TEST=<slice>: the dial open from the start, pointing there, with text (screenshots) */
+        const char *e = getenv("MVC2_PANEL_DIAL_TEST");
+        if (e && *e) { s_dial = 1; s_dtest = 1; s_dslice = atoi(e); snprintf(s_dtext, sizeof s_dtext, "Good ga"); }
+    }
+    th = CreateThread(NULL, 0, panel_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}

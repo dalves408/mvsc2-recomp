@@ -1,0 +1,58 @@
+diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -463,6 +463,34 @@
+     return (unsigned long long)s_rc_hit_bytes;
+ }
+ 
++/* Which thread opens and reads files (patch 0037). A title's netplay names its main thread here and counts the
++ * operations it makes, to know which frames load (a rollback must not repeat those). RECOMP_FILE_THREADS=1 logs
++ * every open and read with the calling thread. */
++volatile unsigned long xbox_file_watch_tid;
++volatile long xbox_file_watch_ops;
++volatile long xbox_file_ops_all;                 /* opens and reads of game files on any thread */
++const wchar_t *xbox_file_watch_stream;           /* a file the title streams (music): not counted, may be NULL */
++/* Save folders (U:, T:, the title's UDATA/TDATA) are not loading: titles poll them for free space and saves. */
++static int file_is_save(const WCHAR *path)
++{
++    return path && (wcsstr(path, L"\\UDATA\\") || wcsstr(path, L"\\TDATA\\"));
++}
++static void file_op_note(const char *what, unsigned long len, const WCHAR *path)
++{
++    static int trace = -1;
++    unsigned long t = GetCurrentThreadId();
++    if (file_is_save(path) || (path && xbox_file_watch_stream && wcsstr(path, xbox_file_watch_stream)))
++        return;
++    InterlockedIncrement(&xbox_file_ops_all);
++    if (t == xbox_file_watch_tid)
++        InterlockedIncrement(&xbox_file_watch_ops);
++    if (trace < 0)
++        trace = getenv("RECOMP_FILE_THREADS") != NULL;
++    if (trace)
++        fprintf(stderr, "[FILEOP] tid %lu %s %lu%s t=%lu %ls\n", t, what, len, t == xbox_file_watch_tid ? " (watched)" : "",
++                GetTickCount(), path ? path : L"?");
++}
++
+ NTSTATUS __stdcall xbox_NtCreateFile(
+     PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
+     PXBOX_OBJECT_ATTRIBUTES ObjectAttributes, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
+@@ -481,6 +509,7 @@
+         xbox_log(XBOX_LOG_ERROR, XBOX_LOG_FILE, "NtCreateFile: path translation failed");
+         return STATUS_OBJECT_PATH_NOT_FOUND;
+     }
++    file_op_note("open", 0, win_path);
+ 
+     /* A partition device opened as a directory.
+      *
+@@ -604,6 +633,11 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    {
++        WCHAR rp[MAX_PATH];
++        DWORD n = GetFinalPathNameByHandleW(FileHandle, rp, MAX_PATH, 0);
++        file_op_note("read", Length, n && n < MAX_PATH ? rp : NULL);
++    }
+     overwrite_settle(FileHandle);
+     if (rc_read(FileHandle, Buffer, Length, ByteOffset, &bytes_read)) {
+         result = TRUE;                  /* from memory (xbox_FilePreload) */

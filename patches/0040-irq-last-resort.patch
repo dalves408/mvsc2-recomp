@@ -1,0 +1,44 @@
+diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -351,6 +351,11 @@
+ static XBOX_THREAD_LOCAL int t_guest_thread;
+ static XBOX_THREAD_LOCAL int t_in_dpc;
+ static uint64_t s_irq_wait_ns;
++/* A line that has waited this long for a safe point is delivered beside the
++ * holder anyway, forced or not (RECOMP_IRQ_SAFE_LAST_MS, 0: never): a guest
++ * loop at raised IRQL that polls for what an interrupt sets would otherwise
++ * wait forever, where the console's interrupt preempts it (patch 0040). */
++static uint64_t s_irq_last_ns;
+ static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci" };
+ 
+ static struct {
+@@ -384,6 +389,9 @@
+     s_irq_force = (v && *v && *v != '0');
+     v = getenv("RECOMP_IRQ_SAFE_MS");
+     s_irq_wait_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 250u)
++                    * 1000000ull;
++    v = getenv("RECOMP_IRQ_SAFE_LAST_MS");
++    s_irq_last_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 2000u)
+                     * 1000000ull;
+     v = getenv("RECOMP_DPC_ON_RAISE");
+     s_dpc_on = s_gate_on && ((v && *v) ? atoi(v) != 0 : 1);
+@@ -756,6 +764,18 @@
+     if (s_irq_force && (was & bit) && now - s_irq_post_ns[line] >= s_irq_wait_ns
+         && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
+         InterlockedIncrement(&s_irq.forced[line]);
++        return XBOX_IRQ_UNGATED;
++    }
++    if (s_irq_last_ns && (was & bit) && (int64_t)(now - s_irq_post_ns[line]) >= (int64_t)s_irq_last_ns
++        && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
++        static volatile LONG s_last_logs;
++        InterlockedIncrement(&s_irq.forced[line]);
++        if (InterlockedIncrement(&s_last_logs) <= 20) {
++            fprintf(stderr, "  [IRQ] %s waited %.0f ms for a safe point: run beside the "
++                    "gate holder (RECOMP_IRQ_SAFE_LAST_MS)\n", s_irq_names[line],
++                    (double)(now - s_irq_post_ns[line]) / 1e6);
++            fflush(stderr);
++        }
+         return XBOX_IRQ_UNGATED;
+     }
+     return XBOX_IRQ_POSTED;

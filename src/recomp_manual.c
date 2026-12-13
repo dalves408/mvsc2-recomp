@@ -227,8 +227,25 @@ static int seg_has_flip(uint32_t a, uint32_t b)
     return 0;
 }
 
+/* Last kick, for mvc2_gpu_drain (netplay: the GPU finishes a frame before re-simulated frames skip drawing). */
+static volatile uint32_t s_kick_blk, s_kick_put;
+int mvc2_gpu_drain(unsigned ms)
+{
+    DWORD t0 = GetTickCount();
+    uint32_t blk = s_kick_blk, put = s_kick_put;
+    unsigned n = 0;
+    if (!blk) return 1;
+    { extern void xbox_Nv2aKickHint(void); xbox_Nv2aKickHint(); }
+    while ((KM32(blk + 0x44u) & 0x0FFFFFFCu) != (put & 0x0FFFFFFCu)) {
+        if (GetTickCount() - t0 > ms) return 0;
+        if (++n < 2000u) SwitchToThread(); else Sleep(0);
+    }
+    return 1;
+}
+
 void mvc2_kick_put(uint32_t blk, uint32_t put)
 {
+    s_kick_blk = blk; s_kick_put = put;
     static int on = -1;
     static uint32_t prev;
     static unsigned waits, timeouts;

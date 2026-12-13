@@ -1,0 +1,26 @@
+# systemd unit for the MvC2 lobby server (Linux).
+#   sudo cp mvc2_lobby /usr/local/bin/
+#   sudo cp mvc2-lobby.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now mvc2-lobby
+#   journalctl -u mvc2-lobby        (the web UI's first password is in the log)
+# Data (settings, bans, accounts, history) is kept in /var/lib/mvc2-lobby.
+[Unit]
+Description=MvC2 lobby server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=mvc2-lobby
+ExecStart=/usr/local/bin/mvc2_lobby --data /var/lib/mvc2-lobby
+Restart=on-failure
+RestartSec=5
+# stdin is not a console here: use the web UI
+StandardInput=null
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -104,6 +104,35 @@ Edit-Sub 'sub_001E06B0' 'mvc2_unlocks_before_save' {
   return (Sub1 $c '(loc_001E0CA2: ;\r?\n)' ('$1    { extern void mvc2_unlocks_before_save(void); mvc2_unlocks_before_save(); }' + "`n") 'unlocks save')
 }
 
+# Netplay (src/mvc2_netplay.c, docs/ROLLBACK_NETPLAY.md). The main loop's frame call goes through mvc2_net_run_frame, which
+# may run several frames (a rollback); the pad poll hands the raw pad entries to mvc2_net_pad_hook as soon as XInput has
+# filled them; D3D's BlockUntilVerticalBlank returns at once while frames are re-simulated. With netplay off these are a
+# plain call, a return and a test.
+Edit-Sub 'sub_001F5D60' 'mvc2_net_run_frame' {
+  param($c)
+  return (Sub1 $c '    PUSH32\(esp, 0x001F5D7Au\); RECOMP_ABI_CALL\(0x0004A9E0u, sub_0004A9E0\);' '    { extern void mvc2_net_run_frame(void); mvc2_net_run_frame(); } /* mvc2: netplay frame driver, calls sub_0004A9E0 */' 'net frame')
+}
+Edit-Sub 'sub_001EC1F0' 'mvc2_net_pad_hook' {
+  param($c)
+  return (Sub1 $c '(    PUSH32\(esp, 0x001EC1FAu\); RECOMP_ABI_CALL\(0x001F6570u, sub_001F6570\);[^\r\n]*\r?\n)' ('$1    { extern void mvc2_net_pad_hook(void); mvc2_net_pad_hook(); }' + "`n") 'net pad')
+}
+Edit-Sub 'sub_00285ED0' 'mvc2_net_fast' {
+  param($c)
+  return (Sub1 $c '(loc_00285ED0: ;\r?\n)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) { esp += 4; return; } } /* mvc2: no vblank wait while re-simulating */' + "`n") 'net vblank')
+}
+# D3D KickOff (sub_002893C0) asks for a write-combine flush (NV2A 0x100410 bit 16) and spins until the GPU thread
+# clears it, which it does between commands. A re-simulated frame's draws are skipped, so its kickoffs need not wait.
+Edit-Sub 'sub_002893C0' 'no flush wait while re-simulating' {
+  param($c)
+  return (Sub1 $c '(    MEM32\(eax \+ 0x100410\) = ecx;\r?\n)(    goto loc_00289400;)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) MEM32(eax + 0x100410) = ecx & ~0x10000u; } /* mvc2: no flush wait while re-simulating */' + "`n" + '$2') 'net kick flush')
+}
+# Sound command push (sub_001F03E0, eax = a 16-byte command): the game's sound layer (sub_0009A350..sub_0009B840) queues
+# its requests at 0x38EE00 for the sound engine's thread. A re-simulated frame pushes again what its first run already
+# sent, so mvc2_net_snd_push() drops those (the function always returns 0).
+Edit-Sub 'sub_001F03E0' 'mvc2_net_snd_push' {
+  param($c)
+  return (Sub1 $c '(loc_001F03E0: ;\r?\n)' ('$1    { extern int mvc2_net_snd_push(uint32_t); if (mvc2_net_snd_push(eax)) { eax = 0; esp += 4; return; } } /* mvc2: a sound the first run of this frame already sent */' + "`n") 'net sound push')
+}
 # P1 (opt-in, -DpcGuard): the cancel DPC (sub_002C6908) must survive "the request already retired".
 # The title cancels a synchronous request that is merely LATE (50 ms timeout); the request lives on the
 # caller's stack and the same address is queued again, and the walk for its TD runs into the dummy tail TD.
@@ -113,6 +142,13 @@ Edit-Sub 'sub_001E06B0' 'mvc2_unlocks_before_save' {
 Edit-Sub 'sub_002C4F12' 'mvc2_cancel_completed' {
   param($c)
   return (Sub1 $c '(loc_002C4F3A: ;\r?\n)(    SET_LO16\(eax, MEM16\(esi \+ 0x22\)\);)' ('$1    extern int mvc2_p0_off(void); { extern void mvc2_cancel_seen(uint32_t, uint32_t); mvc2_cancel_seen(esi, MEM8(esi + 0x22)); }' + "`n" + '    if ((MEM8(esi + 0x22) & 8) && !mvc2_p0_off()) { extern void mvc2_cancel_completed(uint32_t); mvc2_cancel_completed(esi); goto loc_002C4FB4; } /* mvc2: already completed */' + "`n" + '$2') 'p0 completed')
+}
+# Netplay read-status wait (src/mvc2_netplay.c, mvc2_net_read_poll): the loader channels (sub_000196F0) poll an
+# asynchronous read's status once a frame; in a netplay session a read still in flight is waited for, so both PCs
+# see it finish on the same frame.
+Edit-Sub 'sub_001FEBE0' 'mvc2_net_read_poll' {
+  param($c)
+  return (Sub1 $c '(void sub_001FEBE0\(void\)\r?\n\{\r?\n(?:[^\r\n]*\r?\n){3,6}?    \(void\)_fa; \(void\)_fb; \(void\)_fas; \(void\)_fbs;\r?\n)' ('$1    { extern void mvc2_net_read_poll(uint32_t); mvc2_net_read_poll(MEM32(esp + 4)); }' + "`n") 'read poll')
 }
 if ($DpcGuard) {   # opt-in: P0 alone gave 0 crashes / 80 loaded launches; P1 can touch a stale ED, so it is not default
 Edit-Sub 'sub_002C6908' 'mvc2_cancel_notfound' {

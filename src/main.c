@@ -483,9 +483,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     { extern void mvc2_gpu_backend_install(void); mvc2_gpu_backend_install(); }
     { extern void mvc2_keymap_init(void); mvc2_keymap_init(); }     /* the player's keys from config.exe */
+    { extern void mvc2_room_init(void); mvc2_room_init(); }         /* a lobby room, with --lobby (mvc2_room.c): before netplay and unlocks */
+    {   /* --lobby without --lobby-child: this process is the room's window, and the game runs in it as a second process */
+        extern int mvc2_room_role(void);
+        extern int mvc2_room_lobby_main(void);
+        if (mvc2_room_role() == 1) return mvc2_room_lobby_main();
+    }
     { extern void mvc2_unlocks_init(void); mvc2_unlocks_init(); }   /* "Unlock everything", read once (mvc2_unlocks.c) */
+    { extern void mvc2_net_init(void); mvc2_net_init(); }           /* netplay / input record / sync test, off unless MVC2_NET* is set (mvc2_netplay.c) */
     { extern void mvc2_vibrate_init(void); mvc2_vibrate_init(); }   /* VIBRATE kept between runs, strong rumble (mvc2_vibrate.c) */
+    { extern void mvc2_bot_init(void); mvc2_bot_init(); }           /* the bot, off unless F10 or MVC2_BOT (mvc2_bot.c) */
     { extern void mvc2_overlay_init(void); mvc2_overlay_init(); }
+    { extern void mvc2_panel_init(void); mvc2_panel_init(); }       /* the room panel beside the game, in a lobby room (mvc2_panel.c) */
     { extern void mvc2_border_init(void); mvc2_border_init(); }     /* the picture beside the 4:3 game (mvc2_borders.c) */   /* ESC quit prompt, F1 settings */
     { extern void xbox_set_vblank_hz(unsigned hz); const char *hz = getenv("RECOMP_VBLANK_HZ"); if (hz) xbox_set_vblank_hz((unsigned)atoi(hz)); }
     { const char *sdv = getenv("RECOMP_STALL_DUMP");

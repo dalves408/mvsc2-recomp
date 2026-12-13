@@ -1,0 +1,19 @@
+# docker compose -f packaging/docker-compose.yml up -d --build   (from the lobby folder)
+services:
+  mvc2-lobby:
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile
+    image: mvc2-lobby
+    container_name: mvc2-lobby
+    network_mode: host
+    restart: unless-stopped
+    stdin_open: true          # docker attach mvc2-lobby: the console commands (help); detach with Ctrl+P Ctrl+Q
+    volumes:
+      - ./data:/data
+      - /etc/localtime:/etc/localtime:ro   # log times in this host's time zone (or set TZ below)
+    environment:
+      # TZ: "America/Los_Angeles"
+      MVC2_LOBBY_NAME: "MvC2 room"
+      MVC2_LOBBY_MAX: "8"
+      # MVC2_LOBBY_ADMIN_PASSWORD: "..."   # the operator's first password; otherwise a random one is in the log
