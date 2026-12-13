@@ -91,6 +91,7 @@ set(GAME_SOURCES
     src/mvc2_paths.c
     src/mvc2_netplay.c
     src/mvc2_room.c
+    src/mvc2_art.c
     src/mvc2_panel.c
     src/mvc2_find.c
     src/mvc2_fighters.c

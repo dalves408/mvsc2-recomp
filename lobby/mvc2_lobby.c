@@ -620,6 +620,8 @@ static void send_room(void)
 static void client_close(Client *c, int graceful);
 
 static void stats_record_match(int winner_side, const char *result);   /* lobby_stats.c */
+static void board_send(Client *c);                                     /* lobby_stats.c: c NULL = everyone */
+static int g_board_dirty = 1;
 
 /* The match is over: winner_side 0 or 1, or -1 when it does not count. */
 static void match_end(int winner_side, const char *result)
@@ -655,6 +657,8 @@ static void match_end(int winner_side, const char *result)
     buf_free(&g_m.inputs);
     memset(&g_m, 0, sizeof g_m);
     g_dirty = 1;
+    g_board_dirty = 1;
+    board_send(NULL);
 }
 
 /* Tells a spectator about the match on ('V'); with catchup, also the match's inputs so far, in chunks of a minute. */
@@ -719,6 +723,7 @@ static void match_try_start(void)
         if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_view(&g_c[k], 0);
     server_say("Match %u: %s vs %s", g_m.id, g_m.name[0], g_m.name[1]);
     g_dirty = 1;
+    board_send(NULL);
 }
 
 /* Someone leaves the room (disconnect, kick, ban): out of the line, and a match they are in is lost. */
@@ -925,6 +930,7 @@ static void send_welcome(Client *c, int motd)
         send_msg(c, 'C', b.p, b.n);
     }
     buf_free(&b);
+    board_send(c);
     if (g_m.state != MS_NONE && !in_match(c->num)) send_view(c, 1);
 }
 
