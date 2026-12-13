@@ -11,8 +11,8 @@
  *   sub_00285ED0  (D3D BlockUntilVerticalBlank) returns at once while frames are being re-simulated
  *   sub_002893C0  (D3D KickOff) does not wait for the write-combine flush while frames are being re-simulated
  *   sub_001F03E0  (sound command push) mvc2_net_snd_push(): a re-run frame does not queue its sounds again
- * Runtime patches: 0034 (xbox_nv2a_skip_draws: the GPU skips drawing), 0035 (file operations counted: loading),
- * 0036 (xbox_fb_title_note: the netplay state after the window title).
+ * Runtime patches: 0036 (xbox_nv2a_skip_draws: the GPU skips drawing), 0037 (file operations counted: loading),
+ * 0038 (xbox_fb_title_note: the netplay state after the window title).
  *
  * Players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback on the command line (net_args);
  * config.exe's Netplay page and the game's F1 menu start the game with them. The input delay's default is settings.ini
@@ -461,7 +461,7 @@ void mvc2_net_pad_hook(void)
 
 /* ---- running frames --------------------------------------------------------------------------- */
 static DWORD s_main_tid;
-extern volatile unsigned long xbox_file_watch_tid;   /* runtime patch 0035 */
+extern volatile unsigned long xbox_file_watch_tid;   /* runtime patch 0037 */
 extern volatile long xbox_file_watch_ops;
 extern volatile long xbox_file_ops_all;
 extern const wchar_t *xbox_file_watch_stream;
@@ -491,7 +491,7 @@ static int all_safe(uint32_t a, uint32_t b)    /* every frame in [a, b) */
     return 1;
 }
 static int   s_draw_resim;                    /* MVC2_NET_DRAWRESIM=1: re-simulated frames are drawn (diagnostic) */
-extern volatile int xbox_nv2a_skip_draws;     /* runtime patch 0034 */
+extern volatile int xbox_nv2a_skip_draws;     /* runtime patch 0036 */
 extern int mvc2_gpu_drain(unsigned ms);       /* recomp_manual.c */
 
 int mvc2_net_fast(void)
@@ -660,7 +660,7 @@ static void net_flush(void)
     }
 }
 
-/* The state shown after the window title (runtime patch 0036). */
+/* The state shown after the window title (runtime patch 0038). */
 extern volatile const wchar_t *xbox_fb_title_note;
 static wchar_t s_note[128];
 static char s_note_a[128];                   /* the same, for the F1 menu (mvc2_net_status) */

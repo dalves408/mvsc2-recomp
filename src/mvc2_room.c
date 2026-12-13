@@ -8,7 +8,7 @@
  * with --lobby is the room's window (the lobby process): it holds the server's connection, the panel and its chat, and
  * the window; it never boots the game. In its window's left part runs the game, a second copy of this program started
  * with --lobby-child <pipe in>,<pipe out>,<window> (its window a child of the lobby's: RECOMP_FB_PARENT, toolkit patch
- * 0039). The game talks to the server through the lobby: what it sends on the pipe (the same framing as the server's)
+ * 0041). The game talks to the server through the lobby: what it sends on the pipe (the same framing as the server's)
  * the lobby passes on, apart from the lobby's own types ('z' start this next, 'k' a key for the panel, 'p' the pads for
  * the letter dial, 'L' join another room or leave: the F1 menu's Network tab); to the game the lobby passes 'G', 'V'
  * and 'I', and 'y' (the pads are the panel's).
@@ -882,7 +882,7 @@ void mvc2_room_init(void)
                 s_pipe_in = (HANDLE)(ULONG_PTR)pin;
                 s_pipe_out = (HANDLE)(ULONG_PTR)pout;
                 snprintf(hv, sizeof hv, "%llu", wnd);
-                _putenv_s("RECOMP_FB_PARENT", hv);       /* the toolkit's window is a child of the lobby's (patch 0039) */
+                _putenv_s("RECOMP_FB_PARENT", hv);       /* the toolkit's window is a child of the lobby's (patch 0041) */
             }
             i++;
         }

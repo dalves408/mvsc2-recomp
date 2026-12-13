@@ -2,7 +2,7 @@
  * window"), like watching a stream: the game on the left, the room on the right, nothing drawn over the game.
  *
  * A child window of the game's window, on a thread of its own, drawn with the GDI look of the F1 menu (mvc2_ui.c).
- * The toolkit leaves it the window's right strip (gpu_present_set_reserve_right, patch 0037) and fits the 4:3 game into
+ * The toolkit leaves it the window's right strip (gpu_present_set_reserve_right, patch 0039) and fits the 4:3 game into
  * the rest: in a 16:9 window the panel takes the bars beside the game, so the game keeps its size; a narrower window
  * shrinks the game. Top to bottom: the room, now playing, Ready / Leave line, the line, the chat and its text box.
  *

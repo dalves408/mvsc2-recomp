@@ -29,6 +29,11 @@ Edit-Sub 'sub_002893C0' 'mvc2_kick_put' {
   param($c)
   return (Sub1 $c '(loc_0028940C: ;\r?\n(?:[^\r\n]*\r?\n){4}    MEM32\(eax \+ 0x40\) = edx;\r?\n)' ('$1    { extern void mvc2_kick_put(uint32_t, uint32_t); mvc2_kick_put(eax, edx); }' + "`n") 'kick_put')
 }
+# KickOff flush wait (src/recomp_manual.c, mvc2_kick_flush_wait): yields while the flush bit is set, instead of the bare loop.
+Edit-Sub 'sub_002893C0' 'mvc2_kick_flush_wait' {
+  param($c)
+  return (Sub1 $c '(loc_00289400: ;(\r?\n))' ('$1    { extern void mvc2_kick_flush_wait(uint32_t); mvc2_kick_flush_wait(eax); }$2') 'flush_wait')
+}
 # DrawVerticesUP probe (src/recomp_manual.c, mvc2_dvup_probe): logs who draws what while the frame-trace flag exists.
 Edit-Sub 'sub_002870F0' 'mvc2_dvup_probe' {
   param($c)

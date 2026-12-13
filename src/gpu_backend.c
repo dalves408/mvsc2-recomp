@@ -62,7 +62,7 @@ static ID3D11InputLayout *s_il;
 static ID3D11Buffer *s_vb, *s_cb;                /* current vertex buffer / first constant buffer */
 static ID3D11Buffer *s_vbr[VB_RING], *s_cbr[CB_RING];  /* rings: no buffer is DISCARDed twice within a ring cycle (Intel drivers corrupt queued draws otherwise) */
 static unsigned s_vb_i, s_cb_i;
-static unsigned s_vendor, s_flush_mode, s_flush_tex; /* RECOMP_GPU_FLUSH_TEX=1: flush before and after every texture (re)creation */        /* RECOMP_GPU_FLUSH: 0 none, 1 P8 512-wide glyph draws, 2 all textured draws, 3 every draw; default 3 on Intel (0x8086), 0 elsewhere */
+static unsigned s_vendor, s_flush_mode, s_flush_tex; /* RECOMP_GPU_FLUSH_TEX=1: flush before and after every texture (re)creation */        /* RECOMP_GPU_FLUSH: 0 none, 1 P8 512-wide glyph draws (flush before and after), 2 all textured draws, 3 every draw; default 1 on Intel (0x8086): 3 halved the fight frame rate on a J5005, 1 kept the text right at 30 fps; 0 elsewhere */
 static unsigned long s_defer_n; static struct { IUnknown *o; uint32_t f; } s_grave[4096];
 static ID3D11RasterizerState *s_rs;
 static ID3D11Texture2D *s_white;
@@ -208,7 +208,7 @@ static int gb_init(void)
         IDXGIDevice *dd = NULL; IDXGIAdapter *ad = NULL; DXGI_ADAPTER_DESC desc;
         if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice, (void **)&dd)) &&
             SUCCEEDED(IDXGIDevice_GetAdapter(dd, &ad)) && SUCCEEDED(IDXGIAdapter_GetDesc(ad, &desc)))
-            s_vendor = desc.VendorId; { const char *fm = getenv("RECOMP_GPU_FLUSH"); s_flush_mode = fm ? (unsigned)atoi(fm) : (s_vendor == 0x8086 ? 3u : 0u); { const char *ft = getenv("RECOMP_GPU_FLUSH_TEX"); s_flush_tex = ft ? (unsigned)atoi(ft) : 0u; } }
+            s_vendor = desc.VendorId; { const char *fm = getenv("RECOMP_GPU_FLUSH"); s_flush_mode = fm ? (unsigned)atoi(fm) : (s_vendor == 0x8086 ? 1u : 0u); { const char *ft = getenv("RECOMP_GPU_FLUSH_TEX"); s_flush_tex = ft ? (unsigned)atoi(ft) : 0u; } }
             fprintf(stderr, "[GPUBE] vendor 0x%04X flush_mode %u flush_tex %u\n", s_vendor, s_flush_mode, s_flush_tex);
             fprintf(stderr, "[GPUBE] D3D11 back end up on '%ls' (feature level 0x%X)\n", desc.Description, (unsigned)fl);
         SAFE_REL(ad); SAFE_REL(dd);
@@ -1363,8 +1363,12 @@ static void gb_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
     ID3D11DeviceContext_PSSetConstantBuffers(s_ctx, 0, 1, &cbuf);
     ID3D11DeviceContext_PSSetShaderResources(s_ctx, 0, 1, &srv);
     ID3D11DeviceContext_PSSetSamplers(s_ctx, 0, 1, &smp);
-    ID3D11DeviceContext_Draw(s_ctx, kept, s_vb_off / (UINT)sizeof(Nv2aVertex));
-    if (s_flush_mode && (s_flush_mode >= 3 || (cb.textured && (s_flush_mode >= 2 || (b->texture && b->texture->color == 0x0B && b->texture->width == 512))))) ID3D11DeviceContext_Flush(s_ctx);
+    { const int glyph = cb.textured && b->texture && b->texture->color == 0x0B && b->texture->width == 512;
+      /* Mode 1 also flushes before a glyph draw: with only the flush after it, the first glyph of the save prompt ("A" of
+       * "Autoload") came out as a white block on the J5005 (UHD 605). */
+      if (s_flush_mode == 1 && glyph) ID3D11DeviceContext_Flush(s_ctx);
+      ID3D11DeviceContext_Draw(s_ctx, kept, s_vb_off / (UINT)sizeof(Nv2aVertex));
+      if (s_flush_mode && (s_flush_mode >= 3 || glyph || (cb.textured && s_flush_mode >= 2))) ID3D11DeviceContext_Flush(s_ctx); }
     if (td_probe) probe_after_draw(rt, srv, b);
     s_vb_off += kept * (uint32_t)sizeof(Nv2aVertex);
     rt->dirty = 1; rt->shown_dirty = 1;
@@ -1554,6 +1558,9 @@ static void gb_flip_impl(void)
                 (unsigned)(g_pb_t_xf * 1000ULL / gb_qf()), (unsigned)(g_pb_t_vsh * 1000ULL / gb_qf()),
                 (unsigned)((g_pb_t_xf > g_pb_t_vsh ? g_pb_t_xf - g_pb_t_vsh : 0) * 1000ULL / gb_qf()),
                 (unsigned)(g_pb_t_clip * 1000ULL / gb_qf()), (unsigned)(g_pb_t_flush * 1000ULL / gb_qf()), g_pb_n_xfverts);
+        { extern unsigned long long g_kick_wait_ticks; extern unsigned g_kick_waits, g_kick_long_waits;
+          fprintf(stderr, "[KICKWAIT] frames=%u wait_ms=%u waits=%u long=%u\n", st_flips, (unsigned)(g_kick_wait_ticks * 1000ULL / gb_qf()), g_kick_waits, g_kick_long_waits);
+          g_kick_wait_ticks = 0; g_kick_waits = g_kick_long_waits = 0; }
         g_pb_scan_ticks = 0; g_pb_scan_segs = 0;
         g_pb_t_batch = g_pb_t_xf = g_pb_t_vsh = g_pb_t_clip = g_pb_t_flush = 0; g_pb_n_xfverts = 0;
         st_us_draw = st_us_clear = st_us_flip = 0;

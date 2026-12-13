@@ -1,0 +1,4 @@
+dr_wav.h: mackron/dr_libs tag wav-0.14.6 (35b5c392cc15456736c440a68dbe073178bbffe0)
+dr_mp3.h: mackron/dr_libs tag mp3-0.7.4 aec2dd20667f54acfdb66031217df6d240f56c52
+stb_vorbis.c: nothings/stb v1.25 (6b5799bae8a1fe3792691ef4b72ae26434c3e799)
+All three are public domain (Unlicense) or MIT No Attribution, at your choice.

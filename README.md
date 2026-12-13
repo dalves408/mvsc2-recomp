@@ -14,10 +14,11 @@ The game's Xbox executable is disassembled and translated to C, then built with 
 - An upscaler (Lanczos resampling and contrast-adaptive sharpening) for when the picture is shown larger than it is drawn.
 - Sprite filters for the characters: xBR, OmniScale or ScaleFX, with optional smoothing and sharpening. Stages are left alone.
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
+- Custom music: your own `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks (see Custom music).
 - Borderless fullscreen, windowed, and a choice of 4:3 or stretched picture.
 - Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
 - Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers.
-- A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Textures and Extras tabs, and [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3.
+- A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Textures and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
 
 ## Installing
 
@@ -25,11 +26,25 @@ Download from [Releases](https://github.com/dalves408/mvsc2-recomp/releases):
 
 - **`MvC2-Setup-<version>.exe`** installs the game (to `C:\Games\Marvel vs. Capcom 2` by default) and copies the game files from your own disc image (`.iso` or `.xiso`) or folder. Pointed at a folder that already has the game, it updates or repairs the program files and keeps your game files, saves and settings. Its optional **hi-res texture pack** task downloads the pack (634 MB) and installs it.
 - **`MvC2-HiRes-Textures-<n>-Setup.exe`**, on the `textures-<n>` release, adds the hi-res texture pack to an installed game.
-- **`MvC2-v<version>-Windows-x64.zip`** is for RecompLauncher, which sets the game up from your disc itself.
+- **`MvC2-v<version>-Windows-x64.zip`** is the portable game for RecompLauncher, Decomp Buddy, or unzipping yourself. RecompLauncher sets the game up from your disc itself; otherwise the game does it on its first start (see Decomp Buddy).
 
 The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it, and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
 
 Both Setups use a `texture-01.bin` placed beside them instead of downloading it, resume an interrupted download, and check the file's size and SHA-256 before installing. After a successful install they delete the download unless you choose to keep it for repairs (`/KEEPTEXTUREBIN=1` when installing silently).
+
+## Decomp Buddy
+
+[![Install With Decomp Buddy](https://decompbuddy.com/install-button.svg)](https://decompbuddy.com/games)
+
+[Decomp Buddy](https://decompbuddy.com) installs the Windows ZIP, `MvC2-v<version>-Windows-x64.zip` from the newest release (not the Setup), and starts `mvc2_recomp.exe` in the folder it unpacked it to. The ZIP is the same one RecompLauncher uses.
+
+The game needs one file from your own copy of the game: the Original Xbox disc image of Marvel vs. Capcom 2, NTSC-U, serial CC-007 (`.iso` or `.xiso`; a full Redump image or a plain XISO), or a folder with the disc's files (the one that holds `default.xbe`). No BIOS or other system file is needed.
+
+1. Give the disc image to Decomp Buddy, which puts it in the `Game Files` folder beside the game. (Unzipping by hand, put it in `Game Files` or beside `mvc2_recomp.exe`.)
+2. Start `mvc2_recomp.exe`. On the first start it finds the image there, or, with none, asks for it with a file picker (choose the image, or `default.xbe` in a folder with the game's files).
+3. It copies and checks the game files, with a progress window, into `game_files`, then the game starts. Your image is not changed and is not needed again.
+
+If the image is not the supported version or is damaged, the game says why and lets you choose another file. Settings, saves and logs are in `data` beside the game; F1 opens the settings menu.
 
 ## Controls
 
@@ -69,6 +84,12 @@ Settings are saved in `data\settings.ini` in the game's folder: the video option
 Normally 24 characters are playable at first, and the other 32, the extra colors, the stages and the gallery artworks are bought with points in the Secret Factor shop. **Unlock everything** makes all of them available at once, including the three-of-the-same-character teams that open up once every character and color is unlocked. Switch it on in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings. It takes effect the next time the game starts; the F1 menu says when a restart is needed.
 
 Your save isn't changed. The game still records only what you've bought yourself, and switching the option off brings back exactly your own unlocks and points.
+
+## Custom music
+
+Put songs in the `music` folder beside the game, each named after the track it replaces (`menu.ogg`, `select.mp3`, `stage_01.wav` and so on); `music\README.txt` lists the names. To find a track's name, open the F1 menu while it plays: the red strip at the top shows it (for example `MUSIC: STAGE_05`).
+
+Songs can be any sample rate, mono or stereo. At start the game converts them to ADX, the format of its own tracks, and plays them in place of the originals; your game files are not changed. A song loops when the track it replaces loops, from its start or from `loop_start` in `music\music.ini` (or an `.ogg` file's `LOOPSTART` tag). The converted songs are kept in `data\music_cache`, so only the first start after you add or change a song takes longer.
 
 ## Reporting a problem
 
@@ -118,7 +139,13 @@ python scripts\build_texture_pack.py --source <folder of .dds files> --revision 
 python scripts\build_installer.py --version 1.0.0
 ```
 
-This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, a RecompLauncher ZIP and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
+This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
+
+Keep the ZIP named `MvC2-v<version>-Windows-x64.zip`: RecompLauncher reads its `recomplauncher.json`, and Decomp Buddy picks the download for Windows by the `windows` in its name (it does not run installers, so it must not pick the Setup). `.decompbuddy.json` holds the game's Decomp Buddy page text and art. After publishing a release, tell Decomp Buddy so it checks now instead of within a day (it sends only the project link):
+
+```powershell
+curl.exe -fsS -X POST https://tanookistudios.com/api/decomp-ping -d "repo=https://github.com/dalves408/mvsc2-recomp"
+```
 
 ## How it works
 
@@ -150,5 +177,6 @@ This builds the player version in `build_release`, with the C runtime linked in 
 - [sp00nznet/xboxrecomp](https://github.com/sp00nznet/xboxrecomp) provides the recompilation toolkit, under the MIT license.
 - [SDL3](https://libsdl.org/) reads the controllers; `SDL3.dll` ships beside the game, under the zlib license.
 - The sprite filters are ports of OmniScale by Lior Halphon, ScaleFX by Sp00kyFox and xBR by Hyllian, from [libretro/slang-shaders](https://github.com/libretro/slang-shaders), each under MIT; their notices are in `src/sprite_filter.c`.
+- Custom music reads `.wav` and `.mp3` with [dr_wav and dr_mp3](https://github.com/mackron/dr_libs) by David Reid and `.ogg` with [stb_vorbis](https://github.com/nothings/stb) by Sean Barrett, both public domain (or MIT No Attribution); versions in `third_party/AUDIO_DECODERS.txt`.
 - This project's own code is under the [MIT license](LICENSE). That license does not cover the game or anything generated from it.
 - Marvel vs. Capcom 2 is the property of Capcom and Marvel. This project is unofficial and is not affiliated with either company.
