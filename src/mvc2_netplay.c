@@ -621,6 +621,7 @@ typedef struct {
     int32_t  adv;                            /* sender's frame minus the last frame it heard from us */
     uint32_t flags;                          /* game settings both PCs must share (FLAG_*) */
     uint32_t ts, ts_echo, echo_hold;         /* sender's clock, the peer's last clock it got and how long it held it (ms) */
+    uint32_t match;                          /* the room's match the sender was started for (0: none) */
     uint32_t in[64];
 } Pkt;
 
@@ -699,6 +700,34 @@ void mvc2_net_title(const char *s) { note("%s", s); }
 int mvc2_net_session(void) { return s_mode == M_NET; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
+
+/* The game's GetLocalTime (sub_001EC420 calls it in place of sub_0020D465, scripts/patch_gen.ps1): the Clock tower
+ * stages set their clock's hands from it. Two PCs' clocks differ by a second or so, and the hands then differed in the
+ * state the two compare (a desync on those stages only). In a session, and for its spectators, the time is 10:10 at
+ * the session's first frame plus the frames run since, the same on every PC and when a rollback runs a frame again.
+ * The argument is on the stack (stdcall, no return address pushed). */
+void mvc2_net_local_time(void)
+{
+    extern void sub_0020D465(void);
+    uint32_t st = G32(g_esp);
+    if (s_mode == M_NET || s_mode == M_WATCH || s_mode == M_SYNCTEST) {
+        uint32_t t = (10u * 60u + 10u) * 60u + s_run_frame / 60u;
+        uint16_t v[8] = { 2000, 1, 6, 1, 0, 0, 0, 0 };          /* Saturday 1 January 2000 */
+        int i;
+        static int said;
+        if (!said++) logf_("the clock: %02u:%02u:%02u from frame %u (the same on both PCs)", t / 3600u % 24u, t / 60u % 60u, t % 60u, s_run_frame);
+        v[4] = (uint16_t)(t / 3600u % 24u);
+        v[5] = (uint16_t)(t / 60u % 60u);
+        v[6] = (uint16_t)(t % 60u);
+        v[7] = (uint16_t)(s_run_frame % 60u * 1000u / 60u);
+        for (i = 0; i < 8; i++) *(volatile uint16_t *)GP(st + 2u * (uint32_t)i) = v[i];
+        g_esp += 4;
+        return;
+    }
+    g_esp -= 4;
+    G32(g_esp) = 0x001EC42Du;
+    sub_0020D465();
+}
 uint32_t mvc2_net_confirmed(void)
 {
     uint32_t c = s_frame < s_remote_confirmed ? s_frame : s_remote_confirmed;
@@ -821,7 +850,7 @@ static void net_send(int type)
     Pkt k;
     uint32_t last = s_local_next, f;
     memset(&k, 0, sizeof k);
-    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_delay; k.flags = game_flags();
+    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_delay; k.flags = game_flags(); k.match = s_lob_match;
     memcpy(k.tmpl, s_tmpl, 4);
     k.frame = s_frame; k.ack = s_remote_confirmed;
     k.first = s_remote_acked;
@@ -879,6 +908,14 @@ static void net_poll(void)
                 if (!told++) { logf_("peer has a different build of the game: refused"); note("Netplay: the other player has a different version of the game"); }
                 continue;
             }
+            /* A game for another match: the room's last game, still waiting for the peer of a match that ended (a
+             * forfeit), on the same address. Taken, it played this match's first frames; then the right game came, from
+             * frame 0, and the two waited for each other until the match was void. */
+            if (k.match != s_lob_match) {
+                static int told;
+                if (!told++) logf_("a game for match %u (this is %u): refused", k.match, s_lob_match);
+                continue;
+            }
             if ((k.flags & FLAG_MUST) != (game_flags() & FLAG_MUST)) {
                 static int told;
                 if (!told++) {
@@ -895,6 +932,11 @@ static void net_poll(void)
             continue;
         }
         if (k.type == P_WELCOME && !s_is_host) {
+            if (k.match != s_lob_match) {                 /* a host for another match (as above) */
+                static int told;
+                if (!told++) logf_("a host for match %u (this is %u): not this one", k.match, s_lob_match);
+                continue;
+            }
             if (!s_connected) {
                 uint32_t g;
                 if (!same_addr(&from, &s_peer))
