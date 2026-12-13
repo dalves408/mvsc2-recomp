@@ -19,7 +19,8 @@
  * MVC2_LOBBY_MAX, MVC2_LOBBY_STREAKCAP, MVC2_LOBBY_SELECT, MVC2_LOBBY_MOTD. Console commands on stdin: "help".
  *
  * The same port number on UDP helps the two players of a match connect (registration, hole punching, a relay when
- * nothing else works): see "UDP" below.
+ * nothing else works): see "UDP" below. It also answers games looking for rooms on their networks: "MVQ1" and a
+ * 4-byte nonce get "MVQR", the nonce, and proto=, name=, players=, max=, port= lines (the F1 menu's Network tab).
  *
  * Protocol (TCP, one port): each message is a u32 little-endian length (of what follows), a type byte, a payload.
  * Control payloads are "key=value" lines (UTF-8); 'I' (inputs) is binary. Client to server:
@@ -1247,6 +1248,7 @@ static void addr_text(const struct sockaddr_storage *ss, char *out, size_t n)
  * comes from one registered player of the current match goes to the other: the relay, when no direct connection can
  * be made. Nothing is relayed for anyone else. Handled before everything else in the loop: it is the match. */
 static sock_t g_us = SOCK_BAD;
+static char g_inst[24];             /* this run of the server, so a game that hears it on two networks lists it once */
 static sock_t udp_on(int port)
 {
     struct sockaddr_in6 a;
@@ -1277,6 +1279,17 @@ static void udp_drain(void)
         int n = (int)recvfrom(g_us, (char *)b, sizeof b, 0, (struct sockaddr *)&from, &fl);
         int side;
         if (n < 0) break;
+        if (n == 8 && !memcmp(b, "MVQ1", 4)) {          /* a game looking for rooms on its networks (the F1 menu) */
+            char t[200];
+            int len;
+            memcpy(t, "MVQR", 4);
+            memcpy(t + 4, b + 4, 4);                    /* the asker's nonce */
+            len = 8 + snprintf(t + 8, sizeof t - 8, "proto=%d\nname=%s\nplayers=%d\nmax=%d\nport=%d\nid=%s\n", PROTO, S.name,
+                               room_count(), S.max_players, S.port, g_inst);
+            if (len > (int)sizeof t) len = (int)sizeof t;
+            sendto(g_us, t, len, 0, (struct sockaddr *)&from, fl);
+            continue;
+        }
         if (g_m.state == MS_NONE) continue;
         if (n == 40 && !memcmp(b, "MVP1", 4)) {
             char tok[33];
@@ -1617,6 +1630,10 @@ static int server_main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
+    /* An empty TZ (Unraid passes TZ= when no zone is set) means UTC to the C library: drop it so the log uses
+       /etc/localtime, the host's zone when the container maps it. */
+    if (getenv("TZ") && !getenv("TZ")[0]) unsetenv("TZ");
+    tzset();
 #endif
 #ifdef _WIN32
     if (!g_service)
@@ -1652,6 +1669,7 @@ static int server_main(int argc, char **argv)
     if (ls == SOCK_BAD) { logf_("can't listen on port %d (in use?)", S.port); return 1; }
     g_us = udp_on(S.port);
     if (g_us == SOCK_BAD) logf_("can't use UDP port %d: players' games connect only directly", S.port);
+    snprintf(g_inst, sizeof g_inst, "%llx", (unsigned long long)(now_ms() * 2654435761ull ^ (uint64_t)time(NULL) << 20 ^ (uint64_t)(uintptr_t)&S));
     logf_("MvC2 lobby \"%s\" on port %d, data in %s, room size %d (type help for commands)", S.name, S.port, g_data, S.max_players);
     web_init();
     stats_init();

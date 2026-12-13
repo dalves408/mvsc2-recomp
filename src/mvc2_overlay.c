@@ -17,6 +17,11 @@
  * Hi-res textures without the pack installed: Enter or A downloads and installs it in the background
  * (installer/texture_job.c) and the row shows how far it is; the game uses it from the next stage or menu.
  *
+ * The Network tab (Tab, Page Up/Down, or LB/RB): the name to show in a lobby room, a search for rooms on this PC's
+ * networks and VPNs (mvc2_find.c), a line to type a room's address, and leaving the room this game is in. Enter twice
+ * on a room joins it: the game starts again in the room's window (mvc2_room.c, mvc2_room_switch). Also there: the
+ * direct netplay line and the input delay.
+ *
  * Keys: F1 settings, Esc quit prompt, F9 the fighter panel (mvc2_fighters.c), F10 the bot (mvc2_bot.c). In them: Up/Down choose, Left/Right change, Enter confirms, Esc closes; Y and N in
  * the prompt. Controller 1: Back + Start opens settings, D-pad or left stick moves, A confirms, B or Start closes.
  */
@@ -27,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wctype.h>
+#include <ctype.h>
 #include <shellapi.h>
 #include "video/gpu_present.h"
 #include "mvc2_ui.h"
@@ -59,11 +65,20 @@ extern DWORD xbox_InputHostState(DWORD port, void *state);
 extern int  mvc2_net_session(void), mvc2_net_delay(void);
 extern void mvc2_net_status(char *out, size_t n);
 extern void mvc2_net_set_delay(int d);
+extern int  mvc2_room_active(void);
+extern const char *mvc2_room_server(void);
+extern void mvc2_room_switch(const char *addr);
+extern void mvc2_find_start(int port);
+extern int  mvc2_find_state(void), mvc2_find_count(void);
+extern int  mvc2_find_get(int i, char *addr, size_t an, char *desc, size_t dn);
 
 static volatile int s_active;
 static volatile int s_paused;                       /* the open menu holds the game (not during a netplay session) */
 static int s_net_pick, s_net_armed;                 /* Netplay line outside a session: 0 off, 1 host, 2 join */
-static int s_settings, s_sel, s_armed, s_quit_yes;
+static int s_settings, s_sel, s_armed, s_quit_yes;  /* s_sel: the chosen line (IT_...) */
+static int s_tab;                                   /* 0 the display and game, 1 the network */
+static int s_join_armed;                            /* the line Enter was pressed on once (join, leave) */
+static char s_name_txt[25], s_addr_txt[64];         /* the Network tab's two text lines ([lobby] name, server) */
 static HWND s_win;
 static int s_cw, s_ch, s_ox, s_oy;
 static int s_pad_valid, s_unblock_wait, s_chord_held;
@@ -113,11 +128,39 @@ static void net_addr(char *out, size_t n)
 /* ---- the menu's lines ---------------------------------------------------- */
 
 enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK,
-       IT_NETPLAY, IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
+       IT_NAME, IT_SEARCH, IT_R0, IT_R1, IT_R2, IT_R3, IT_ADDR, IT_LEAVE, IT_NETPLAY, IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
+#define FOUND_ROWS 4                     /* IT_R0..IT_R3: the rooms the search found */
+#define LAYOUT_ROWS 12                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
     "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything",
-    "Netplay", "Input delay (netplay)", "Close menu", "Quit game" };
+    "Your name", "Find rooms (LAN, VPN)", "", "", "", "", "Room address", "Room", "Netplay (direct)", "Input delay (netplay)", "Close menu", "Quit game" };
+static const char *const TABS[2] = { "GAME", "NETWORK" };
+
+/* The lines of the open tab, then Close and Quit. */
+static int tab_rows(int *out)
+{
+    int n = 0, i;
+    if (s_tab == 0) for (i = IT_RES; i <= IT_UNLOCK; i++) out[n++] = i;
+    else {
+        int found = mvc2_find_count();
+        out[n++] = IT_NAME;
+        out[n++] = IT_SEARCH;
+        for (i = 0; i < found && i < FOUND_ROWS; i++) out[n++] = IT_R0 + i;
+        out[n++] = IT_ADDR;
+        if (mvc2_room_active()) out[n++] = IT_LEAVE;
+        else out[n++] = IT_NETPLAY;                 /* a room has its own matches */
+        out[n++] = IT_DELAY;
+    }
+    out[n++] = IT_CLOSE;
+    out[n++] = IT_QUIT;
+    return n;
+}
+
+static int is_text_row(int i) { return i == IT_NAME || i == IT_ADDR; }
+
+/* The room this game is in, as typed (NULL: none). */
+static const char *room_now(void) { return mvc2_room_active() ? mvc2_room_server() : NULL; }
 static const char *const SET_RES[3] = { "Original", "Medium", "High" };
 static const char *const SET_OFFON[2] = { "Off", "On" };
 static const char *const SET_SPRITE[4] = { "Off", "xBR", "OmniScale", "ScaleFX" };
@@ -192,6 +235,37 @@ static const char *set_text(int i)
         static char t[32];
         if (v) snprintf(t, sizeof t, "%d frame%s (%d ms)", v, v == 1 ? "" : "s", (v * 1000 + 30) / 60);
         else snprintf(t, sizeof t, "None");
+        return t;
+    }
+    case IT_NAME: case IT_ADDR: {
+        static char t[80];
+        const char *v2 = i == IT_NAME ? s_name_txt : s_addr_txt;
+        if (i == IT_ADDR && s_join_armed == IT_ADDR) return "Enter again to join";
+        if (s_sel == i) snprintf(t, sizeof t, "%s_", v2);                     /* the caret: type here */
+        else snprintf(t, sizeof t, "%s", v2[0] ? v2 : (i == IT_NAME ? "(type a name)" : "(type an address)"));
+        return t;
+    }
+    case IT_SEARCH: {
+        static char t[48];
+        int st = mvc2_find_state(), n = mvc2_find_count();
+        if (st == 1) return "Searching...";
+        if (st == 0) return "Enter to search";
+        if (!n) return "None found";
+        snprintf(t, sizeof t, "%d found%s", n, n > FOUND_ROWS ? " (first 4)" : "");
+        return t;
+    }
+    case IT_R0: case IT_R1: case IT_R2: case IT_R3: {
+        static char t[64];
+        const char *here = room_now();
+        if (!mvc2_find_get(i - IT_R0, t, sizeof t, NULL, 0)) return "";
+        if (here && !_stricmp(here, t)) return "You are here";
+        if (s_join_armed == i) return "Enter again to join";
+        return t;
+    }
+    case IT_LEAVE: {
+        static char t[300];
+        if (s_join_armed == IT_LEAVE) return "Enter again to leave";
+        snprintf(t, sizeof t, "Leave %s", room_now() ? room_now() : "");
         return t;
     }
     case IT_NETPLAY: {
@@ -347,14 +421,24 @@ static int row_disabled(int i)
         || (i == IT_NETPLAY && mvc2_net_session());     /* shows the session's state, nothing to change */
 }
 
+/* The chosen line is still on the tab (the rooms found change under it): else the tab's first. */
+static void fix_sel(void)
+{
+    int rows[SET_ITEMS], n = tab_rows(rows), k;
+    for (k = 0; k < n; k++) if (rows[k] == s_sel) return;
+    s_sel = s_tab ? IT_SEARCH : IT_RES;
+    s_join_armed = 0;
+}
+
 static void draw_settings(void)
 {
     Canvas c;
     UiFonts f;
     RECT dr, band, row, hint, b0, b1;
-    int dw, dh, dx, dy, i, x0, x1;
+    int dw, dh, dx, dy, x0, x1;
     float s;
 
+    fix_sel();
     if (!canvas_begin(&c))
         return;
     s = fit_scale(&c, SET_BASE_W, SET_BASE_H);
@@ -365,17 +449,23 @@ static void draw_settings(void)
     IntersectClipRect(c.mdc, dr.left, dr.top, dr.right, dr.bottom);
     ui_background(c.mdc, &dr);
     SetRect(&band, dx + ui_px(&f, 26), dy + ui_px(&f, 12), dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 18), dy + ui_px(&f, 86));
-    ui_header(c.mdc, &f, &band, STRIP_TEXT, "SETTINGS", NULL, 0, 0, -1, NULL);
+    ui_header(c.mdc, &f, &band, STRIP_TEXT, "SETTINGS", TABS, 2, s_tab, -1, NULL);
     x0 = dx + ui_px(&f, 26); x1 = dx + ui_px(&f, SET_CONTENT_W) - ui_px(&f, 26);
-    for (i = 0; i < IT_CLOSE; i++) {
-        char val[64];
-        int y = dy + ui_px(&f, 98) + i * ui_px(&f, ROW_PITCH);
-        SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
-        snprintf(val, sizeof val, "%s", set_text(i));
-        ui_option_row(c.mdc, &f, &row, SET_LABEL[i], val, i == s_sel, 0, row_disabled(i), NULL, NULL);
+    {
+        int rows[SET_ITEMS], n = tab_rows(rows), k;
+        for (k = 0; k < n - 2; k++) {              /* the last two are the buttons */
+            char val[80], lab[64];
+            int it = rows[k], y = dy + ui_px(&f, 98) + k * ui_px(&f, ROW_PITCH);
+            SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
+            snprintf(val, sizeof val, "%s", set_text(it));
+            if (it >= IT_R0 && it <= IT_R3) {
+                if (!mvc2_find_get(it - IT_R0, NULL, 0, lab, sizeof lab)) lab[0] = 0;
+            } else snprintf(lab, sizeof lab, "%s", SET_LABEL[it]);
+            ui_option_row(c.mdc, &f, &row, lab, val, it == s_sel, 0, row_disabled(it), NULL, NULL);
+        }
     }
     {
-        int y = dy + ui_px(&f, 98) + IT_CLOSE * ui_px(&f, ROW_PITCH) + ui_px(&f, 8), bw = (x1 - x0 - ui_px(&f, 12)) / 2;
+        int y = dy + ui_px(&f, 98) + LAYOUT_ROWS * ui_px(&f, ROW_PITCH) + ui_px(&f, 8), bw = (x1 - x0 - ui_px(&f, 12)) / 2;
         SetRect(&b0, x0, y, x0 + bw, y + ui_px(&f, 38));
         SetRect(&b1, x1 - bw, y, x1, y + ui_px(&f, 38));
         ui_button(c.mdc, &f, &b0, "CLOSE MENU", 0, s_sel == IT_CLOSE, 0);
@@ -393,6 +483,26 @@ static void draw_settings(void)
                                       "download so far is kept)."
                                     : "Hi-res texture pack: %s", line);
         ui_text(c.mdc, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+    } else if (s_tab == 1 && s_sel != IT_NETPLAY && s_sel != IT_DELAY) {
+        char msg[600], who[340];
+        const char *here = room_now();
+        if (here) snprintf(who, sizeof who, "You are in the room at %s. ", here); else who[0] = 0;
+        if (s_sel == IT_NAME)
+            snprintf(msg, sizeof msg, "%sThe name others see in a room: type it (Backspace deletes). It is used the next "
+                     "time you join one.", who);
+        else if (s_sel == IT_ADDR)
+            snprintf(msg, sizeof msg, "%sType the address the room's host gave you: an IP address or a name, with :port if it "
+                     "is not 7400. Enter twice joins it; the game starts again in the room's window.", who);
+        else if (s_sel == IT_LEAVE)
+            snprintf(msg, sizeof msg, "%sEnter twice leaves the room; the game starts again on its own.", who);
+        else if (mvc2_find_state() == 2 && !mvc2_find_count())
+            snprintf(msg, sizeof msg, "%sNo room answered. A room on the internet, or one whose PC's firewall does not let UDP "
+                     "port 7400 in, is not found: type its address under Room address.", who);
+        else
+            snprintf(msg, sizeof msg, "%sLooks for rooms on your home network and on VPNs (Tailscale, ZeroTier, Hamachi, "
+                     "Radmin). Enter twice on a room joins it; the game starts again in the room's window. LB/RB or Tab: "
+                     "the other tab.", who);
+        ui_text(c.mdc, f.fine, UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
     } else if (s_sel == IT_NETPLAY || s_sel == IT_DELAY || mvc2_net_session()) {
         char a[64], msg[400];
         net_addr(a, sizeof a);
@@ -411,7 +521,8 @@ static void draw_settings(void)
     } else
         ui_text(c.mdc, f.fine, UI_TEXT, &hint,
                 "Up/Down choose, Left/Right change, Enter or A confirms. Saved at once. Render scale, sprite filters and hi-res "
-                "textures apply when you close this; Unlock everything when the game next starts. F1, Esc or B closes.",
+                "textures apply when you close this; Unlock everything when the game next starts. Tab or LB/RB: Network. "
+                "F1, Esc or B closes.",
                 DT_LEFT | DT_WORDBREAK);
     art_column(&c, &f, dx + ui_px(&f, SET_CONTENT_W - 14), dy, dx + dw, dy + dh, 1);
     {   /* the box's frame */
@@ -499,7 +610,14 @@ static void open_overlay(int settings)
     xbox_InputKeysClear();                          /* nothing the game saw as held stays held */
     xbox_input_block = 1;
     s_unblock_wait = 0; s_pad_valid = 0;
-    s_settings = settings; s_sel = 0; s_armed = 0; s_quit_yes = 0;
+    s_settings = settings; s_sel = s_tab == 1 ? IT_NAME : IT_RES; s_armed = 0; s_quit_yes = 0; s_join_armed = 0;
+    if (settings) {                                 /* the Network tab's text lines, as saved */
+        char path[MAX_PATH];
+        cfg_path(path, sizeof path);
+        GetPrivateProfileStringA("lobby", "name", "", s_name_txt, sizeof s_name_txt, path);
+        if (room_now()) snprintf(s_addr_txt, sizeof s_addr_txt, "%s", room_now());
+        else GetPrivateProfileStringA("lobby", "server", "", s_addr_txt, sizeof s_addr_txt, path);
+    }
     if (settings) mvc2_border_rescan();           /* pictures added to the borders folder since */
     s_net_armed = 0;
     s_paused = !mvc2_net_session();                 /* netplay: the other PC goes on, so this one does too */
@@ -574,9 +692,81 @@ static void net_restart(int join)
 
 /* ---- keys -------------------------------------------------------------------- */
 
+/* The Network tab: join the room on line i (a room found, or the address typed), or leave this one (IT_LEAVE). Enter
+ * twice: the game starts again (mvc2_room.c). */
+static void net_join(int i)
+{
+    char a[64], path[MAX_PATH];
+    const char *here = room_now();
+    a[0] = 0;
+    if (i == IT_ADDR) {
+        const char *p = s_addr_txt;
+        size_t n;
+        while (*p == ' ') p++;
+        snprintf(a, sizeof a, "%s", p);
+        for (n = strlen(a); n && a[n - 1] == ' '; n--) a[n - 1] = 0;
+    } else if (i != IT_LEAVE && !mvc2_find_get(i - IT_R0, a, sizeof a, NULL, 0)) return;
+    if (i != IT_LEAVE && (!a[0] || (here && !_stricmp(here, a)))) return;   /* nothing typed, or here already */
+    if (s_join_armed != i) { s_join_armed = i; return; }
+    cfg_path(path, sizeof path);
+    if (a[0]) WritePrivateProfileStringA("lobby", "server", a, path);
+    WritePrivateProfileStringA("lobby", "name", s_name_txt[0] ? s_name_txt : NULL, path);
+    fprintf(stderr, "[ROOM] %s from the F1 menu%s%s\n", a[0] ? "joining a room" : "leaving the room", a[0] ? ": " : "", a);
+    close_overlay();
+    mvc2_room_switch(a);                            /* ends this game (now, or once the room's window has left) */
+}
+
+static void switch_tab(int dir)
+{
+    (void)dir;                                      /* two tabs: either way is the other one */
+    s_tab = !s_tab;
+    s_sel = s_tab ? IT_NAME : IT_RES;
+    s_armed = 0; s_join_armed = 0; s_net_armed = 0;
+    if (s_tab && mvc2_find_state() == 0) mvc2_find_start(7400);   /* the first look: search at once */
+    draw();
+}
+
+/* The character a key types, for the text lines (printable ASCII only), else 0. */
+static int typed_char(unsigned vk, long l)
+{
+    BYTE ks[256];
+    WCHAR b[4];
+    if (!GetKeyboardState(ks)) return 0;
+    if (ks[VK_CONTROL] & 0x80 || ks[VK_MENU] & 0x80) return 0;
+    if (ToUnicode(vk, (UINT)(l >> 16) & 0xFF, ks, b, 4, 0) != 1) return 0;
+    return b[0] >= 0x20 && b[0] < 0x7F ? b[0] : 0;
+}
+
+static void text_key(unsigned w, long l)
+{
+    char *t = s_sel == IT_NAME ? s_name_txt : s_addr_txt;
+    size_t cap = s_sel == IT_NAME ? sizeof s_name_txt : sizeof s_addr_txt, n = strlen(t);
+    int ch;
+    if (w == VK_BACK) { if (n) t[n - 1] = 0; }
+    else if ((ch = typed_char(w, l)) != 0) {
+        if (s_sel == IT_ADDR && !(isalnum(ch) || ch == '.' || ch == ':' || ch == '-' || ch == '_' || ch == '[' || ch == ']')) return;
+        if (n + 1 < cap) { t[n] = (char)ch; t[n + 1] = 0; }
+    } else return;
+    s_join_armed = 0;
+    if (s_sel == IT_NAME) {                         /* saved as it is typed */
+        char path[MAX_PATH];
+        cfg_path(path, sizeof path);
+        WritePrivateProfileStringA("lobby", "name", s_name_txt[0] ? s_name_txt : NULL, path);
+    }
+    draw();
+}
+
 static void settings_change(int i, int dir)
 {
     int n = set_count(i);
+    if (i == IT_SEARCH || i == IT_NAME || (i >= IT_R0 && i <= IT_R3) || i == IT_ADDR || i == IT_LEAVE) {
+        if (dir == 0) {
+            if (i == IT_SEARCH) { s_join_armed = 0; mvc2_find_start(7400); }
+            else if (i != IT_NAME) net_join(i);
+        }
+        draw();
+        return;
+    }
     if (i == IT_NETPLAY && n) {                     /* outside a session: choose, then Enter twice */
         if (dir) { s_net_pick = (s_net_pick + dir + n) % n; s_net_armed = 0; }
         else if (!s_net_pick) s_net_pick = 1;
@@ -642,12 +832,17 @@ static int key_hook(unsigned w, long l, int down)
     if (s_active && s_settings) {
         if (!down) return 1;
         if (w == VK_ESCAPE) { if (!repeat) close_overlay(); }
+        else if (w == VK_TAB || w == VK_PRIOR || w == VK_NEXT) { if (!repeat) switch_tab(w == VK_PRIOR ? -1 : 1); }
         else if (w == VK_UP || w == VK_DOWN) {
-            do s_sel = (s_sel + (w == VK_UP ? SET_ITEMS - 1 : 1)) % SET_ITEMS;
-            while (row_disabled(s_sel));               /* rows with nothing to change are skipped */
-            s_armed = 0; s_net_armed = 0;
+            int rows[SET_ITEMS], n = tab_rows(rows), k, pos = 0, tries = 0;
+            for (k = 0; k < n; k++) if (rows[k] == s_sel) pos = k;
+            do pos = (pos + (w == VK_UP ? n - 1 : 1)) % n;
+            while (row_disabled(rows[pos]) && ++tries < n);   /* rows with nothing to change are skipped */
+            s_sel = rows[pos];
+            s_armed = 0; s_net_armed = 0; s_join_armed = 0;
             draw();
-        } else if (w == VK_LEFT) settings_change(s_sel, -1);
+        } else if (is_text_row(s_sel) && w != VK_LEFT && w != VK_RIGHT && w != VK_RETURN) text_key(w, l);
+        else if (w == VK_LEFT) settings_change(s_sel, -1);
         else if (w == VK_RIGHT) settings_change(s_sel, +1);
         else if ((w == VK_RETURN || w == VK_SPACE) && !repeat)
             settings_change(s_sel, set_count(s_sel) && s_sel != IT_NETPLAY ? +1 : 0);
@@ -697,6 +892,8 @@ static void pad_overlay_poll(void)
     dirs = (WORD)(b & 0x000F);
     if (press & XINPUT_GAMEPAD_A) key_hook(VK_RETURN, 0, 1);
     if (press & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) key_hook(VK_ESCAPE, 0, 1);
+    if (s_active && s_settings && (press & XINPUT_GAMEPAD_LEFT_SHOULDER)) key_hook(VK_PRIOR, 0, 1);
+    if (s_active && s_settings && (press & XINPUT_GAMEPAD_RIGHT_SHOULDER)) key_hook(VK_NEXT, 0, 1);
     if (s_active) {
         WORD fire = 0;
         if (press & 0x000F) { fire = (WORD)(press & 0x000F); rep = now + 350; }
@@ -753,6 +950,11 @@ static void tick(void)
         }
         GetClientRect(game, &cr);
         ClientToScreen(game, &o);
+        if (s_settings && s_tab == 1) {             /* the search's progress and what it found */
+            static int last_st = -1, last_n = -1;
+            int st = mvc2_find_state(), n = mvc2_find_count();
+            if (st != last_st || n != last_n) { last_st = st; last_n = n; draw(); return; }
+        }
         if (s_settings && mvc2_net_session()) {    /* the Netplay line's ping and state */
             static DWORD drawn;
             if (GetTickCount() - drawn >= 500) { drawn = GetTickCount(); draw(); return; }

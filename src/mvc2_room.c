@@ -9,8 +9,9 @@
  * the window; it never boots the game. In its window's left part runs the game, a second copy of this program started
  * with --lobby-child <pipe in>,<pipe out>,<window> (its window a child of the lobby's: RECOMP_FB_PARENT, toolkit patch
  * 0039). The game talks to the server through the lobby: what it sends on the pipe (the same framing as the server's)
- * the lobby passes on, apart from the lobby's own types (lower case: 'z' start this next, 'k' a key for the panel, 'p'
- * the pads for the letter dial); to the game the lobby passes 'G', 'V' and 'I', and 'y' (the pads are the panel's).
+ * the lobby passes on, apart from the lobby's own types ('z' start this next, 'k' a key for the panel, 'p' the pads for
+ * the letter dial, 'L' join another room or leave: the F1 menu's Network tab); to the game the lobby passes 'G', 'V'
+ * and 'I', and 'y' (the pads are the panel's).
  *
  * Every match starts a fresh game: when the server says a match starts ('G' to its two players, 'V' to everyone else),
  * the lobby passes it to the game, which first shows its finish (a spectator plays what it has, a player the KO and
@@ -233,6 +234,7 @@ static void queue_msg(char type, int from_game, const uint8_t *d, uint32_t n)
 static void queue_in(char type, const uint8_t *d, uint32_t n) { queue_msg(type, 0, d, n); }
 
 static void restart(const char *extra);
+static void ini_path(char *out, size_t n);
 static DWORD WINAPI game_pipe_thread(LPVOID unused);
 static DWORD WINAPI game_watch_thread(LPVOID unused);
 /* The watchdog, on the room thread: a game that has run no frame for 20 s is frozen; it starts again, back in the room
@@ -361,19 +363,12 @@ static void build_cmd(const char *extra, wchar_t *exe, wchar_t *cmd)
     wcsncat(cmd, w, 4096 - wcslen(cmd) - 1);
 }
 
-static void restart(const char *extra)
+/* This program again, with extra instead of its netplay and room switches; it waits for this one to be gone. */
+static int spawn_again(const char *extra)
 {
     wchar_t exe[MAX_PATH], cmd[4096];
     int i;
     PROCESS_INFORMATION pi;
-    if (s_role == ROLE_GAME) {                           /* the lobby starts the next game once this one is gone */
-        extern void mvc2_diag_flush(void);
-        logf_("next: %s", extra);
-        send_msg('z', extra, strlen(extra));
-        fflush(stderr);
-        mvc2_diag_flush();
-        TerminateProcess(GetCurrentProcess(), 0);
-    }
     build_cmd(extra, exe, cmd);
     {   /* the new game waits for this one to be gone: it holds the game's partition files until then */
         wchar_t after[40];
@@ -419,18 +414,57 @@ static void restart(const char *extra)
         if (al) { if (sx.lpAttributeList) DeleteProcThreadAttributeList(al); free(al); }
         if (!ok) {
             logf_("could not start the game again (error %lu)", GetLastError());
-            return;
+            return 0;
         }
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    {
-        extern void mvc2_diag_flush(void);
+    return 1;
+}
+
+static void restart(const char *extra)
+{
+    extern void mvc2_diag_flush(void);
+    if (s_role == ROLE_GAME) {                           /* the lobby starts the next game once this one is gone */
+        logf_("next: %s", extra);
+        send_msg('z', extra, strlen(extra));
+        fflush(stderr);
         mvc2_diag_flush();
+        TerminateProcess(GetCurrentProcess(), 0);
     }
+    if (!spawn_again(extra)) return;
+    mvc2_diag_flush();
     s_stop = 1;                                          /* no 'Q': the server keeps this place for the new game */
     TerminateProcess(GetCurrentProcess(), 0);
 }
+
+/* Joining a room from the F1 menu's Network tab, or leaving one (addr empty): this program again, with --lobby addr
+ * or without it. A game in a room's window asks the lobby, which leaves the room, closes, and then starts it. */
+static char s_switch[300];
+static int  s_switch_set;
+static void lobby_close(void);
+static void switch_launch(const char *addr)
+{
+    char extra[400], ini[MAX_PATH], nm[64];
+    if (addr[0]) snprintf(extra, sizeof extra, "--lobby \"%s\"", addr); else extra[0] = 0;
+    SetEnvironmentVariableA("MVC2_LOBBY", NULL);                   /* the menu's choice, not how this one was started */
+    ini_path(ini, sizeof ini);
+    GetPrivateProfileStringA("lobby", "name", "", nm, sizeof nm, ini);
+    if (nm[0]) SetEnvironmentVariableA("MVC2_LOBBY_NAME", NULL);   /* the name typed in the menu */
+    logf_(addr[0] ? "joining the room at %s" : "leaving the room%s", addr);
+    fflush(stderr);
+    spawn_again(extra);
+}
+void mvc2_room_switch(const char *addr)
+{
+    extern void mvc2_diag_flush(void);
+    if (s_role == ROLE_GAME) { send_msg('L', addr, strlen(addr)); return; }
+    if (s_role == ROLE_LOBBY) { snprintf(s_switch, sizeof s_switch, "%s", addr); s_switch_set = 1; lobby_close(); return; }
+    switch_launch(addr);
+    mvc2_diag_flush();
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+const char *mvc2_room_server(void) { return s_on ? s_server : NULL; }
 
 /* ---- the room as the panel shows it ----------------------------------------------------------------------------- */
 static void chat_add(uint32_t id, int from, const char *name, const char *text)
@@ -1089,6 +1123,11 @@ static void lobby_from_game(Msg *m)
         else if (m->n && m->d[0] == 'T') { extern int mvc2_panel_chat_key(void); mvc2_panel_chat_key(); }
         break;
     case 'p': if (m->n >= 5) { memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4]; } break;
+    case 'L':                                               /* the F1 menu: another room, or none */
+        snprintf(s_switch, sizeof s_switch, "%.*s", (int)m->n, (const char *)m->d);
+        s_switch_set = 1;
+        lobby_close();
+        break;
     default: send_msg(m->type, m->d, m->n); break;          /* for the server */
     }
 }
@@ -1351,6 +1390,7 @@ int mvc2_room_lobby_main(void)
     SetTimer(s_frame, TIMER_TICK, 10, NULL);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
     Sleep(300);                                               /* the connection thread sends the 'Q' */
+    if (s_switch_set) switch_launch(s_switch);
     fflush(stderr);
     return 0;
 }
