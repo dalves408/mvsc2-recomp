@@ -5,7 +5,7 @@ diff --git a/src/video/fb_present.c b/src/video/fb_present.c
  
  extern ptrdiff_t xbox_GetMemoryOffset(void);
  
-+/* A short status the title shows after its window title, such as netplay's state (patch 0036). The title owns the
++/* A short status the title shows after its window title, such as netplay's state (patch 0038). The title owns the
 + * buffer and changes it in place; NULL or empty for none. */
 +volatile const wchar_t *xbox_fb_title_note;
 +
@@ -16,7 +16,7 @@ diff --git a/src/video/fb_present.c b/src/video/fb_present.c
                             t0 ? (f - f0) * 1000.0 / (now - t0) : 0.0,
                             (long)s_frame_draws);
                  tb[127] = 0;
-+                if (xbox_fb_title_note && xbox_fb_title_note[0]) {   /* the title's status line (patch 0036) */
++                if (xbox_fb_title_note && xbox_fb_title_note[0]) {   /* the title's status line (patch 0038) */
 +                    size_t n = wcslen(tb);
 +                    _snwprintf(tb + n, 127 - n, L" - %ls", (const wchar_t *)xbox_fb_title_note);
 +                    tb[127] = 0;

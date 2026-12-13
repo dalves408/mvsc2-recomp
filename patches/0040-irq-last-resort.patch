@@ -8,7 +8,7 @@ diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
 +/* A line that has waited this long for a safe point is delivered beside the
 + * holder anyway, forced or not (RECOMP_IRQ_SAFE_LAST_MS, 0: never): a guest
 + * loop at raised IRQL that polls for what an interrupt sets would otherwise
-+ * wait forever, where the console's interrupt preempts it (patch 0038). */
++ * wait forever, where the console's interrupt preempts it (patch 0040). */
 +static uint64_t s_irq_last_ns;
  static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci" };
  

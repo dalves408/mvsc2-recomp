@@ -6,7 +6,7 @@ diff --git a/src/video/fb_present.c b/src/video/fb_present.c
  void (*xbox_fb_tick_hook)(void);
  static HWND s_fb_hwnd;
 +/* RECOMP_FB_PARENT=<window handle, decimal>: the window is a child of that window instead of a top-level window (patch
-+ * 0039, after CounterStrikeXB's 0022). For a title whose host program keeps one window and starts the game in a process
++ * 0041, after CounterStrikeXB's 0022). For a title whose host program keeps one window and starts the game in a process
 + * of its own, again and again, inside it. The parent places and sizes the child, owns fullscreen (F11 and Alt+Enter are
 + * posted to it as WM_APP + 0x46; the state is read from its style) and RECOMP_FULLSCREEN is its business. */
 +static HWND s_fb_parent;

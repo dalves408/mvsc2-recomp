@@ -5,7 +5,7 @@ diff --git a/src/kernel/kernel_file.c b/src/kernel/kernel_file.c
      return (unsigned long long)s_rc_hit_bytes;
  }
  
-+/* Which thread opens and reads files (patch 0035). A title's netplay names its main thread here and counts the
++/* Which thread opens and reads files (patch 0037). A title's netplay names its main thread here and counts the
 + * operations it makes, to know which frames load (a rollback must not repeat those). RECOMP_FILE_THREADS=1 logs
 + * every open and read with the calling thread. */
 +volatile unsigned long xbox_file_watch_tid;

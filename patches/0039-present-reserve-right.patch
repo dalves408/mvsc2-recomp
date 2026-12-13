@@ -6,7 +6,7 @@ diff --git a/src/video/gpu_present.h b/src/video/gpu_present.h
   * Not drawn with stretch on. Any thread. */
  void gpu_present_set_border(const uint32_t *bgra, uint32_t w, uint32_t h);
 +/* A strip of the window's right side left to the title (a panel window of its own over it), px wide; the frame and
-+ * the border fit into the rest. 0: the whole window (patch 0037). Any thread. */
++ * the border fit into the rest. 0: the whole window (patch 0039). Any thread. */
 +void gpu_present_set_reserve_right(uint32_t px);
  int  gpu_present_idle_ms(void);             /* how long the window loop waits when nothing was shown */
  void gpu_present_shutdown(void);
@@ -19,7 +19,7 @@ diff --git a/src/video/gpu_present.c b/src/video/gpu_present.c
  void gpu_present_set_vsync(int on) { s_vsync = on != 0; }
  void gpu_present_set_stretch(int on) { s_stretch = on != 0; }
 +
-+/* The right strip left to the title (patch 0037). */
++/* The right strip left to the title (patch 0039). */
 +static volatile LONG s_reserve;
 +void gpu_present_set_reserve_right(uint32_t px) { InterlockedExchange(&s_reserve, (LONG)px); }
  void gpu_present_set_upscale(int on) { s_upscale = on != 0; }
@@ -60,7 +60,7 @@ diff --git a/src/video/gpu_present.c b/src/video/gpu_present.c
      ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_rtv, NULL);
      ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_rtv, black);
 -    border_draw();
-+    {   /* the area left of a strip reserved for the title (patch 0037) */
++    {   /* the area left of a strip reserved for the title (patch 0039) */
 +        UINT r = (UINT)s_reserve;
 +        aw = r && s_bw > r + 64 ? s_bw - r : s_bw;
 +    }

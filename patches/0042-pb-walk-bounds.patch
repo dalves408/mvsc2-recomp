@@ -1,0 +1,43 @@
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -487,6 +487,10 @@
+ /* Where the last top-level JUMP of the segment scan pointed (0 = none): the ring's restart address. */
+ uint32_t g_pb_seg_jump;
+ 
++/* A word the walk may read: below the contiguous window, or inside its 64 MB. A jump or call into memory that was
++ * rewritten under the GPU thread (a save state loaded while it scans) can point past it; reading there faults. */
++#define PB_READABLE(va) ((va) < 0x80000000u || (va) - 0x80000000u <= 0x04000000u - 4u)
++
+ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+                                 uint32_t *jumps, uint32_t *unknown)
+ {
+@@ -494,7 +498,7 @@
+     uint32_t words = 0;
+ 
+     if (!in_call) {
+-        while (s_sp_left && va < end_va) {
++        while (s_sp_left && va < end_va && PB_READABLE(va)) {
+             uint32_t m = s_sp_noninc ? s_sp_method : s_sp_method + s_sp_i * 4;
+             note(s_sp_subch, m);
+             if (s_exec_enabled)
+@@ -506,7 +510,9 @@
+         }
+     }
+     while (va < end_va && words < 0x100000u) {
+-        uint32_t w = *(const uint32_t *)(mem + va);
++        uint32_t w;
++        if (!PB_READABLE(va)) break;
++        w = *(const uint32_t *)(mem + va);
+         va += 4;
+         words++;
+ 
+@@ -544,7 +550,7 @@
+             int noninc = (w & 0xE0000000u) == 0x40000000u;
+ 
+             uint32_t i;
+-            for (i = 0; i < count && va < end_va; i++) {
++            for (i = 0; i < count && va < end_va && PB_READABLE(va); i++) {
+                 uint32_t m = noninc ? method : method + i * 4;
+                 note(subch, m);
+                 if (s_exec_enabled)
