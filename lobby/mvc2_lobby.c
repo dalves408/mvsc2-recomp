@@ -44,6 +44,7 @@
  *   'I' inputs     as sent by the host
  *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2
  *   'D' delete     id=<chat message id>: a moderator removed that message
+ *   'O' closing    the server is stopping (a restart, an update): the game connects again until it is back
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdint.h>
@@ -1803,7 +1804,7 @@ static int server_main(int argc, char **argv)
         web_tick();
     }
     logf_("shutting down");
-    for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'K', "the server is shutting down"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
+    for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'O', "the server is closing"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
     settings_save();
     sock_close(ls);
     return 0;

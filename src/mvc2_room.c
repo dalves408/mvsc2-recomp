@@ -990,6 +990,12 @@ static void on_message(Msg *m)
         s_view.connected = 0;
         s_view.seq++;
         break;
+    case 'O':                                               /* the server is closing (a restart): connect again, not a kick */
+        logf_("the room's server is closing; connecting again until it is back");
+        mvc2_net_title("Room: the server is restarting, connecting again");
+        s_view.connected = 0;
+        s_view.seq++;
+        break;
     case '#':
         s_view.connected = 0;
         s_view.seq++;
