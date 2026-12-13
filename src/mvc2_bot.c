@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "mvc2_fighters.h"
 #include "mvc2_bot_moves.h"
 
@@ -428,16 +429,54 @@ static int grid_cell(int id)                       /* row * 8 + column of a char
 #define OPT_DIFFICULTY 0x006538A0u
 static int s_difficulty = -1;
 
+/* The stage (a room's stages setting: mvc2_room.c --stage; MVC2_STAGE=0-16 for tests). The game keeps the next fight's
+ * stage at 0x5FC914, set on the select screens from its stage menu (sub_0016E59F: the cursor at 0x5C9E0F, through the
+ * table at 0x2D25A8 / 0x2D25BC; the first entry, 17, a random draw) and copied into the fight when it starts
+ * (sub_001E1F50 -> 0x5F8F08). A room's games never see that menu, and each match is a newly started game, so the game's
+ * own pick came out the same every match. Here it is held at the wanted stage outside the fights: on every PC, players and
+ * spectators, the same bytes on the same frames, like the teams below. */
+#define STAGE_NEXT 0x005FC914u
+#define MVC2_NSTAGE 17
+static int s_stage = -1;
+void mvc2_stage_set(int st) { s_stage = st >= 0 && st < MVC2_NSTAGE ? st : -1; }
+
+/* The music track (MVC2_GAME_MODE) is 0 on the menus and the character select, but some stages keep 0 (or loading's
+ * 42) through the fight too: so a fight, whatever the track, reads as MODE_FIGHT. */
+#define MODE_FIGHT 0x10000u
+static uint32_t game_mode(void)
+{
+    return mvc2_match_on() ? MODE_FIGHT : *(volatile uint32_t *)GP(MVC2_GAME_MODE);
+}
+
 void mvc2_bot_team_hook(void)
 {
     int sd, m, want;
-    uint32_t mode = *(volatile uint32_t *)GP(MVC2_GAME_MODE);
+    uint32_t mode = game_mode();
+    {
+        static int env = -2;
+        if (env == -2) { const char *e = getenv("MVC2_STAGE"); env = e ? atoi(e) : -1; if (env >= 0 && s_stage < 0) mvc2_stage_set(env); }
+        if (getenv("MVC2_STAGEDBG")) {                    /* TEST: the game's mode and stage when they change */
+            static uint32_t lm = ~0u; static int ls = -1;
+            static int lf = -1;
+            if (mode != lm || GP(STAGE_NEXT)[0] != ls || GP(MVC2_FIGHT_ON)[0] != lf) {
+                fprintf(stderr, "[STAGE] t=%lu music %u fight %u stage %u fight stage %u\n", GetTickCount(), mode, GP(MVC2_FIGHT_ON)[0],
+                        GP(STAGE_NEXT)[0], GP(0x005F8F08u)[0]);
+                lm = mode; ls = GP(STAGE_NEXT)[0]; lf = GP(MVC2_FIGHT_ON)[0];
+            }
+        }
+        if (s_stage >= 0 && mode == 0 && GP(STAGE_NEXT)[0] != (uint8_t)s_stage) {
+            static int said;
+            if (!said++) fprintf(stderr, "[STAGE] the stage is held at %d (the game had %u, mode %u)\n", s_stage, GP(STAGE_NEXT)[0], mode);
+            GP(STAGE_NEXT)[0] = (uint8_t)s_stage;
+        }
+    }
     if (s_difficulty >= 0 && mode == 0 && GP(OPT_DIFFICULTY)[0] != (uint8_t)s_difficulty) GP(OPT_DIFFICULTY)[0] = (uint8_t)s_difficulty;
     {
-        static uint32_t last_mode = ~0u;
-        if (mode != last_mode && mode == 7u)          /* Arcade match */
-            fprintf(stderr, "[BOT] arcade match, difficulty %d of 8\n", GP(0x006555E0u + 0x4Fu)[0] + 1);
-        last_mode = mode;
+        static int last_fight;
+        int fight = mvc2_match_on();
+        if (fight && !last_fight)                     /* a fight starts (the CPU's level matters in Arcade) */
+            fprintf(stderr, "[BOT] a fight starts, difficulty %d of 8\n", GP(0x006555E0u + 0x4Fu)[0] + 1);
+        last_fight = fight;
     }
     if (mode == MODE_LOADING) { s_team_loading = 1; return; }
     if (s_team_loading) { s_team_loading = 0; s_team_drawn = 0; s_team_match++; }     /* a match was loaded: draw again */
@@ -529,6 +568,124 @@ static uint8_t *member(int sd, int m) { return GP(MVC2_FIGHTER_BASE + MVC2_FIGHT
 static int roles(int t) { return t & (T_ZONE | T_RUSH | T_GRAB); }
 static int bits(int v) { int n = 0; for (; v; v &= v - 1) n++; return n; }
 
+/* ---- assist types, learned per character ------------------------------------------------------------------------
+ * After each pick the game lists the character's three assist types (alpha, beta, gamma) with the cursor on the first:
+ * down moves it, A takes it, and the member keeps it at +0x4DD (0-2; found by logging the bytes the choice changed).
+ * Each bot keeps a record per character and type of the fights it played with that type on its team and the fights it
+ * won (MVC2_BOT_MEMORY, default bot_assists.txt next to the exe), and picks by it: the type with the best record, with
+ * an allowance for types it has played less, so every type gets tried and a type that loses drops away. A bot with no
+ * record starts from its own taste (from its name), so two new bots do not choose alike. A fight is won when the other
+ * team's three members are all at 0 health while this side has some left, or at time over on more health. */
+#define F_ASSIST 0x4DD
+static int s_pk_type[3] = { -1, -1, -1 }, s_pk_down;
+static uint16_t s_as_games[64][3], s_as_wins[64][3];
+static int s_as_loaded, s_as_fight, s_as_done, s_as_seen[2], s_as_side = -1, s_as_char[3], s_as_typ[3];
+static int s_as_hp[2];
+static char s_as_path[MAX_PATH];
+static void assist_load(void)
+{
+    FILE *f; int c, t, g, w;
+    const char *v = getenv("MVC2_BOT_MEMORY");
+    if (s_as_loaded) return;
+    s_as_loaded = 1;
+    if (v && *v) snprintf(s_as_path, sizeof s_as_path, "%s", v);
+    else {
+        char *e;
+        GetModuleFileNameA(NULL, s_as_path, sizeof s_as_path);
+        e = strrchr(s_as_path, '\\');
+        snprintf(e ? e + 1 : s_as_path, sizeof s_as_path - (size_t)(e ? e + 1 - s_as_path : 0), "bot_assists.txt");
+    }
+    if ((f = fopen(s_as_path, "r")) == NULL) return;
+    {
+        char line[96];
+        while (fgets(line, sizeof line, f))                            /* "# ..." lines are notes */
+            if (line[0] != '#' && sscanf(line, "%x %d %d %d", &c, &t, &g, &w) == 4
+                && c >= 0 && c < 64 && t >= 0 && t < 3 && g >= 0 && g <= 60000 && w >= 0 && w <= g) {
+                s_as_games[c][t] = (uint16_t)g; s_as_wins[c][t] = (uint16_t)w;
+            }
+    }
+    fclose(f);
+}
+static void assist_save(void)
+{
+    char tmp[MAX_PATH + 8]; FILE *f; int c, t;
+    snprintf(tmp, sizeof tmp, "%s.new", s_as_path);
+    if ((f = fopen(tmp, "w")) == NULL) return;
+    fprintf(f, "# character (hex) assist type (0 alpha, 1 beta, 2 gamma) fights wins\n");
+    for (c = 0; c < 64; c++) for (t = 0; t < 3; t++)
+        if (s_as_games[c][t]) fprintf(f, "%02X %d %d %d\n", c, t, s_as_games[c][t], s_as_wins[c][t]);
+    fclose(f);
+    MoveFileExA(tmp, s_as_path, MOVEFILE_REPLACE_EXISTING);
+}
+static int assist_choose(int sd, int m)
+{
+    int c = member(sd, m)[1], t, best = 0, n = 0;
+    double score[3], top = -1e9;
+    static const char *const NAME[3] = { "alpha", "beta", "gamma" };
+    char why[120];
+    if (getenv("MVC2_BOT_ASSISTDBG")) return m;
+    assist_load();
+    if (c < 0 || c >= 64) return (int)(pk_rnd() % 3);
+    for (t = 0; t < 3; t++) n += s_as_games[c][t];
+    for (t = 0; t < 3; t++) {
+        double g = s_as_games[c][t], w = s_as_wins[c][t];
+        double taste = (double)((s_pk_aff[(c * 3 + t) & 63] + t * 5) % 9) / 9.0;   /* the bot's own lean, 0-1 */
+        score[t] = (w + 1.0 + taste) / (g + 2.0 + 1.0)                            /* the record, with the lean as a start */
+                 + 0.45 * sqrt(log((double)n + 2.0) / (g + 1.0))                   /* types played less get a try */
+                 + (double)(pk_rnd() % 100) / 1000.0;                              /* a little variety */
+        if (score[t] > top) { top = score[t]; best = t; }
+    }
+    if (s_as_games[c][best]) snprintf(why, sizeof why, "won %d of %d with it", s_as_wins[c][best], s_as_games[c][best]);
+    else snprintf(why, sizeof why, "not tried yet");
+    fprintf(stderr, "[BOT] assist for %s: %s (%s; %d fights with %s on the team)\n", mvc2_char_name(c), NAME[best], why, n, mvc2_char_name(c));
+    return best;
+}
+/* Every frame on this side: the fight's result, once, into the record. */
+static void assist_learn(int sd)
+{
+    uint32_t mode = game_mode();
+    int p, m, hp[2] = { 0, 0 }, won = -1;
+    if (mode == 0) { s_as_fight = 0; s_as_done = 0; s_as_seen[0] = s_as_seen[1] = 0; return; }   /* menus, select */
+    if (!mvc2_match_on()) {
+        if (s_as_fight && !s_as_done && s_as_side >= 0 && s_as_hp[0] != s_as_hp[1])   /* left the fight undecided by KO */
+            won = s_as_hp[s_as_side] > s_as_hp[1 - s_as_side];
+        s_as_fight = 0;
+        if (won < 0) return;
+    } else {
+        for (p = 0; p < 2; p++)
+            for (m = 0; m < 3; m++) {
+                int h = *(volatile int32_t *)GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(p, m) + MVC2_F_HEALTH);
+                if (h > 0) hp[p] += h;
+            }
+        if (!s_as_fight) {                                             /* a fight starts: whom and with what */
+            s_as_fight = 1; s_as_done = 0; s_as_seen[0] = s_as_seen[1] = 0; s_as_side = sd;
+            for (m = 0; m < 3; m++) { s_as_char[m] = member(sd, m)[1]; s_as_typ[m] = member(sd, m)[F_ASSIST]; }
+        }
+        s_as_fight = 2;
+        for (p = 0; p < 2; p++) if (hp[p] > 0) s_as_seen[p] = 1;
+        s_as_hp[0] = hp[0]; s_as_hp[1] = hp[1];
+        if (s_as_done || !s_as_seen[0] || !s_as_seen[1]) return;
+        if (hp[1 - sd] == 0 && hp[sd] > 0) won = 1;
+        else if (hp[sd] == 0 && hp[1 - sd] > 0) won = 0;
+        else {                                                          /* time over: the timer at 0 */
+            if (GP(MVC2_TIMER)[0] != 0 || hp[0] == hp[1]) return;
+            won = hp[sd] > hp[1 - sd];
+        }
+    }
+    if (s_as_done) return;
+    s_as_done = 1;
+    assist_load();
+    for (m = 0; m < 3; m++) {
+        int c = s_as_char[m], t = s_as_typ[m];
+        if (c < 0 || c >= 64 || t < 0 || t > 2 || s_as_games[c][t] >= 60000) continue;
+        s_as_games[c][t]++;
+        if (won) s_as_wins[c][t]++;
+    }
+    assist_save();
+    fprintf(stderr, "[BOT] fight %s: assists %s %d, %s %d, %s %d recorded\n", won ? "won" : "lost",
+            mvc2_char_name(s_as_char[0]), s_as_typ[0], mvc2_char_name(s_as_char[1]), s_as_typ[1], mvc2_char_name(s_as_char[2]), s_as_typ[2]);
+}
+
 /* The score of character c for slot m, with this side's earlier picks (mine) and the other side's (theirs). */
 static int pick_score(int c, int m, const int *mine, int nmine, const int *theirs, int ntheirs, char *why, size_t wn)
 {
@@ -589,14 +746,15 @@ static int pick_step(int sd, uint32_t *in)
     *in = 0;
     {
         static uint32_t lm = ~0u; static uint8_t lp = 0xFF, lc = 0xFF;
-        uint32_t md = *(volatile uint32_t *)GP(MVC2_GAME_MODE);
+        uint32_t md = game_mode();
         if (getenv("MVC2_BOT_TEAMDBG") && (md != lm || GP(SEL_PICKS + (uint32_t)sd)[0] != lp || member(sd, 0)[1] != lc)) {
             lm = md; lp = GP(SEL_PICKS + (uint32_t)sd)[0]; lc = member(sd, 0)[1];
             fprintf(stderr, "[BOT] select check: mode %u, picks %02X, member 1 %02X, cursor %u,%u\n", md, lp, lc,
                     GP(SEL_COL + (uint32_t)sd)[0], GP(SEL_ROW + (uint32_t)sd)[0]);
         }
     }
-    if (!s_on || *(volatile uint32_t *)GP(MVC2_GAME_MODE) != 0) { s_pk_side = -1; return 0; }
+    if (s_on) assist_learn(sd);
+    if (!s_on || game_mode() != 0) { s_pk_side = -1; return 0; }
     picks = GP(SEL_PICKS + (uint32_t)sd)[0];
     if (!member(sd, 0)[1] && !picks) return 0;                         /* not on the select screen */
     if (s_pk_side != sd) {                                             /* a new select screen */
@@ -609,6 +767,7 @@ static int pick_step(int sd, uint32_t *in)
         for (c = 0; c < 64; c++) s_pk_aff[c] = (uint8_t)(pk_rnd() % 9);   /* the bot's own taste: its wish list */
         s_pk_rng ^= GetTickCount();                                    /* this match's small variety */
         s_pk_side = sd; s_pk_want[0] = s_pk_want[1] = s_pk_want[2] = -1; s_pk_hold = 0; s_pk_frame = 0; s_pk_tries = 0;
+        s_pk_type[0] = s_pk_type[1] = s_pk_type[2] = -1; s_pk_down = 0;
         s_pk_still = 0; s_pk_seen = -1;
         s_pk_wait = 40 + (int)(pk_rnd() % 60); s_pk_last = 0;
         if (!s_pk_listed++) {
@@ -643,6 +802,13 @@ static int pick_step(int sd, uint32_t *in)
     for (m = 0; m < 3 && (picks >> m & 1); m++) {}
     for (a = 0; a < 3 && (picks >> (4 + a) & 1); a++) {}
     if (a < m) {                                                       /* member a picked, its assist type not yet */
+        if (s_pk_type[a] < 0) {                                        /* the list has opened: which type */
+            s_pk_type[a] = assist_choose(sd, a);
+            s_pk_down = s_pk_type[a];
+            s_pk_wait = 20;
+            return 1;
+        }
+        if (s_pk_down > 0) { s_pk_down--; s_pk_last = MVC2_IN_DOWN; s_pk_hold = 2; s_pk_wait = 14; *in = s_pk_last; return 1; }
         s_pk_last = MVC2_IN_LK; s_pk_hold = 3; s_pk_wait = 25; *in = s_pk_last; return 1;
     }
     if (m == 3) {                                                      /* all picked: A now and then until it loads */

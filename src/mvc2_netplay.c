@@ -471,10 +471,9 @@ static uint8_t  s_loaded[RING];                /* a file was opened or read (any
 static uint32_t s_last_load = 0;               /* last frame that loaded (boot counts as loading) */
 static uint32_t s_loads_seen;
 #define LOAD_QUIET 30                          /* frames without loading before rollback is allowed again */
-#define GAME_MODE 0x005E9184u                  /* the game's main mode: 7 an Arcade match, 128 a Versus match */
-#define MODE_MATCH 7u
-#define MODE_VERSUS 128u
-static int match_mode(uint32_t m) { return m == MODE_MATCH || m == MODE_VERSUS; }
+#define GAME_MODE 0x005E9184u                  /* the music track: 0 menus and character select (mvc2_fighters.h) */
+#define FIGHT_ON 0x005FA260u                   /* u8: 1 while a fight is on, any stage */
+static int match_mode(void) { return GP(FIGHT_ON)[0] != 0; }
 static uint8_t  s_safe[RING];                  /* the frame may be predicted and rolled back over */
 
 /* Rollback is limited to matches. Menus, character select and loading run in lockstep: there the game hands work
@@ -485,7 +484,7 @@ static int safe_now(uint32_t f)
 {
     uint32_t m = G32(GAME_MODE);
     if (f - s_last_load < LOAD_QUIET) return 0;
-    return match_mode(m) || (s_menu_rb && m != 0);
+    return match_mode() || (s_menu_rb && m != 0);
 }
 static int all_safe(uint32_t a, uint32_t b)    /* every frame in [a, b) */
 {
@@ -945,7 +944,7 @@ static uint32_t  s_fuzz, s_fuzz_in, s_fuzz_until;
 static uint32_t test_input(uint32_t f, uint32_t p0)
 {
     if (s_feed && (f < s_feed_n || !s_bot_net)) p0 = f < s_feed_n ? s_feed[f] : 0;   /* with the bot: it, after the feed */
-    if (s_fuzz && match_mode(G32(GAME_MODE))) {
+    if (s_fuzz && match_mode()) {
         if (f >= s_fuzz_until) {
             static const uint32_t pick[] = { 0x1, 0x2, 0x4, 0x8, 0x5, 0x9, 0x6, 0xA, 0 };
             s_fuzz = s_fuzz * 1103515245u + 12345u;
@@ -1463,7 +1462,7 @@ static void probe_frame(void)
             memcpy(GP(s_probe_poke[i].addr), s_probe_poke[i].b, s_probe_poke[i].n);
             logf_("probe: poke %08X (%u bytes) at frame %u", s_probe_poke[i].addr, s_probe_poke[i].n, s_frame);
         }
-    match_frames = (G32(0x005E9184u) == 7 || G32(0x005E9184u) == 128) ? match_frames + 1 : 0;   /* Arcade, Versus */
+    match_frames = GP(FIGHT_ON)[0] ? match_frames + 1 : 0;   /* a fight is on */
     if (s_probe_atmatch >= 0 && match_frames == (uint32_t)s_probe_atmatch + 1) s_probe_at = s_frame;
     if (s_frame % 10 == 0) note("Replay frame %u, mode %u", s_frame, G32(0x005E9184u));
 }

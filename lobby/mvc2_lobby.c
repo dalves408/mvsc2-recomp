@@ -38,8 +38,9 @@
  *   'C' chat       id=<message id>, from=<number, 0 = server>, name, text
  *   'G' go         (to the two players) match, side=1|2, role=host|join, peer=<host address:port> (join),
  *                  port=<UDP port to host on>, select=<character select seconds>, unlock=0|1, auto=0|1 (walk the
- *                  menus to Versus' character select), p1, p2 (names)
- *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers): a match starts; its inputs follow
+ *                  menus to Versus' character select), p1, p2 (names), stage=<0-16> (the stages setting)
+ *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers), unlock, stage: a match starts; its inputs
+ *                  follow
  *   'I' inputs     as sent by the host
  *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2
  *   'D' delete     id=<chat message id>: a moderator removed that message
@@ -235,8 +236,15 @@ typedef struct {
     int unlock_all;       /* matches run with everything unlocked (characters, stages) */
     int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
     int resume_secs;      /* a dropped game (restarting for a match, or a network hiccup) keeps its place this long */
+    char stages[64];      /* the stages matches are played on: empty, any stage at random; one stage number (0-16),
+                           * always that one; several ("1,4,7"), one of them at random each match */
 } Settings;
 static Settings S;
+/* The game's stage numbers (mvc2_bot.c, mvc2_stage_set): 0-16. Its own stage menu has 0-7 and 11 without unlocks;
+ * unlocking adds 9, 10 and 12-16, and 8 comes with a game option. Each one plays (the web UI names them). */
+#define NSTAGES 17
+#define STAGES_ALL  ((1 << NSTAGES) - 1)
+#define STAGES_BASE 0x08FF
 
 static void path_of(char *out, size_t n, const char *name) { snprintf(out, n, "%s/%s", g_data, name); }
 
@@ -273,6 +281,8 @@ static void settings_save(void)
     fprintf(f, "# the web UI: its port (a change applies at the next start), where it may be reached from (local, lan,\n"
                "# tailscale or lan+tailscale; this PC always), the longest ban a moderator can give (minutes)\n");
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
+    fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
+    fprintf(f, "stages=%s\n", S.stages);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -313,6 +323,24 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "unlock_all")) S.unlock_all = atoi(v) != 0;
     else if (!strcmp(k, "auto_versus")) S.auto_versus = atoi(v) != 0;
     else if (!strcmp(k, "resume_secs")) S.resume_secs = clampi(atoi(v), 2, 300);
+    else if (!strcmp(k, "stages")) {             /* stage numbers, each once, in order; every stage or none: the default */
+        int mask = 0, i, n = 0;
+        const char *q = v;
+        char out[64] = "";
+        while (*q) {
+            char *e;
+            long st;
+            if (*q == ',' || *q == ' ') { q++; continue; }
+            st = strtol(q, &e, 10);
+            if (e == q || st < 0 || st >= NSTAGES || !(STAGES_ALL >> st & 1)) return 0;
+            mask |= 1 << st;
+            q = e;
+        }
+        if (mask != STAGES_ALL)
+            for (i = 0; i < NSTAGES; i++)
+                if (mask >> i & 1) n += snprintf(out + n, sizeof out - (size_t)n, "%s%d", n ? "," : "", i);
+        snprintf(S.stages, sizeof S.stages, "%s", out);
+    }
     else return 0;
     return 1;
 }
@@ -470,6 +498,7 @@ typedef struct {
     struct sockaddr_in6 udp[2];   /* each player's netplay socket as this server sees it (registered over UDP) */
     int udp_known[2];
     uint64_t relayed[2];      /* bytes relayed from each side */
+    int stage;                /* the stage, 0-16 */
 } Match;
 static Match g_m;
 
@@ -670,13 +699,38 @@ static void match_end(int winner_side, const char *result)
     board_send(NULL);
 }
 
+/* This match's stage from the stages setting; with none set, any stage the room's games have (every one with unlocks
+ * on, else the game's first nine). The game's own pick is no good here: each match is a newly started game, so it came
+ * out the same every time. */
+static int stage_draw(void)
+{
+    int list[NSTAGES], n = 0, i;
+    const char *q = S.stages;
+    while (*q && n < NSTAGES) {
+        char *e;
+        long st = strtol(q, &e, 10);
+        if (e == q) { q++; continue; }
+        if (st >= 0 && st < NSTAGES) list[n++] = (int)st;
+        q = e;
+    }
+    if (!n)
+        for (i = 0; i < NSTAGES; i++)
+            if ((S.unlock_all ? STAGES_ALL : STAGES_BASE) >> i & 1) list[n++] = i;
+    {
+        static uint64_t r;
+        if (!r) r = now_ms() * 6364136223846793005ull + 1442695040888963407ull;
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        return list[(int)((r >> 33) % (uint64_t)n)];
+    }
+}
+
 /* Tells a spectator about the match on ('V'); with catchup, also the match's inputs so far, in chunks of a minute. */
 static void send_view(Client *c, int catchup)
 {
     char t[512];
     uint32_t f = 0;
-    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
-             g_m.num[1], S.unlock_all);
+    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
+             g_m.num[1], S.unlock_all, g_m.stage);
     send_text(c, 'V', t);
     while (catchup && f < g_m.frames) {
         uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
@@ -718,14 +772,15 @@ static void match_try_start(void)
         snprintf(g_m.install[k], sizeof g_m.install[k], "%s", pc[k]->install);
     }
     g_m.id = ++S.match_seq;
+    g_m.stage = stage_draw();
     settings_save();
     g_m.state = MS_STARTING;
     g_m.t_start = now_ms();
     for (k = 0; k < 2; k++) {
         if (k == 0)
-            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1]);
+            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage);
         else
-            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1]);
+            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage);
         send_text(pc[k], 'G', t);
     }
     for (k = 0; k < MAX_CONN; k++)

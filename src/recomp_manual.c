@@ -48,7 +48,7 @@ typedef void (*recomp_func_t)(void);
 
 /* ?????? Register state (defined in xbox_memory_layout.c) ???????????????????????? */
 
-extern __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp, g_esi;
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ?????? Manual function overrides ????????????????????????????????????????????????????????????????????????????????????????????? */
@@ -494,6 +494,42 @@ static void jt_0007651E(void)
     jt_seen(0x0007651Eu, t); jt_tail(t);
 }
 
+/* ---- the music volume (F1 > GAME > Music volume, mvc2_music.c) ----------------------------------------------------
+ * The music is CRI ADX streams. A stream's tick (sub_00203C90) sends the volume wanted (stream +0x9C, from
+ * ADXT_SetOutVol, sub_00203E40: 0 to -999 in 0.1 dB; the game gives each track its own, -71 for the title) to its sound
+ * port when it differs from the volume sent (+0xA0), through the port's table: sub_00207770(port, volume), which sets
+ * the DirectSound buffer's volume. Here the player's level is added on the way, and a change of level marks each stream
+ * seen as not sent, so its next tick sends it again. The streams and the sound driver are outside netplay's state
+ * (mvc2_netplay.c), so a level of one's own changes nothing the other PC sees. */
+extern void sub_00207770(void);
+extern int mvc2_music_atten(void);
+extern size_t xbox_GetMappedSize(void);
+static volatile uint32_t s_mus_obj[8];
+static int mus_obj_ok(uint32_t o) { return o >= 0x10000u && o + 0x100u < xbox_GetMappedSize(); }
+static void music_setvol(void)
+{
+    uint32_t port = KM32(g_esp + 4), obj = g_esi;
+    int vol = (int)KM32(g_esp + 8), i;
+    if (mus_obj_ok(obj) && KM32(obj + 0x38u) == port) {       /* the stream calling: remembered for a change of level */
+        for (i = 0; i < 8 && s_mus_obj[i] && s_mus_obj[i] != obj; i++) {}
+        if (i < 8 && !s_mus_obj[i]) {
+            s_mus_obj[i] = obj;
+            fprintf(stderr, "[MUSIC] stream %08X (port %08X), the game's volume %d\n", obj, port, vol);
+        }
+    }
+    vol += mvc2_music_atten();
+    KM32(g_esp + 8) = (uint32_t)(vol < -999 ? -999 : vol > 0 ? 0 : vol);
+    sub_00207770();
+}
+void mvc2_music_resend(void)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        uint32_t o = s_mus_obj[i];
+        if (o && mus_obj_ok(o)) KM32(o + 0xA0u) = KM32(o + 0x9Cu) + 1u;
+    }
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*
@@ -508,6 +544,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     /* The idle thread (sub_001FFFF0) spins on a flag; on one pinned core that
      * spin steals ~half the core from the real guest threads. Sleep instead. */
     if (xbox_va == 0x001FFFF0u && !getenv("RECOMP_IDLE_SPIN")) return idle_thread_nospin;
+    if (xbox_va == 0x00207770u) return music_setvol;
     { static int no_jt = -1; if (no_jt < 0) no_jt = getenv("RECOMP_NO_JT") != NULL; if (no_jt) return (recomp_func_t)0; }
     switch (xbox_va) {
     case 0x000281A0u: return jt_000281A0;

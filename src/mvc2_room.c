@@ -22,6 +22,7 @@
  * itself. While the game shows, a banner over its top names player 1 and player 2 (banner_tick). The connection to the server stays: the room never sees the player leave. The command line the
  * game is started with adds:
  *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 [--lobby-auto 0|1]
+ *   [--stage 0-16: the match's stage, the server's stages setting]
  *   (a match: the menus walked to Versus' character select), --lobby-after <pid of the game before>, and --host <port>
  *   or --join <address:port> for the players.
  *
@@ -75,6 +76,7 @@ static char s_token[40];                   /* from the welcome; carried across r
 static uint32_t s_match_arg, s_watch_arg;  /* the match this game was started for, as a player or a spectator */
 static int  s_side_arg;                    /* 1 or 2: this game's side in s_match_arg */
 static int  s_unlock = -1;
+static int  s_stage_arg = -1;                /* the match's stage from the server (--stage), -1: the game's own pick */
 static int  s_auto_arg;                    /* --lobby-auto 1: walk the menus to the character select (mvc2_netplay.c) */
 static volatile DWORD s_main_tick;         /* when the game's thread last ran a frame (the watchdog) */
 static char s_id[40], s_name[40];
@@ -350,7 +352,7 @@ static void build_cmd(const char *extra, wchar_t *exe, wchar_t *cmd)
     int argc = 0, i;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const wchar_t *with_value[] = { L"--join", L"--delay", L"--lobby", L"--lobby-token", L"--lobby-match", L"--lobby-watch",
-                                           L"--lobby-side", L"--unlock", L"--lobby-after", L"--lobby-auto", L"--lobby-child" };
+                                           L"--lobby-side", L"--unlock", L"--stage", L"--lobby-after", L"--lobby-auto", L"--lobby-child" };
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     _snwprintf(cmd, 4096, L"\"%ls\"", exe);
     for (i = 1; argv && i < argc; i++) {                  /* the command line, without the netplay and room switches */
@@ -578,7 +580,7 @@ static void match_frame(void)
     fn = mvc2_net_frame_now();
     adv = fn - seen;
     seen = fn;
-    if (G32(MVC2_GAME_MODE) != MVC2_MODE_VERSUS) { s_res_hold = 0; return; }
+    if (!mvc2_match_on()) { s_res_hold = 0; return; }
     if (!adv && s_res_hold < 30) return;
     if (!s_running_sent && !watching) {
         char t[64];
@@ -694,7 +696,7 @@ static DWORD s_pending_t;
 static int finish_shown(void)
 {
     if (!s_result_sent) return !s_match_arg;   /* a spectator's game that missed the result: when it has played what it has */
-    return G32(MVC2_GAME_MODE) != MVC2_MODE_VERSUS || GetTickCount() - s_res_t >= 16000;
+    return !mvc2_match_on() || GetTickCount() - s_res_t >= 16000;
 }
 static void restart_soon(const char *extra, int is_play)
 {
@@ -911,7 +913,7 @@ static void on_message(Msg *m)
         break;
     }
     case 'G': {                                             /* this game plays the next match */
-        char role[8], peer[128], extra[600], unlock[8], autovs[8];
+        char role[8], peer[128], extra[600], unlock[8], autovs[8], stage[8];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         int side = kv_get(t, "side", v, sizeof v) ? atoi(v) : 0;
         if (!id || id == s_match_arg) break;               /* the match this game was started for */
@@ -919,12 +921,13 @@ static void on_message(Msg *m)
         kv_get(t, "peer", peer, sizeof peer);
         if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
         if (!kv_get(t, "auto", autovs, sizeof autovs)) snprintf(autovs, sizeof autovs, "0");
+        if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
         if (!strcmp(role, "host"))
-            snprintf(extra, sizeof extra, "--host %d --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s",
-                     s_port, s_server, s_token, id, side, unlock, autovs);
+            snprintf(extra, sizeof extra, "--host %d --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
+                     s_port, s_server, s_token, id, side, unlock, autovs, atoi(stage));
         else
-            snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s",
-                     peer, s_server, s_token, id, side, unlock, autovs);
+            snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
+                     peer, s_server, s_token, id, side, unlock, autovs, atoi(stage));
         logf_("match %u: playing as player %d", id, side);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 1); break; }
         upload_flush();
@@ -932,11 +935,13 @@ static void on_message(Msg *m)
         break;
     }
     case 'V': {                                             /* a match starts (or is on): watch it from its first frame */
-        char extra[600], unlock[8];
+        char extra[600], unlock[8], stage[8];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         if (!id || id == s_watch_arg || id == s_match_arg) break;
         if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
-        snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s", s_server, s_token, id, unlock);
+        if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
+        snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s --stage %d", s_server, s_token, id, unlock,
+                 atoi(stage));
         logf_("match %u starts: watching", id);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 0); break; }
         restart_soon(extra, 0);
@@ -1080,6 +1085,7 @@ void mvc2_room_init(void)
         else if (!_stricmp(a, "--lobby-watch")) { s_watch_arg = (uint32_t)strtoul(n, NULL, 10); i++; }
         else if (!_stricmp(a, "--lobby-side")) { s_side_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--unlock")) { s_unlock = atoi(n) != 0; i++; }
+        else if (!_stricmp(a, "--stage")) { s_stage_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--lobby-auto")) { s_auto_arg = atoi(n) != 0; i++; }
         else if (!_stricmp(a, "--lobby-child")) {          /* a game in the lobby's window: its pipes and the window */
             unsigned long long pin = 0, pout = 0, wnd = 0;
@@ -1127,6 +1133,7 @@ void mvc2_room_init(void)
     s_autoready = getenv("MVC2_LOBBY_AUTOREADY") && atoi(getenv("MVC2_LOBBY_AUTOREADY"));
     if (s_watch_arg) _putenv_s("MVC2_NET_WATCH", "1");
     if (s_unlock >= 0) mvc2_unlocks_force(s_unlock);    /* the room's rule, the same for everyone in the match */
+    { extern void mvc2_stage_set(int st); if (s_stage_arg >= 0) mvc2_stage_set(s_stage_arg); }   /* the match's stage, the same */
     if (s_match_arg && s_auto_arg) {                     /* the room's rule: straight to the character select */
         extern void mvc2_net_auto_versus(int on);
         mvc2_net_auto_versus(1);
@@ -1774,31 +1781,34 @@ static void board_text(HDC dc, HFONT f, COLORREF c, int l, int t, int r, int b, 
 
 static void board_fighter(HDC dc, const UiFonts *f, const BoardP *p, int x0, int x1, int y, int you)
 {
+    /* base units (the card is 146 high: the name, rank and rating, the record, a streak, the team; 125 in all) */
     char t[160];
     RECT r;
-    int px = ui_px(f, 1);
-    SetRect(&r, x0, y, x1, y + 44 * px);
+    int y0 = y;
+#define FY(v_) (y0 + ui_px(f, (v_)))
+    SetRect(&r, x0, FY(0), x1, FY(40));
     ui_comic_text(dc, f->art, you ? UI_YELLOW : UI_WHITE, &r, p->name[0] ? p->name : "?", DT_CENTER, ui_px(f, 2));
-    y += 50 * px;
+    y = 44;
     if (!p->w && !p->l) snprintf(t, sizeof t, "New challenger");
     else if (p->prov) snprintf(t, sizeof t, "Unranked  -  rating %d?", p->rating);
     else snprintf(t, sizeof t, "Rank #%d  -  rating %d", p->rank, p->rating);
-    board_text(dc, f->head, UI_TEXT, x0, y, x1, y + 22 * px, t, DT_CENTER);
-    y += 24 * px;
+    board_text(dc, f->head, UI_TEXT, x0, FY(y), x1, FY(y + 21), t, DT_CENTER);
+    y += 22;
     if (p->w || p->l) {
         snprintf(t, sizeof t, "%d W  -  %d L  (%d%%)", p->w, p->l, (100 * p->w + (p->w + p->l) / 2) / (p->w + p->l));
-        board_text(dc, f->body, UI_TEXT, x0, y, x1, y + 20 * px, t, DT_CENTER);
-        y += 22 * px;
+        board_text(dc, f->body, UI_TEXT, x0, FY(y), x1, FY(y + 20), t, DT_CENTER);
+        y += 21;
         if (p->streak > 1) {
             snprintf(t, sizeof t, "%d wins in a row", p->streak);
-            board_text(dc, f->key, UI_RED_HOT, x0, y, x1, y + 20 * px, t, DT_CENTER);
-            y += 22 * px;
+            board_text(dc, f->key, UI_RED_HOT, x0, FY(y), x1, FY(y + 19), t, DT_CENTER);
+            y += 20;
         }
     }
     if (p->chars[0]) {
         board_char_list(p->chars, t, sizeof t);
-        board_text(dc, f->fine, UI_DIM, x0, y, x1, y + 18 * px, t, DT_CENTER);
+        board_text(dc, f->fine, UI_DIM, x0, FY(y), x1, FY(y + 18), t, DT_CENTER);
     }
+#undef FY
 }
 
 /* The winner's screen: rays turning behind the winner's name, the winner's three characters (the select screen's
