@@ -624,10 +624,19 @@ static void board_send(Client *c);                                     /* lobby_
 static int g_board_dirty = 1;
 
 /* The match is over: winner_side 0 or 1, or -1 when it does not count. */
+/* The match just over: its host's game still plays the finish (the KO, the win pose, the tally) and sends its inputs;
+ * they go on to the spectators for a while, so they see the finish too (the next match may be on already). */
+static uint32_t g_fin_id;
+static int      g_fin_host;
+static uint64_t g_fin_until;
+
 static void match_end(int winner_side, const char *result)
 {
     char t[256];
     int k;
+    g_fin_id = g_m.id;
+    g_fin_host = g_m.num[0];
+    g_fin_until = now_ms() + 30000;
     snprintf(t, sizeof t, "match=%u\nwinner=%d\nresult=%s\np1=%s\np2=%s", g_m.id, winner_side + 1, result, g_m.name[0], g_m.name[1]);
     send_all('X', t, strlen(t), -1);
     logf_("match %u ends: %s, winner %s", g_m.id, result, winner_side >= 0 ? g_m.name[winner_side] : "none");
@@ -1061,6 +1070,13 @@ static void on_inputs(Client *c, const uint8_t *d, size_t n)
     uint32_t id, first, cnt;
     uint16_t fb;
     int k;
+    if (n >= 12 && g_fin_id && rd32(d) == g_fin_id && c->num == g_fin_host && now_ms() < g_fin_until) {   /* a finish */
+        fb = rd16(d + 10);
+        if (fb && fb <= 64 && n == 12 + (size_t)rd16(d + 8) * fb)
+            for (k = 0; k < MAX_CONN; k++)
+                if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_msg(&g_c[k], 'I', d, n);
+        return;
+    }
     if (g_m.state == MS_NONE || c->num != g_m.num[0] || n < 12) return;     /* the host's, for the match on */
     id = rd32(d); first = rd32(d + 4); cnt = rd16(d + 8); fb = rd16(d + 10);
     if (id != g_m.id || !fb || fb > 64 || n != 12 + (size_t)cnt * fb) return;

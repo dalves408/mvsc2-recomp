@@ -11,13 +11,15 @@
  * 0041). The game talks to the server through the lobby: what it sends on the pipe (the same framing as the server's)
  * the lobby passes on, apart from the lobby's own types ('z' start this next, 'k' a key for the panel, 'p' the pads for
  * the letter dial, 'L' join another room or leave: the F1 menu's Network tab); to the game the lobby passes 'G', 'V'
- * and 'I', and 'y' (the pads are the panel's).
+ * and 'I', 'y' (the pads are the panel's) and 'u' (the room's window covers the game: it is silent then).
  *
  * Every match starts a fresh game: when the server says a match starts ('G' to its two players, 'V' to everyone else),
- * the lobby passes it to the game, which first shows its finish (a spectator plays what it has, a player the KO and
- * the win pose), then says it is done ('z') and ends; the lobby starts the next one once the old one is gone (it
- * holds the game's partition files until then). A game that does not answer within 12 s is ended and the lobby starts
- * the next one itself. The connection to the server stays: the room never sees the player leave. The command line the
+ * the lobby passes it to the game, which first shows the game's own finish (the KO, the win pose and the tally, until
+ * the game leaves the fight, 16 s at most; a spectator the same, a few seconds behind: the server passes on the
+ * host's inputs of the match just over), then says it is done ('z') and ends; then the room covers it with the
+ * winner's screen and the board. The lobby starts the next one once the old one is gone (it holds the game's
+ * partition files until then). A game that does not answer within 25 s is ended and the lobby starts the next one
+ * itself. While the game shows, a banner over its top names player 1 and player 2 (banner_tick). The connection to the server stays: the room never sees the player leave. The command line the
  * game is started with adds:
  *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 [--lobby-auto 0|1]
  *   (a match: the menus walked to Versus' character select), --lobby-after <pid of the game before>, and --host <port>
@@ -684,12 +686,16 @@ void mvc2_room_upload(uint32_t first, const uint32_t *in01, uint32_t count)
 
 /* ---- the main thread, once a frame ------------------------------------------------------------------------------- */
 /* A spectator plays a few seconds behind: when the next match starts, it first plays what it has (the finish), for at
- * most 8 s, then starts again for the next match. */
+ * most 20 s, then starts again for the next match. */
 static char  s_pending[700];
 static DWORD s_pending_t;
-/* A player's game shows its finish too: the KO and the win pose play for 6 s after the result before it starts again
- * (it used to quit half a second after the KO, so a winner never saw the win). */
-static int finish_shown(void) { return !(s_match_arg && s_result_sent) || GetTickCount() - s_res_t >= 6000; }
+/* A game shows the game's own finish before it starts again: the KO, the win pose and the tally, until the game leaves
+ * the fight (about 9 s after the result), 16 s at most. */
+static int finish_shown(void)
+{
+    if (!s_result_sent) return !s_match_arg;   /* a spectator's game that missed the result: when it has played what it has */
+    return G32(MVC2_GAME_MODE) != MVC2_MODE_VERSUS || GetTickCount() - s_res_t >= 16000;
+}
 static void restart_soon(const char *extra, int is_play)
 {
     uint32_t f = 0, have = 0;
@@ -706,7 +712,7 @@ static void pending_check(void)
     extern void mvc2_net_watch_info(uint32_t *frame, uint32_t *have);
     if (!s_pending[0]) return;
     if (s_watch_arg && mvc2_net_watching()) mvc2_net_watch_info(&f, &have);
-    if ((f >= have && finish_shown()) || GetTickCount() - s_pending_t > 8000) restart(s_pending);
+    if ((f >= have && finish_shown()) || GetTickCount() - s_pending_t > 20000) restart(s_pending);
 }
 
 /* The server's board ('B', lobby/lobby_stats.c): the standings, the latest results and the match about to start, shown
@@ -729,7 +735,26 @@ static Board s_board;
 static struct { int have, winner, forfeit; uint32_t match; char name[2][40]; DWORD t; } s_win;
 static int   s_cover;                     /* the room's window covers the game's (a restart, a boot) */
 static DWORD s_cover_from, s_cover_t;     /* from when, and since when (a game that never says it is ready) */
-#define WIN_DELAY 2000                    /* the finish, seen in the game, before the winner's screen */
+static uint32_t s_game_match;             /* the match the room's game plays or watches (0: none) */
+static int   s_win_pending;               /* a result whose finish the game is still showing */
+/* The game has shown its finish (it says so with 'z', or it ended): the room covers it with the winner's screen. A
+ * result more than 30 s old (a game that went on, nothing next) is not shown any more. */
+static void win_cover(void)
+{
+    DWORD now = GetTickCount();
+    if (!s_win_pending) return;
+    s_win_pending = 0;
+    if (now - s_win.t > 30000) { s_win.have = 0; return; }
+    s_win.t = now;
+    s_cover = 1;
+    s_cover_from = s_cover_t = now;
+}
+/* The room's game is silent while the room's window covers it (its boot, the walk to the character select): */
+static int   s_mute_sent = -1;            /* the room: what it last told the game ('u') */
+static int   s_mute_want = -1, s_mute_done = -1;   /* the game: what the room wants, what it has set */
+extern void  xa2_set_muted(int muted);
+extern int   xa2_is_active(void);
+#define WIN_DELAY 0                       /* (the game shows its own finish first; then win_cover) */
 #define WIN_SHOW  6000                    /* the winner's screen; then the board */
 static volatile LONG s_board_seq;
 static DWORD s_board_drawn_t;
@@ -829,6 +854,30 @@ static void on_board(const char *d, uint32_t n)
 }
 
 static void lobby_next(const Msg *m, const char *extra, int is_play);
+/* The room keeps the inputs of the match on ('I', as the server sends them) and gives them again to a game it starts
+ * for that match: the ones that came while the game was not up yet (a spectator who joins late gets the match so far
+ * at once, while the room's old game still runs) would be lost, and a watching game cannot fill a gap. */
+static uint8_t *s_ib;
+static size_t   s_ib_n, s_ib_cap;
+static uint32_t s_ib_match;
+static void inputs_keep(const uint8_t *d, size_t n)
+{
+    uint32_t id, len = (uint32_t)n;
+    if (n < 12) return;
+    memcpy(&id, d, 4);
+    if (id != s_ib_match) { s_ib_match = id; s_ib_n = 0; }
+    if (s_ib_n + 4 + n > ((size_t)16 << 20)) return;
+    if (s_ib_n + 4 + n > s_ib_cap) {
+        size_t cap = s_ib_cap ? s_ib_cap : 65536;
+        uint8_t *b;
+        while (cap < s_ib_n + 4 + n) cap *= 2;
+        if (!(b = (uint8_t *)realloc(s_ib, cap))) return;
+        s_ib = b; s_ib_cap = cap;
+    }
+    memcpy(s_ib + s_ib_n, &len, 4);
+    memcpy(s_ib + s_ib_n + 4, d, n);
+    s_ib_n += 4 + n;
+}
 static void lobby_to_game(char type, const void *d, size_t n);
 static void on_message(Msg *m)
 {
@@ -894,7 +943,7 @@ static void on_message(Msg *m)
         break;
     }
     case 'I':
-        if (s_role == ROLE_LOBBY) { lobby_to_game('I', m->d, m->n); break; }
+        if (s_role == ROLE_LOBBY) { inputs_keep(m->d, m->n); lobby_to_game('I', m->d, m->n); break; }
         if (m->n >= 12 && s_watch_arg && mvc2_net_watching()) {
             uint32_t id, first;
             uint16_t cnt, fb;
@@ -917,13 +966,14 @@ static void on_message(Msg *m)
             kv_get(t, "p2", s_win.name[1], sizeof s_win.name[1]);
             s_win.t = GetTickCount();
             s_win.have = 1;
-            s_cover = 1;
-            s_cover_from = s_win.t + WIN_DELAY;
-            s_cover_t = s_win.t;
+            s_win_pending = 1;   /* the game calls the winner first; the room's screen when it is done (win_cover) */
         }
         s_view.seq++;
         break;
     }
+    case 'u':                                               /* a game: the room's window covers it (mute) or not */
+        if (m->n >= 1) s_mute_want = m->d[0] != 0;
+        break;
     case 'y':                                               /* a game: the lobby's panel has the pads, or not */
         if (m->n >= 1) InterlockedExchange(&s_remote_typing, m->d[0] != 0);
         break;
@@ -961,6 +1011,10 @@ void mvc2_room_frame(void)
     }
     match_frame();
     pending_check();
+    if (s_role == ROLE_GAME && s_mute_want >= 0 && s_mute_want != s_mute_done && xa2_is_active()) {
+        xa2_set_muted(s_mute_want);   /* once the sound is up: the master voice is made with it */
+        s_mute_done = s_mute_want;
+    }
     if (s_role == ROLE_GAME) {   /* ready to be seen ('r'): at the character select (the walk there done), or booted */
         static int sent;
         static uint32_t frames;
@@ -1032,6 +1086,7 @@ void mvc2_room_init(void)
             if (sscanf(n, "%llu,%llu,%llu", &pin, &pout, &wnd) == 3) {
                 char hv[32];
                 s_role = ROLE_GAME;
+                s_mute_want = 1;                         /* silent until the room shows it ('u') */
                 s_pipe_in = (HANDLE)(ULONG_PTR)pin;
                 s_pipe_out = (HANDLE)(ULONG_PTR)pout;
                 snprintf(hv, sizeof hv, "%llu", wnd);
@@ -1196,7 +1251,13 @@ static void start_game(const char *extra)
     SIZE_T sz = 0;
     int nh = 0, i, ok = 0;
     s_game_t = GetTickCount();
+    win_cover();
     if (!s_cover) { s_cover = 1; s_cover_from = s_cover_t = s_game_t; }
+    s_mute_sent = -1;
+    {   /* the match this game plays or watches (the banner over it) */
+        const char *a = strstr(extra, "--lobby-match "), *b = strstr(extra, "--lobby-watch ");
+        s_game_match = a ? (uint32_t)strtoul(a + 14, NULL, 10) : b ? (uint32_t)strtoul(b + 14, NULL, 10) : 0;
+    }
     if (!CreatePipe(&to_rd, &to_wr, &sa, 1 << 16) || !CreatePipe(&from_rd, &from_wr, &sa, 1 << 16)) {
         logf_("could not make the game's pipes (error %lu)", GetLastError());
         goto fail;
@@ -1240,6 +1301,11 @@ static void start_game(const char *extra)
     LeaveCriticalSection(&s_wlock);
     s_game_reader = CreateThread(NULL, 0, game_reader, from_rd, 0, NULL);
     if (!s_game_reader) CloseHandle(from_rd);
+    if (s_game_match && s_game_match == s_ib_match && s_ib_n) {   /* the match's inputs so far (inputs_keep) */
+        size_t o = 0;
+        uint32_t len;
+        while (o + 4 <= s_ib_n) { memcpy(&len, s_ib + o, 4); lobby_to_game('I', s_ib + o + 4, len); o += 4 + len; }
+    }
     from_rd = NULL;
     s_match_arg = arg_u32(extra, "--lobby-match ");
     s_watch_arg = arg_u32(extra, "--lobby-watch ");
@@ -1271,7 +1337,7 @@ static void lobby_close(void)
 static void lobby_from_game(Msg *m)
 {
     switch (m->type) {
-    case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; break;
+    case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; win_cover(); break;
     case 'r': s_cover = 0; break;                          /* the game is ready to be seen */
     case 'k':
         if (m->n && m->d[0] == '2') { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
@@ -1374,6 +1440,175 @@ static void room_status(void)
     }
 }
 
+/* The banner over the top of the game: player 1's name at the left, player 2's at the right, so whoever watches sees
+ * who plays which side. A click-through layered popup owned by the room's window, laid on the game's top strip (above
+ * the health bars), from when the game shows (the character select) until the match's result. */
+static HWND s_ban;
+static char s_ban_key[200];
+
+static LRESULT CALLBACK ban_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* A name plate in the game's own look (its health bar plates): a slanted bar, red for player 1 and blue for player 2
+ * fading to the game's purple, with diagonal stripes and a gold edge. lean: +1 leans right (/), -1 left (\). */
+static void plate(uint32_t *px, int w, int h, int x0, int x1, int y0, int y1, int lean, uint32_t c0, uint32_t c1)
+{
+    int j, i, ph = y1 - y0, st = ph / 3 > 2 ? ph / 3 : 2;
+    for (j = y0; j < y1; j++) {
+        int k = lean > 0 ? (y1 - 1 - j) / 2 : (j - y0) / 2, a = x0 + k, b = x1 - (ph / 2 - k);
+        if (j < 0 || j >= h) continue;
+        if (lean < 0) { a = x0 + (ph / 2 - k); b = x1 - k; }
+        for (i = a; i < b; i++) {
+            uint32_t r, g, bl, f;
+            int edge = j - y0 < 2 || y1 - 1 - j < 2 || i - a < 2 || b - 1 - i < 2;
+            if (i < 0 || i >= w) continue;
+            if (edge) { px[(size_t)j * w + i] = 0xFFD200; continue; }
+            f = (uint32_t)(255 * (lean > 0 ? i - a : b - 1 - i) / (b - a > 1 ? b - a : 1));
+            r = (((c0 >> 16) & 255) * (255 - f) + ((c1 >> 16) & 255) * f) / 255;
+            g = (((c0 >> 8) & 255) * (255 - f) + ((c1 >> 8) & 255) * f) / 255;
+            bl = ((c0 & 255) * (255 - f) + (c1 & 255) * f) / 255;
+            if (((i + lean * j) / st) % 3 == 0) { r = r * 5 / 4 > 255 ? 255 : r * 5 / 4; g = g * 5 / 4 > 255 ? 255 : g * 5 / 4; bl = bl * 5 / 4 > 255 ? 255 : bl * 5 / 4; }
+            if (j - y0 < ph / 2) { r = r + (255 - r) / 8; g = g + (255 - g) / 8; bl = bl + (255 - bl) / 8; }   /* a sheen on the top half */
+            px[(size_t)j * w + i] = r << 16 | g << 8 | bl;
+        }
+    }
+}
+
+static void banner_draw(int x, int y, int w, int h, const char *n1, const char *n2, uint32_t match)
+{
+    const uint32_t KEY = 0x010203;   /* not drawn on: see-through */
+    HDC sdc = GetDC(NULL), dc = CreateCompatibleDC(sdc);
+    BITMAPINFO bi;
+    void *bits = NULL;
+    uint32_t *px;
+    HBITMAP bm;
+    HGDIOBJ ob;
+    UiFonts f;
+    int i, ol = h / 16 > 1 ? h / 16 : 1, tag = h * 3 / 2, pw1, pw2, minw = w * 22 / 100, maxw = w * 40 / 100, top = h / 10, bot = h - h / 10;
+    SIZE sz;
+    RECT r;
+    char t[48];
+    (void)match;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bm || !bits) { if (bm) DeleteObject(bm); DeleteDC(dc); ReleaseDC(NULL, sdc); return; }
+    ob = SelectObject(dc, bm);
+    px = (uint32_t *)bits;
+    for (i = 0; i < w * h; i++) px[i] = KEY;
+    ui_fonts_make(&f, (float)h * 0.80f / 30.0f);
+    SelectObject(dc, f.art);
+    GetTextExtentPoint32A(dc, n1, (int)strlen(n1), &sz);
+    pw1 = sz.cx + tag + h * 2; if (pw1 < minw) pw1 = minw; if (pw1 > maxw) pw1 = maxw;
+    GetTextExtentPoint32A(dc, n2, (int)strlen(n2), &sz);
+    pw2 = sz.cx + tag + h * 2; if (pw2 < minw) pw2 = minw; if (pw2 > maxw) pw2 = maxw;
+    /* the plates, then the 1P / 2P tags on them */
+    plate(px, w, h, h / 3, h / 3 + pw1, top, bot, 1, 0xC8202E, 0x5A1E96);
+    plate(px, w, h, w - h / 3 - pw2, w - h / 3, top, bot, -1, 0x2A5AE6, 0x5A1E96);
+    plate(px, w, h, h / 3 + h / 4, h / 3 + h / 4 + tag, top + h / 8, bot - h / 8, 1, 0xE8303A, 0xB01020);
+    plate(px, w, h, w - h / 3 - h / 4 - tag, w - h / 3 - h / 4, top + h / 8, bot - h / 8, -1, 0x3C78FF, 0x1E46C8);
+    GdiFlush();
+    SetRect(&r, h / 3 + h / 4, 0, h / 3 + h / 4 + tag, h);
+    ui_comic_text(dc, f.key, RGB(255, 255, 255), &r, "1P", DT_CENTER, ol);
+    SetRect(&r, w - h / 3 - h / 4 - tag, 0, w - h / 3 - h / 4, h);
+    ui_comic_text(dc, f.key, RGB(255, 255, 255), &r, "2P", DT_CENTER, ol);
+    SetRect(&r, h / 3 + h / 4 + tag + h / 3, 0, h / 3 + pw1 - h / 2, h);
+    {   /* the names: the game's white letters, a dark edge (cut short if too long) */
+        char a[40], b[40];
+        snprintf(a, sizeof a, "%s", n1);
+        snprintf(b, sizeof b, "%s", n2);
+        SelectObject(dc, f.art);
+        while (strlen(a) > 3 && (GetTextExtentPoint32A(dc, a, (int)strlen(a), &sz), sz.cx > r.right - r.left)) { a[strlen(a) - 1] = 0; a[strlen(a) - 1] = '.'; }
+        ui_comic_text(dc, f.art, RGB(255, 255, 255), &r, a, DT_LEFT, ol);
+        SetRect(&r, w - h / 3 - pw2 + h / 2, 0, w - h / 3 - h / 4 - tag - h / 3, h);
+        SelectObject(dc, f.art);
+        while (strlen(b) > 3 && (GetTextExtentPoint32A(dc, b, (int)strlen(b), &sz), sz.cx > r.right - r.left)) { b[strlen(b) - 1] = 0; b[strlen(b) - 1] = '.'; }
+        ui_comic_text(dc, f.art, RGB(255, 255, 255), &r, b, DT_RIGHT, ol);
+    }
+    snprintf(t, sizeof t, "VS");   /* the game's VERSUS: gold, a red shadow */
+    SetRect(&r, w / 2 - h * 2, 0, w / 2 + h * 2, h);
+    ui_comic_text(dc, f.art, RGB(255, 214, 0), &r, t, DT_CENTER, ol);
+    ui_fonts_free(&f);
+    GdiFlush();
+    for (i = 0; i < w * h; i++) {   /* opaque where drawn, see-through elsewhere */
+        uint32_t c = px[i] & 0xFFFFFF;
+        px[i] = c == KEY ? 0 : 0xFF000000u | c;
+    }
+    {
+        POINT pt = { x, y }, src = { 0, 0 };
+        SIZE wsz = { w, h };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(s_ban, sdc, &pt, &wsz, dc, &src, 0, &bf, ULW_ALPHA);
+    }
+    SelectObject(dc, ob);
+    DeleteObject(bm);
+    DeleteDC(dc);
+    ReleaseDC(NULL, sdc);
+}
+
+static void banner_tick(void)
+{
+    static DWORD t;
+    char n1[40] = "", n2[40] = "", key[200];
+    uint32_t match = 0;
+    int show = 0, x, y, w, h;
+    RECT gr;
+    if (GetTickCount() - t < 100) return;
+    t = GetTickCount();
+    if (s_game_wnd && IsWindowVisible(s_frame) && !IsIconic(s_frame) && !(s_cover && GetTickCount() - s_cover_from < 0x80000000u)) {
+        EnterCriticalSection(&s_view_cs);
+        if (s_view.match_id && s_view.match_id == s_game_match && s_view.last_match != s_view.match_id && s_view.match_p[0] && s_view.match_p[1]) {
+            snprintf(n1, sizeof n1, "%s", mvc2_room_name_of(s_view.match_p[0]));
+            snprintf(n2, sizeof n2, "%s", mvc2_room_name_of(s_view.match_p[1]));
+            match = s_view.match_id;
+            show = 1;
+        }
+        LeaveCriticalSection(&s_view_cs);
+    }
+    if (show && !GetWindowRect(s_game_wnd, &gr)) show = 0;
+    {
+        static int was = -1;
+        if (show != was) {
+            logf_("banner %s (game %u, match %u, last %u, covered %d)", show ? "on" : "off", s_game_match, s_view.match_id, s_view.last_match,
+                  s_cover && GetTickCount() - s_cover_from < 0x80000000u);
+            was = show;
+        }
+    }
+    if (!show) {
+        if (s_ban && IsWindowVisible(s_ban)) ShowWindow(s_ban, SW_HIDE);
+        s_ban_key[0] = 0;
+        return;
+    }
+    x = gr.left; y = gr.top; w = gr.right - gr.left;
+    h = (gr.bottom - gr.top) * 48 / 1000;
+    if (h < 22) h = 22;
+    if (w < 200) return;
+    if (!s_ban) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = ban_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"Mvc2RoomBanner";
+        RegisterClassW(&wc);
+        s_ban = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"Mvc2RoomBanner", L"",
+                                WS_POPUP, x, y, w, h, s_frame, NULL, wc.hInstance, NULL);
+        if (!s_ban) return;
+    }
+    snprintf(key, sizeof key, "%s|%s|%u|%d|%d|%d|%d", n1, n2, match, x, y, w, h);
+    if (strcmp(key, s_ban_key)) {
+        snprintf(s_ban_key, sizeof s_ban_key, "%s", key);
+        banner_draw(x, y, w, h, n1, n2, match);
+    }
+    if (!IsWindowVisible(s_ban)) ShowWindow(s_ban, SW_SHOWNOACTIVATE);
+}
+
 static void lobby_tick(void)
 {
     extern int mvc2_panel_pad(uint32_t b, int playing);
@@ -1381,6 +1616,11 @@ static void lobby_tick(void)
     char idle[700];
     int t;
     lobby_drain();
+    banner_tick();
+    if (s_game_in) {   /* the game: silent while covered */
+        int cov = s_cover && GetTickCount() - s_cover_from < 0x80000000u;
+        if (cov != s_mute_sent) { uint8_t b = (uint8_t)cov; lobby_to_game('u', &b, 1); s_mute_sent = cov; }
+    }
     if (s_game && WaitForSingleObject(s_game, 0) == WAIT_OBJECT_0) {     /* the game ended */
         DWORD code = 1;
         GetExitCodeProcess(s_game, &code);
@@ -1401,7 +1641,7 @@ static void lobby_tick(void)
         else if (code == 0) { logf_("the game was closed: leaving the room"); lobby_close(); return; }
         else { logf_("the game ended (code 0x%08lX): starting it again", code); idle_extra(idle, sizeof idle); start_game(idle); }
     }
-    if (s_game && s_fallback[0] && !s_next_set && GetTickCount() - s_fallback_t > 12000) {
+    if (s_game && s_fallback[0] && !s_next_set && GetTickCount() - s_fallback_t > 25000) {
         logf_("the game did not end for the next match: ending it");
         TerminateProcess(s_game, 1);
         s_fallback_t = GetTickCount();
