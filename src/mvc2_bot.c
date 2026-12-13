@@ -439,6 +439,15 @@ static int s_difficulty = -1;
 #define MVC2_NSTAGE 17
 static int s_stage = -1;
 void mvc2_stage_set(int st) { s_stage = st >= 0 && st < MVC2_NSTAGE ? st : -1; }
+static void stage_env(void)                           /* MVC2_STAGE=<0-16> (tests): the room's --stage wins */
+{
+    static int done;
+    const char *e;
+    if (done) return;
+    done = 1;
+    if ((e = getenv("MVC2_STAGE")) != NULL && s_stage < 0) mvc2_stage_set(atoi(e));
+}
+int mvc2_stage_get(void) { stage_env(); return s_stage; }   /* the netplay handshake settles the stage with it */
 
 /* The music track (MVC2_GAME_MODE) is 0 on the menus and the character select, but some stages keep 0 (or loading's
  * 42) through the fight too: so a fight, whatever the track, reads as MODE_FIGHT. */
@@ -453,8 +462,7 @@ void mvc2_bot_team_hook(void)
     int sd, m, want;
     uint32_t mode = game_mode();
     {
-        static int env = -2;
-        if (env == -2) { const char *e = getenv("MVC2_STAGE"); env = e ? atoi(e) : -1; if (env >= 0 && s_stage < 0) mvc2_stage_set(env); }
+        stage_env();
         if (getenv("MVC2_STAGEDBG")) {                    /* TEST: the game's mode and stage when they change */
             static uint32_t lm = ~0u; static int ls = -1;
             static int lf = -1;

@@ -625,10 +625,25 @@ typedef struct {
 } Pkt;
 
 #define FLAG_UNLOCKS 1u                      /* "Unlock everything" (mvc2_unlocks.c) */
+#define FLAG_MUST    0xFFu                   /* the settings that must be the same, or the host refuses */
+/* Bits 8-15: the match's stage + 1 (0: none), the room's --stage (mvc2_bot.c holds it). The two games settle on one:
+ * the host's, or the joiner's when the host has none. A game started without the stage (it happened once, on a room
+ * that rejoined while a match was on) then still fights where the other does, instead of a desync from the start. */
 static uint32_t game_flags(void)
 {
     extern int mvc2_unlocks_active(void);
-    return mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u;
+    extern int mvc2_stage_get(void);
+    int st = mvc2_stage_get();
+    return (mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u) | ((uint32_t)(st >= 0 && st < 255 ? st + 1 : 0) << 8);
+}
+static void stage_take(uint32_t flags, int always)   /* the peer's stage, if it has one (and this game has none) */
+{
+    extern int mvc2_stage_get(void);
+    extern void mvc2_stage_set(int st);
+    int theirs = (int)((flags >> 8) & 0xFFu) - 1, mine = mvc2_stage_get();
+    if (theirs < 0 || theirs == mine || (!always && mine >= 0)) return;
+    logf_("the stage: %d, the other game's (this game had %d)", theirs, mine);
+    mvc2_stage_set(theirs);
 }
 
 /* Which build this is: from the exe's own header (link time, image size, checksum), which a copy to another PC keeps.
@@ -864,15 +879,16 @@ static void net_poll(void)
                 if (!told++) { logf_("peer has a different build of the game: refused"); note("Netplay: the other player has a different version of the game"); }
                 continue;
             }
-            if (k.flags != game_flags()) {
+            if ((k.flags & FLAG_MUST) != (game_flags() & FLAG_MUST)) {
                 static int told;
                 if (!told++) {
-                    logf_("peer has other game settings (flags %X here, %X there): refused", game_flags(), k.flags);
+                    logf_("peer has other game settings (flags %X here, %X there): refused", game_flags() & FLAG_MUST, k.flags & FLAG_MUST);
                     note("Netplay: \"Unlock everything\" must be the same on both PCs");
                 }
                 continue;
             }
             s_peer = from; s_have_peer = 1;
+            stage_take(k.flags, 0);                       /* before the welcome, which carries the stage settled on */
             if (!s_connected) { logf_("peer %s joined", inet_ntoa(from.sin_addr)); note("Netplay: player 1, connected (input delay %d)", s_delay); }
             s_connected = 1;
             net_send(P_WELCOME);
@@ -896,6 +912,7 @@ static void net_poll(void)
                 }
                 memcpy(s_tmpl, k.tmpl, 4);
                 s_have_tmpl = 1;
+                stage_take(k.flags, 1);                   /* the host's stage wins */
             }
             s_connected = 1;
             continue;
