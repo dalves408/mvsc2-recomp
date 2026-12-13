@@ -948,8 +948,10 @@ static void on_hello(Client *c, const char *text)
         refuse(c, t);
         return;
     }
-    n = room_count();
-    if (!S.build[0] && n == 0) snprintf(g_room_build, sizeof g_room_build, "%.79s", v);   /* an empty room takes the first build */
+    /* A room with nobody connected takes the first build: places held for players whose game is restarting do not count,
+       so everyone updating at once gets back in (their old build's places then lapse). */
+    for (n = 0, i = 0; i < MAX_CONN; i++) if (g_c[i].used && g_c[i].num && !g_c[i].closing && !g_c[i].away) n++;
+    if (!S.build[0] && n == 0) snprintf(g_room_build, sizeof g_room_build, "%.79s", v);
     if (S.build[0]) snprintf(g_room_build, sizeof g_room_build, "%s", S.build);
     if (strcmp(v, g_room_build)) { refuse(c, "your game is a different build from the room's (everyone needs the same version)"); return; }
     if (kv_get(text, "resume", tok, sizeof tok) && tok[0]) {   /* its game restarted (a match) or reconnected: its place back */

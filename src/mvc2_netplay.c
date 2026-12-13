@@ -16,7 +16,8 @@
  *
  * Players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback on the command line (net_args);
  * config.exe's Netplay page and the game's F1 menu start the game with them. The input delay's default is settings.ini
- * [netplay] delay (2); the F1 menu changes it during a session too (mvc2_net_set_delay).
+ * [netplay] delay: auto (the default, from the ping: auto_delay_tick) or frames; the F1 menu changes it during a session
+ * too (mvc2_net_set_delay, mvc2_net_set_delay_auto).
  * Modes, from the environment (MVC2_NET_*), all off by default:
  *   MVC2_NET_RECORD=<file>    inputs of pads 1 and 2 by frame, plus a state hash per frame
  *   MVC2_NET_PLAY=<file>      play those inputs back and compare the hashes: the determinism test
@@ -76,6 +77,7 @@ typedef struct { uint32_t lo, hi; } Range;
 
 static int      s_mode;
 static int      s_delay = 2, s_maxrb = 7, s_turbo, s_synctest_n;
+static int      s_delay_auto = 1;           /* the input delay follows the ping (auto_delay_tick); a set delay turns it off */
 static uint32_t s_frame;                     /* next frame to run */
 static uint32_t s_run_frame;                 /* the frame being run (the pad entries carry it) */
 static __declspec(thread) int s_fast;        /* main thread is re-simulating: no vblank waits */
@@ -701,8 +703,40 @@ void mvc2_net_set_delay(int d)
 {
     if (d < 0) d = 0;
     if (d > 8) d = 8;
-    if (d != s_delay) logf_("input delay %d -> %d (F1 menu) at frame %u", s_delay, d, s_frame);
+    if (d != s_delay || s_delay_auto) logf_("input delay %d -> %d (F1 menu) at frame %u", s_delay, d, s_frame);
     s_delay = d;
+    s_delay_auto = 0;
+}
+int  mvc2_net_delay_is_auto(void) { return s_delay_auto; }
+int  mvc2_net_ping(void) { return (int)s_rtt; }
+void mvc2_net_set_delay_auto(void)
+{
+    if (!s_delay_auto) logf_("input delay: auto, from the ping (F1 menu) at frame %u", s_frame);
+    s_delay_auto = 1;
+}
+
+/* The delay the ping asks for: the one-way trip in frames, rounded (17 ms a frame), 1 to 8. A LAN gets 1, 100 ms of
+ * ping 3, 200 ms 6. */
+static int auto_delay_for(uint32_t rtt)
+{
+    int d = (int)((rtt / 2 + 8) / 17);
+    return d < 1 ? 1 : d > 8 ? 8 : d;
+}
+
+/* Auto delay, every 2 s of a session: a step toward what the ping asks for once it has asked twice in a row, so one
+ * slow packet does not move it. Each PC may change its own delay at any frame (mvc2_net_local_input). */
+static void auto_delay_tick(void)
+{
+    static int want_n, want_last;
+    int want;
+    if (!s_delay_auto || !s_rtt) return;
+    want = auto_delay_for(s_rtt);
+    if (want == s_delay) { want_n = 0; return; }
+    if (want != want_last) { want_last = want; want_n = 0; }
+    if (++want_n < 2) return;
+    want_n = 0;
+    logf_("input delay %d -> %d (auto, ping %u ms) at frame %u", s_delay, s_delay + (want > s_delay ? 1 : -1), s_rtt, s_frame);
+    s_delay += want > s_delay ? 1 : -1;
 }
 
 /* ---- getting connected through a lobby room (mvc2_room.c; the server: lobby/mvc2_lobby.c, "UDP") ------------------
@@ -1155,7 +1189,8 @@ static void net_frame(void)
         static DWORD last_note;
         if (GetTickCount() - last_note > 2000 && !s_desync) {
             last_note = GetTickCount();
-            note("Netplay: player %d, ping %u ms, delay %d", s_local_p + 1, s_rtt, net_delay_now());
+            auto_delay_tick();
+            note("Netplay: player %d, ping %u ms, delay %d%s", s_local_p + 1, s_rtt, net_delay_now(), s_delay_auto ? " (auto)" : "");
         }
     }
     s_capture = 1;
@@ -1653,12 +1688,15 @@ void mvc2_net_init(void)
     char path[MAX_PATH];
     extern const char *mvc2_data_dir(void);
     net_args();
-    {   /* the player's choice in config.exe or the F1 menu, [netplay] delay; --delay wins */
-        char ini[MAX_PATH];
+    {   /* the player's choice in config.exe or the F1 menu, [netplay] delay: frames, or auto (the default: from the
+           ping, starting at 2); --delay wins */
+        char ini[MAX_PATH], d[16];
         snprintf(ini, sizeof ini, "%s\\settings.ini", mvc2_data_dir());
-        s_delay = (int)GetPrivateProfileIntA("netplay", "delay", 2, ini);
+        GetPrivateProfileStringA("netplay", "delay", "auto", d, sizeof d, ini);
+        s_delay_auto = !(d[0] >= '0' && d[0] <= '9');
+        s_delay = s_delay_auto ? 2 : atoi(d);
     }
-    if ((v = getenv("MVC2_NET_DELAY")) != NULL) s_delay = atoi(v);
+    if ((v = getenv("MVC2_NET_DELAY")) != NULL) { s_delay = atoi(v); s_delay_auto = 0; }
     if ((v = getenv("MVC2_NET_MAXRB")) != NULL) s_maxrb = atoi(v);
     if (s_delay < 0) s_delay = 0;
     if (s_delay > 10) s_delay = 10;
@@ -1766,5 +1804,5 @@ void mvc2_net_init(void)
     else {
         state_init();                          /* the record/play hash covers the same ranges */
     }
-    logf_("mode %d, delay %d, rollback window %d%s", s_mode, s_delay, s_maxrb, s_turbo ? ", turbo" : "");
+    logf_("mode %d, delay %d%s, rollback window %d%s", s_mode, s_delay, s_delay_auto ? " (auto)" : "", s_maxrb, s_turbo ? ", turbo" : "");
 }

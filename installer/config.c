@@ -12,7 +12,7 @@
  * mvc2_texture_download.exe --install beside this program).
  * Extras tab: Unlock everything ([game] unlock_all; the game applies it when it starts, src/mvc2_unlocks.c) and
  * Strong rumble ([input] rumble_strong, default on, src/mvc2_vibrate.c).
- * Netplay tab: the host's address, the UDP port and the input delay ([netplay] address, port, delay), and buttons that
+ * Netplay tab: the host's address, the UDP port and the input delay ([netplay] address, port, delay: auto or frames), and buttons that
  * start the game as host or joined (mvc2_recomp.exe --host <port> / --join <address>:<port>, src/mvc2_netplay.c). The
  * game's F1 menu can restart into a session with the same settings.
  * Room tab: a lobby room's address and the name to show there ([lobby] server, name), and a button that starts the
@@ -130,7 +130,7 @@ static int s_tex_on = 1, s_tex_installed;
 static int s_unlock_on;
 static int s_rumble_on = 1;
 static char s_net_addr[64], s_net_port[8] = "7000";
-static int s_net_delay = 2;
+static int s_net_delay;                  /* 0 auto (from the ping), else frames + 1 */
 static RECT s_net_r[3];                       /* Netplay page: Host, Join; Room page: Join the room */
 static char s_room_addr[128], s_room_name[24];
 static int s_hover_net = -1;
@@ -288,8 +288,11 @@ static void load_netplay(void)
     GetPrivateProfileStringA("netplay", "address", "", s_net_addr, sizeof s_net_addr, path);
     port = (int)GetPrivateProfileIntA("netplay", "port", 7000, path);
     snprintf(s_net_port, sizeof s_net_port, "%d", port > 0 && port < 65536 ? port : 7000);
-    s_net_delay = (int)GetPrivateProfileIntA("netplay", "delay", 2, path);
-    if (s_net_delay < 0 || s_net_delay > 8) s_net_delay = 2;
+    {   /* [netplay] delay: auto (the default) or 0-8 frames */
+        char d[16];
+        GetPrivateProfileStringA("netplay", "delay", "auto", d, sizeof d, path);
+        s_net_delay = d[0] >= '0' && d[0] <= '9' && atoi(d) <= 8 ? atoi(d) + 1 : 0;
+    }
 }
 
 static void load_room(void)
@@ -318,7 +321,7 @@ static int save_netplay(void)
     ok = WritePrivateProfileStringA("netplay", "address", s_net_addr, path);
     snprintf(val, sizeof val, "%d", net_port() ? net_port() : 7000);
     ok &= WritePrivateProfileStringA("netplay", "port", val, path);
-    snprintf(val, sizeof val, "%d", s_net_delay);
+    if (s_net_delay) snprintf(val, sizeof val, "%d", s_net_delay - 1); else snprintf(val, sizeof val, "auto");
     ok &= WritePrivateProfileStringA("netplay", "delay", val, path);
     return ok;
 }
@@ -451,7 +454,7 @@ static int px(int v) { return (int)(v * s_scale + 0.5f); }
 enum { X_UNLOCK, X_RUMBLE };
 enum { N_ADDR, N_PORT, N_DELAY };
 enum { R_ADDR, R_NAME };
-static const char *const T_DELAY[] = { "None", "1 frame (17 ms)", "2 frames (33 ms)", "3 frames (50 ms)", "4 frames (67 ms)",
+static const char *const T_DELAY[] = { "Auto (from ping)", "None", "1 frame (17 ms)", "2 frames (33 ms)", "3 frames (50 ms)", "4 frames (67 ms)",
                                        "5 frames (83 ms)", "6 frames (100 ms)", "7 frames (117 ms)", "8 frames (133 ms)" };
 
 static int row_count(int page)
@@ -512,7 +515,7 @@ static void row_step(int page, int row, int dir)
         break;
     case PAGE_NETPLAY:
         if (row != N_DELAY) return;               /* the address and port are typed */
-        s_net_delay = (s_net_delay + dir + 9) % 9;
+        s_net_delay = (s_net_delay + dir + 10) % 10;
         status("Changed. Click Save to keep it; Host and Join save it too.");
         break;
     default:
@@ -619,8 +622,8 @@ static void do_reset(void)
         status("Unlock everything off, Strong rumble on. Click Save to keep it.");
     } else if (s_page == PAGE_NETPLAY) {
         snprintf(s_net_port, sizeof s_net_port, "7000");
-        s_net_delay = 2;
-        status("UDP port 7000, input delay 2 frames. Click Save to keep it.");
+        s_net_delay = 0;
+        status("UDP port 7000, input delay auto. Click Save to keep it.");
     } else if (s_page == PAGE_ROOM) {
         status("The room's address and your name have no defaults: type them.");
         refresh();
