@@ -648,6 +648,74 @@ static int assist_choose(int sd, int m)
     fprintf(stderr, "[BOT] assist for %s: %s (%s; %d fights with %s on the team)\n", mvc2_char_name(c), NAME[best], why, n, mvc2_char_name(c));
     return best;
 }
+/* ---- rotation: the characters it played lately -----------------------------------------------------------------
+ * Each bot keeps the teams of its last ROT_KEEP fights (bot_picks.txt beside its assist record, newest last), so its
+ * line-up turns over: a character on the team in ROT_MAX of the last ROT_WINDOW fights rests (is not picked) until it
+ * has sat some out; each fight among the last 10 costs it 3 points, and one it has not played for a while gains half a
+ * point a fight since, 8 at most. The strong characters still come up most, with the others in between.
+ * MVC2_BOT_ROTATE=0 turns it off. */
+#define ROT_KEEP   20
+#define ROT_WINDOW 5
+#define ROT_MAX    3
+static int s_rot[ROT_KEEP][3], s_rot_n, s_rot_loaded;
+static char s_rot_path[MAX_PATH];
+static void assist_load(void);
+static int rot_on(void) { const char *v = getenv("MVC2_BOT_ROTATE"); return !(v && v[0] == '0'); }
+static void rot_load(void)
+{
+    FILE *f; char line[64], *e; int a, b, c;
+    if (s_rot_loaded) return;
+    s_rot_loaded = 1;
+    assist_load();                                                     /* its path: the folder of the assist record */
+    snprintf(s_rot_path, sizeof s_rot_path, "%s", s_as_path);
+    e = strrchr(s_rot_path, '\\');
+    if (!e) e = strrchr(s_rot_path, '/');
+    snprintf(e ? e + 1 : s_rot_path, sizeof s_rot_path - (size_t)(e ? e + 1 - s_rot_path : 0), "bot_picks.txt");
+    if ((f = fopen(s_rot_path, "r")) == NULL) return;
+    while (fgets(line, sizeof line, f))
+        if (line[0] != '#' && sscanf(line, "%x %x %x", &a, &b, &c) == 3) {
+            if (s_rot_n == ROT_KEEP) { memmove(s_rot[0], s_rot[1], sizeof s_rot[0] * (ROT_KEEP - 1)); s_rot_n--; }
+            s_rot[s_rot_n][0] = a & 63; s_rot[s_rot_n][1] = b & 63; s_rot[s_rot_n][2] = c & 63; s_rot_n++;
+        }
+    fclose(f);
+}
+static void rot_add(const int *team)
+{
+    char tmp[MAX_PATH + 8]; FILE *f; int i;
+    rot_load();
+    if (s_rot_n == ROT_KEEP) { memmove(s_rot[0], s_rot[1], sizeof s_rot[0] * (ROT_KEEP - 1)); s_rot_n--; }
+    for (i = 0; i < 3; i++) s_rot[s_rot_n][i] = team[i] & 63;
+    s_rot_n++;
+    snprintf(tmp, sizeof tmp, "%s.new", s_rot_path);
+    if ((f = fopen(tmp, "w")) == NULL) return;
+    fprintf(f, "# the bot's teams, its last %d fights, newest last (characters in hex)\n", ROT_KEEP);
+    for (i = 0; i < s_rot_n; i++) fprintf(f, "%02X %02X %02X\n", s_rot[i][0], s_rot[i][1], s_rot[i][2]);
+    fclose(f);
+    MoveFileExA(tmp, s_rot_path, MOVEFILE_REPLACE_EXISTING);
+}
+static int rot_in(int k, int c) { return s_rot[k][0] == c || s_rot[k][1] == c || s_rot[k][2] == c; }
+/* How many of the last n fights c played in. */
+static int rot_count(int c, int n)
+{
+    int k, u = 0;
+    for (k = s_rot_n - 1; k >= 0 && k >= s_rot_n - n; k--) u += rot_in(k, c);
+    return u;
+}
+/* c rests: not picked. */
+static int rot_rests(int c) { return rot_on() && rot_count(c, ROT_WINDOW) >= ROT_MAX; }
+/* Points for c: played lately costs, not played for a while gains. why: what it says, if anything. */
+static int rot_points(int c, char *why, size_t wn)
+{
+    int k, since = ROT_KEEP, used;
+    why[0] = 0;
+    if (!rot_on() || !s_rot_n) return 0;
+    for (k = s_rot_n - 1; k >= 0; k--) if (rot_in(k, c)) { since = s_rot_n - 1 - k; break; }
+    used = rot_count(c, 10);
+    if (used) snprintf(why, wn, "played %d of the last 10", used);
+    else if (since >= 4) snprintf(why, wn, "not played for %s%d fights", since >= ROT_KEEP ? "over " : "", since >= ROT_KEEP ? ROT_KEEP : since);
+    return (since < 16 ? since : 16) / 2 - 3 * used;
+}
+
 /* Every frame on this side: the fight's result, once, into the record. */
 static void assist_learn(int sd)
 {
@@ -668,6 +736,7 @@ static void assist_learn(int sd)
         if (!s_as_fight) {                                             /* a fight starts: whom and with what */
             s_as_fight = 1; s_as_done = 0; s_as_seen[0] = s_as_seen[1] = 0; s_as_side = sd;
             for (m = 0; m < 3; m++) { s_as_char[m] = member(sd, m)[1]; s_as_typ[m] = member(sd, m)[F_ASSIST]; }
+            rot_add(s_as_char);                                        /* the rotation: this team played */
         }
         s_as_fight = 2;
         for (p = 0; p < 2; p++) if (hp[p] > 0) s_as_seen[p] = 1;
@@ -730,16 +799,26 @@ static int pick_choose(int sd, int m)
         if (GP(SEL_PICKS + (uint32_t)sd)[0] >> i & 1) mine[nm++] = member(sd, i)[1];
         if (GP(SEL_PICKS + (uint32_t)(1 - sd))[0] >> i & 1) theirs[nt++] = member(1 - sd, i)[1];
     }
+    rot_load();
     for (c = 0; c < 64; c++) {
-        int s, dup = 0;
+        int s, dup = 0, rp;
+        char rw[48];
         if (!team_known(c) || grid_cell(c) < 0) continue;
         for (i = 0; i < nm; i++) if (mine[i] == c) dup = 1;
-        if (dup) continue;
+        if (dup || rot_rests(c)) continue;                       /* on the team too often lately: it rests */
         s = pick_score(c, m, mine, nm, theirs, nt, why, sizeof why);
-        if (s > bs) { bs = s; best = c; snprintf(bwhy, sizeof bwhy, "%s", why); }
+        rp = rot_points(c, rw, sizeof rw);
+        s += rp * 8;
+        if (s > bs) {
+            bs = s; best = c;
+            snprintf(bwhy, sizeof bwhy, "%s%s%s", why, rw[0] ? "; " : "", rw);
+        }
     }
     if (best >= 0) {
-        char seen[64] = "";
+        char seen[64] = "", rest[200] = "";
+        for (c = 0; c < 64; c++)
+            if (team_known(c) && rot_rests(c)) { size_t l = strlen(rest); snprintf(rest + l, sizeof rest - l, "%s%s", l ? ", " : "", mvc2_char_name(c)); }
+        if (m == 0 && rest[0]) fprintf(stderr, "[BOT] resting (on the team in %d of the last %d fights): %s\n", ROT_MAX, ROT_WINDOW, rest);
         for (i = 0; i < nt; i++) { size_t l = strlen(seen); snprintf(seen + l, sizeof seen - l, "%s%s", i ? ", " : "", mvc2_char_name(theirs[i])); }
         fprintf(stderr, "[BOT] pick %d: %s (%s)%s%s\n", m + 1, mvc2_char_name(best), bwhy, nt ? "; they have " : "", seen);
     }
