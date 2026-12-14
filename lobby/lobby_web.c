@@ -4,7 +4,7 @@
  * A small HTTP/1.1 server on its own port (web_port, default 7401): the page (webui.html, built in), a JSON API and a
  * Server-Sent Events stream that pushes the room to the page whenever it changes.
  *
- * - Network access: only from the networks the operator chose (web_access: local, lan, tailscale, lan+tailscale; the
+ * - Network access: only from the networks the operator chose (web_access: local, lan, vpn, lan+vpn; "tailscale" is vpn; the
  *   server's own PC always). A visitor from anywhere else is disconnected before any page or login.
  * - Accounts (accounts.txt): the operator and moderators, passwords as PBKDF2-HMAC-SHA-256 with a random salt. On first
  *   run an account "operator" is made with MVC2_LOBBY_ADMIN_PASSWORD, or a random password printed in the log.
@@ -53,32 +53,32 @@ static double g_out_kbs;
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* who may connect */
 
-enum { NET_LOCAL = 1, NET_LAN = 2, NET_TAILSCALE = 4 };
+enum { NET_LOCAL = 1, NET_LAN = 2, NET_VPN = 4 };
 
-static int net_class(const char *ip)
+/* ip: who connected; here: the address of this machine it came in on. A VPN's range counts only when both are in it. */
+static int net_class(const char *ip, const char *here)
 {
     uint8_t a[16];
+    int v = vpn_range(ip);
+    if (v != VPN_NONE) return v == vpn_range(here) ? NET_VPN : 0;
     if (inet_pton(AF_INET, ip, a) == 1) {
         if (a[0] == 127) return NET_LOCAL;
         if (a[0] == 10 || (a[0] == 172 && (a[1] & 0xF0) == 16) || (a[0] == 192 && a[1] == 168) || (a[0] == 169 && a[1] == 254)) return NET_LAN;
-        if (a[0] == 100 && (a[1] & 0xC0) == 64) return NET_TAILSCALE;      /* 100.64.0.0/10 */
         return 0;
     }
     if (inet_pton(AF_INET6, ip, a) == 1) {
         static const uint8_t lo[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
-        static const uint8_t ts[6] = { 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0 };
         if (!memcmp(a, lo, 16)) return NET_LOCAL;
-        if (!memcmp(a, ts, 6)) return NET_TAILSCALE;                         /* fd7a:115c:a1e0::/48 */
         if ((a[0] & 0xFE) == 0xFC || (a[0] == 0xFE && (a[1] & 0xC0) == 0x80)) return NET_LAN;   /* fc00::/7, fe80::/10 */
     }
     return 0;
 }
 
-static int web_allowed(const char *ip)
+static int web_allowed(const char *ip, const char *here)
 {
-    int allow = NET_LOCAL, c = net_class(ip);
+    int allow = NET_LOCAL, c = net_class(ip, here);
     if (strstr(S.web_access, "lan")) allow |= NET_LAN;
-    if (strstr(S.web_access, "tailscale")) allow |= NET_TAILSCALE;
+    if (strstr(S.web_access, "tailscale") || strstr(S.web_access, "vpn")) allow |= NET_VPN;
     return (c & allow) != 0;
 }
 
@@ -722,11 +722,14 @@ static void web_accept(void)
         struct sockaddr_storage ss;
         socklen_t sl = sizeof ss;
         sock_t s = accept(g_wls, (struct sockaddr *)&ss, &sl);
-        char ip[64];
+        struct sockaddr_storage ls_;
+        socklen_t ll = sizeof ls_;
+        char ip[64], here[64] = "";
         int i;
         if (s == SOCK_BAD) return;
         addr_text(&ss, ip, sizeof ip);
-        if (!web_allowed(ip)) { sock_close(s); continue; }      /* not from an allowed network: nothing at all */
+        if (!getsockname(s, (struct sockaddr *)&ls_, &ll)) addr_text(&ls_, here, sizeof here);
+        if (!web_allowed(ip, here)) { sock_close(s); continue; }      /* not from an allowed network: nothing at all */
         for (i = 0; i < WEB_MAX && g_w[i].used; i++) ;
         if (i == WEB_MAX) { sock_close(s); continue; }
         set_nonblock(s);
@@ -819,6 +822,14 @@ static void web_cpu(void)
     bytes_last = g_bytes_out;
 }
 
+/* Someone has the web UI open (or a request is under way). */
+static int web_any(void)
+{
+    int i;
+    for (i = 0; i < WEB_MAX; i++) if (g_w[i].used) return 1;
+    return 0;
+}
+
 static void web_tick(void)
 {
     static uint64_t t_push, t_cpu;
@@ -869,7 +880,7 @@ static void web_init(void)
     g_wls = listen_on(S.web_port);
     if (g_wls == SOCK_BAD) logf_("web UI: can't listen on port %d (in use?)", S.web_port);
     else logf_("web UI on port %d, reachable from: this PC%s%s", S.web_port, strstr(S.web_access, "lan") ? ", the local network" : "",
-               strstr(S.web_access, "tailscale") ? ", Tailscale" : "");
+               strstr(S.web_access, "tailscale") || strstr(S.web_access, "vpn") ? ", VPNs (Tailscale, NetBird, Hamachi, Radmin)" : "");
 }
 
 /* Adds the web UI's sockets to the poll set; map: -2 the web listener, -100-i web connection i. */

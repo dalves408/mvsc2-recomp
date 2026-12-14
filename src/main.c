@@ -457,6 +457,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    {   /* --open-firewall / --close-firewall (Setup, the F1 menu's button): the rules, then out (mvc2_firewall.c) */
+        extern int mvc2_firewall_cmd(void);
+        int fw = mvc2_firewall_cmd();
+        if (fw >= 0) return fw;
+    }
+
     /* Debug flavour only (cmake -DMVC2_DEBUGKIT=ON): before anything prints, stdout/stderr go to the xrdbg session log
      * and crash/hang/mark capture is armed. Empty in a normal build. */
     MVC2_DEBUG_INIT();

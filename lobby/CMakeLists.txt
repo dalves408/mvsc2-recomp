@@ -14,7 +14,7 @@ add_custom_command(OUTPUT ${WEBUI_H}
 add_executable(mvc2_lobby mvc2_lobby.c ${WEBUI_H})
 target_include_directories(mvc2_lobby PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WIN32)
-    target_link_libraries(mvc2_lobby PRIVATE ws2_32 bcrypt advapi32)
+    target_link_libraries(mvc2_lobby PRIVATE ws2_32 bcrypt advapi32 iphlpapi)
     if(MSVC)
         # the C runtime linked in, so the server runs on a PC without the Visual C++ redistributable
         set_property(TARGET mvc2_lobby PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

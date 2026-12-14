@@ -5,9 +5,9 @@
  *   - this PC (127.0.0.1);
  *   - each network adapter's broadcast address, and on a network of up to 1024 addresses (a home LAN, ZeroTier's
  *     usual /24) every address on it, since a broadcast does not reach every server;
- *   - on a bigger one (a VPN: Tailscale's 100.64.0.0/10, Hamachi, Radmin) the PCs this one already knows there (the
- *     neighbour table), and Tailscale's own list of the PCs in the tailnet (tailscale status --json), when Tailscale
- *     is installed.
+ *   - on a bigger one (a VPN: Tailscale's and NetBird's 100.64.0.0/10, Hamachi's 25/8, Radmin's 26/8) the PCs this one
+ *     already knows there (the neighbour table), and the lists of Tailscale (tailscale status --json) and NetBird
+ *     (netbird status --json) when installed. ZeroTier, Hamachi, Radmin and SoftEther also pass the broadcasts.
  * A server heard on several of this PC's networks is listed once (its reply's id=), at the address others can use
  * too. Twice, 700 ms apart, then it listens until 2.2 s have passed. One search at a time, on its own thread.
  */
@@ -44,8 +44,8 @@ static void add_target(uint32_t ip)
     if (s_ntargets < TARGET_MAX) s_targets[s_ntargets++] = ip;
 }
 
-/* Tailscale's PCs: the first IPv4 address of each "TailscaleIPs" list in `tailscale status --json`. */
-static void tailscale_peers(void)
+/* A VPN's own command line tool (in Program Files) run with args: its output, or NULL (free it). */
+static char *vpn_cli(const char *rel, const char *args)
 {
     char exe[MAX_PATH], cmd[MAX_PATH + 40];
     const char *pf = getenv("ProgramFiles");
@@ -56,16 +56,16 @@ static void tailscale_peers(void)
     char *buf;
     size_t n = 0, cap = 1 << 20;
     DWORD t0 = GetTickCount(), got;
-    snprintf(exe, sizeof exe, "%s\\Tailscale\\tailscale.exe", pf ? pf : "C:\\Program Files");
-    if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) return;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return;
+    snprintf(exe, sizeof exe, "%s\\%s", pf ? pf : "C:\\Program Files", rel);
+    if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) return NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return NULL;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = wr; si.hStdError = NULL; si.hStdInput = NULL;
-    snprintf(cmd, sizeof cmd, "\"%s\" status --json", exe);
-    if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { CloseHandle(rd); CloseHandle(wr); return; }
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, args);
+    if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) { CloseHandle(rd); CloseHandle(wr); return NULL; }
     CloseHandle(wr);
     buf = (char *)malloc(cap + 1);
     while (buf && GetTickCount() - t0 < 3000) {
@@ -78,9 +78,30 @@ static void tailscale_peers(void)
     }
     TerminateProcess(pi.hProcess, 0);                  /* finished by now, or stuck */
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
-    if (!buf) return;
-    buf[n] = 0;
-    {
+    if (buf) buf[n] = 0;
+    return buf;
+}
+
+/* "a.b.c.d" (maybe "/nn" after it) at s, just after a quote: as a target. */
+static int add_quoted_ip(const char *s)
+{
+    unsigned a, b, c, d;
+    char tail;
+    if (sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 5 && (tail == '"' || tail == '/') && a < 256 && b < 256 && c < 256 && d < 256) {
+        add_target(htonl((a << 24) | (b << 16) | (c << 8) | d));
+        return 1;
+    }
+    return 0;
+}
+
+/* The VPNs that pass no broadcasts and whose networks are too big to ask every address: the PCs their tools list.
+ * Tailscale: the IPv4 address of each "TailscaleIPs" list in `tailscale status --json`; NetBird: each "netbirdIp" in
+ * `netbird status --json`. (ZeroTier, Hamachi, Radmin and SoftEther pass broadcasts, and small networks are asked
+ * address by address.) */
+static void vpn_peers(void)
+{
+    char *buf = vpn_cli("Tailscale\\tailscale.exe", "status --json");
+    if (buf) {
         const char *p = buf;
         int k = 0;
         while ((p = strstr(p, "\"TailscaleIPs\"")) != NULL) {
@@ -90,22 +111,27 @@ static void tailscale_peers(void)
             if (!q || !e || q > e) continue;
             while (q < e) {                            /* the list's IPv4 address (the other is IPv6) */
                 const char *s = strchr(q, '"');
-                unsigned a, b, c, d;
-                char tail;
                 if (!s || s > e) break;
-                if (sscanf(s + 1, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 5 && tail == '"' && a < 256 && b < 256 && c < 256 && d < 256) {
-                    add_target(htonl((a << 24) | (b << 16) | (c << 8) | d));
-                    k++;
-                    break;
-                }
+                if (add_quoted_ip(s + 1)) { k++; break; }
                 q = strchr(s + 1, '"');
                 if (!q) break;
                 q++;
             }
         }
         fprintf(stderr, "[FIND] Tailscale lists %d PCs\n", k);
+        free(buf);
     }
-    free(buf);
+    if ((buf = vpn_cli("Netbird\\netbird.exe", "status --json")) != NULL) {
+        const char *p = buf;
+        int k = 0;
+        while ((p = strstr(p, "\"netbirdIp\"")) != NULL) {
+            const char *s = strchr(p + 11, '"');
+            p += 11;
+            if (s && add_quoted_ip(s + 1)) k++;
+        }
+        fprintf(stderr, "[FIND] NetBird lists %d PCs\n", k);
+        free(buf);
+    }
 }
 
 /* Who to ask: see the top. bcast gets the broadcast addresses. */
@@ -161,7 +187,7 @@ static int make_targets(uint32_t *bcast, int bmax)
             FreeMibTable(t);
         }
     }
-    tailscale_peers();
+    vpn_peers();
     return nb;
 }
 

@@ -166,6 +166,7 @@ static int ini_delay(void)
 
 enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
        IT_NAME, IT_ADDR, IT_SEARCH, IT_FIND, IT_JOIN, IT_LEAVE,   /* ROOM (IT_SEARCH: the servers found; IT_FIND: the button) */
+       IT_FW,                                                     /* ROOM and DIRECT: open Windows Firewall for the game */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
        IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_BDEF,       /* CONTROLS: the 12 moves, COMMAND, the defaults */
        IT_DELAY,
@@ -177,6 +178,7 @@ enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
 static const char *const SET_LABEL[SET_ITEMS] = {
     "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
     "Your name", "Server address", "Servers found", "Search for servers", "Join the server", "Leave the room",
+    "Open the firewall",
     "Netplay", "Host's address", "Start",
     "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
     "HP + HK", "Partner A + B", "Taunt", "Command", "DEFAULT SETTINGS",
@@ -262,11 +264,13 @@ static int tab_rows(int *out)
         out[n++] = IT_FIND;                         /* the buttons, under the settings */
         out[n++] = IT_JOIN;
         if (mvc2_room_active()) out[n++] = IT_LEAVE;
+        out[n++] = IT_FW;
     } else {
         out[n++] = IT_NMODE;
         out[n++] = IT_NADDR;
         out[n++] = IT_DELAY;
-        out[n++] = IT_NSTART;                       /* a button */
+        out[n++] = IT_NSTART;                       /* buttons */
+        out[n++] = IT_FW;
     }
     out[n++] = IT_CLOSE;
     out[n++] = IT_QUIT;
@@ -275,7 +279,13 @@ static int tab_rows(int *out)
 
 static int is_text_row(int i) { return i == IT_NAME || i == IT_ADDR || i == IT_NADDR; }
 /* Lines drawn as buttons, apart from the settings above them (two to a line). */
-static int is_button_row(int i) { return i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF; }
+/* Windows Firewall (mvc2_firewall.c) */
+enum { FW_UNKNOWN, FW_OPEN, FW_CLOSED, FW_ASKING, FW_DECLINED, FW_FAILED };
+extern int  mvc2_fw_state(void);
+extern int  mvc2_fw_busy(void);
+extern void mvc2_fw_check(void);
+extern void mvc2_fw_open(void);
+static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF; }
 
 /* A text line's text and its size. */
 static char *text_of(int i, size_t *cap)
@@ -427,6 +437,13 @@ static const char *set_text(int i)
         return t;
     }
     case IT_FIND: return mvc2_find_state() == 1 ? "Searching..." : "Search for servers";
+    case IT_FW:
+        switch (mvc2_fw_state()) {
+        case FW_OPEN: return "Firewall is open";
+        case FW_ASKING: return "Answer Windows...";
+        case FW_UNKNOWN: return mvc2_fw_busy() ? "Checking firewall..." : "Open the firewall";
+        default: return "Open the firewall";
+        }
     case IT_JOIN: {
         char a[64];
         trimmed(s_addr_txt, a, sizeof a);
@@ -643,6 +660,7 @@ static int row_disabled(int i)
 {
     char a[64];
     if (is_section_row(i)) return 1;                /* a heading: never chosen */
+    if (i == IT_FW) return mvc2_fw_state() == FW_OPEN || mvc2_fw_busy();
     switch (i) {
     case IT_SMOOTH: case IT_SHARPEN: return !s_sprite;
     case IT_BORDER: return s_stretch;
@@ -721,6 +739,20 @@ static void settings_hint(char *msg, size_t n)
         return;
     case IT_JOIN:
         snprintf(msg, n, "%sPress twice to join: the game starts again in the server's room. LB/RB or Tab: the other tabs.", who);
+        return;
+    case IT_FW:
+        switch (mvc2_fw_state()) {
+        case FW_OPEN: snprintf(msg, n, "%sWindows Firewall lets other players reach this game on every network: home, "
+                               "public and VPNs (Tailscale, ZeroTier, Hamachi, SoftEther, NetBird, Radmin).", who); break;
+        case FW_ASKING: snprintf(msg, n, "Windows is asking whether the game may change the firewall: answer Yes (it may "
+                                 "be behind this window, on the taskbar)."); break;
+        case FW_DECLINED: snprintf(msg, n, "Windows was told no: the firewall is as it was. Press again to be asked again."); break;
+        case FW_FAILED: snprintf(msg, n, "The firewall could not be changed (it may be run by another security program): "
+                                 "let mvc2_recomp.exe in there, TCP and UDP."); break;
+        default: snprintf(msg, n, "%sLets other players reach this game through Windows Firewall on every network, VPNs "
+                          "included (they are often \"Public\" networks, which Windows keeps closed). Windows asks you "
+                          "first (administrator).", who); break;
+        }
         return;
     case IT_LEAVE:
         snprintf(msg, n, "%sPress twice to leave the room; the game starts again on its own.", who);
@@ -1044,6 +1076,7 @@ static void open_overlay(int settings)
     s_unblock_wait = 0; s_pad_valid = 0;
     s_settings = settings; s_sel = -1; s_armed = 0; s_quit_yes = 0; s_join_armed = 0; s_osk = 0;
     s_hover = s_hover_tab = s_hover_btn = s_hover_key = -1;
+    if (settings && (s_tab == TAB_ROOM || s_tab == TAB_DIRECT)) mvc2_fw_check();
     if (settings) {                                 /* the text lines, as saved */
         char path[MAX_PATH], role[8];
         cfg_path(path, sizeof path);
@@ -1177,6 +1210,7 @@ static void set_tab(int t)
     s_sel = -1;                                     /* fix_sel: the tab's first line */
     s_armed = 0; s_join_armed = 0; s_osk = 0;
     if (s_tab == TAB_ROOM && mvc2_find_state() == 0) search_start(0);   /* the first look: search at once */
+    if (s_tab == TAB_ROOM || s_tab == TAB_DIRECT) mvc2_fw_check();
     draw();
 }
 
@@ -1265,6 +1299,11 @@ static void settings_change(int i, int dir)
     if (i == IT_SEARCH || i == IT_FIND) {
         if (dir == 0) search_start(1);
         else if (mvc2_find_count() > 1) found_fill((s_found_pick + dir + mvc2_find_count()) % mvc2_find_count());
+        draw();
+        return;
+    }
+    if (i == IT_FW) {                               /* Windows asks (UAC); tick redraws when it is done */
+        if (dir == 0) mvc2_fw_open();
         draw();
         return;
     }
@@ -1618,6 +1657,11 @@ static void tick(void)
                 draw();
                 return;
             }
+        }
+        if (s_settings && (s_tab == TAB_ROOM || s_tab == TAB_DIRECT)) {   /* the firewall's check or question ended */
+            static int fw_seen = -1;
+            int fw = mvc2_fw_state() * 2 + mvc2_fw_busy();
+            if (fw != fw_seen) { fw_seen = fw; fix_sel(); draw(); return; }
         }
         if (s_settings && mvc2_net_session()) {    /* the session's ping, state and delay */
             static DWORD drawn;

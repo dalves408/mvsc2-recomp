@@ -84,6 +84,11 @@ Name: "{autodesktop}\Marvel vs. Capcom 2"; Filename: "{app}\mvc2_recomp.exe"; Wo
 [Tasks]
 Name: "hires"; Description: "Install the hi-res texture pack ({#TextureDownloadBytes / 1000000} MB download if needed)"; Flags: unchecked; Check: TexturePackNeedsInstall
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "firewall"; Description: "Open Windows Firewall for online play (asks for administrator; lets other players reach the game on every network, VPNs included)"; Flags: unchecked
+
+[Run]
+; the game adds its two firewall rules (TCP and UDP in, every network) and exits at once: mvc2_firewall.c
+Filename: "{app}\mvc2_recomp.exe"; Parameters: "--open-firewall"; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Opening Windows Firewall for online play..."
 
 [Code]
 var

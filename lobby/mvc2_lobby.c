@@ -73,6 +73,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <direct.h>
 typedef SOCKET sock_t;
 #define SOCK_BAD INVALID_SOCKET
@@ -94,6 +95,8 @@ typedef SOCKET sock_t;
 #include <signal.h>
 #include <pthread.h>
 #include <sys/resource.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 typedef int sock_t;
 #define SOCK_BAD (-1)
 #define sock_close close
@@ -241,7 +244,7 @@ typedef struct {
     uint32_t match_seq;
     int test_unlimited;   /* test only: no room size limit (the load test) */
     int web_port;         /* the web UI */
-    char web_access[32];  /* where the web UI may be reached from: local, lan, tailscale, lan+tailscale */
+    char web_access[32];  /* where the web UI may be reached from: local, lan, vpn, lan+vpn ("tailscale" is "vpn") */
     int mod_ban_mins;     /* the longest ban a moderator can give */
     int unlock_all;       /* matches run with everything unlocked (characters, stages) */
     int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
@@ -289,7 +292,8 @@ static void settings_save(void)
             S.name, S.port, S.max_players, S.streak_cap, S.select_secs, S.start_secs, S.match_mins);
     fprintf(f, "motd=%s\nbuild=%s\nhistory=%s\npaused=%d\nmatch_seq=%u\n", S.motd, S.build, S.history, S.paused, S.match_seq);
     fprintf(f, "# the web UI: its port (a change applies at the next start), where it may be reached from (local, lan,\n"
-               "# tailscale or lan+tailscale; this PC always), the longest ban a moderator can give (minutes)\n");
+               "# vpn or lan+vpn; this PC always; vpn: Tailscale, NetBird, Hamachi, Radmin; ZeroTier and SoftEther are lan),\n"
+               "# the longest ban a moderator can give (minutes)\n");
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
     fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
     fprintf(f, "stages=%s\n", S.stages);
@@ -326,7 +330,8 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "test_unlimited")) S.test_unlimited = atoi(v) != 0;
     else if (!strcmp(k, "web_port")) S.web_port = clampi(atoi(v), 1, 65535);
     else if (!strcmp(k, "web_access")) {
-        if (strcmp(v, "local") && strcmp(v, "lan") && strcmp(v, "tailscale") && strcmp(v, "lan+tailscale")) return 0;
+        if (strcmp(v, "local") && strcmp(v, "lan") && strcmp(v, "tailscale") && strcmp(v, "lan+tailscale") && strcmp(v, "vpn")
+            && strcmp(v, "lan+vpn")) return 0;
         snprintf(S.web_access, sizeof S.web_access, "%s", v);
     }
     else if (!strcmp(k, "mod_ban_mins")) S.mod_ban_mins = clampi(atoi(v), 10, 10080);
@@ -1465,6 +1470,111 @@ static void addr_text(const struct sockaddr_storage *ss, char *out, size_t n)
     } else inet_ntop(AF_INET, &((const struct sockaddr_in *)ss)->sin_addr, out, (socklen_t)n);
 }
 
+/* ---- VPNs --------------------------------------------------------------------------------------------------------
+ * The game port answers on every network this machine has (IPv4 and IPv6), so a player reaches the room through any
+ * VPN the machine is on. Some VPNs have address ranges of their own, which the web UI's "vpn" access trusts, but
+ * only for a connection that came in on this machine's own address there (25/8 and 26/8 are also internet
+ * addresses): Tailscale and NetBird 100.64.0.0/10 (Tailscale's IPv6 fd7a:115c:a1e0::/48), Hamachi 25.0.0.0/8
+ * (IPv6 2620:9b::/96), Radmin VPN 26.0.0.0/8. ZeroTier and SoftEther use private ranges: the "lan" access. At the start
+ * the log names the VPNs found and the address players there use. */
+static int g_service;                /* Windows: run by the service manager */
+enum { VPN_NONE, VPN_TS_NB, VPN_HAMACHI, VPN_RADMIN };
+static int vpn_range(const char *ip)
+{
+    uint8_t a[16];
+    static const uint8_t ts6[6] = { 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0 }, ham6[12] = { 0x26, 0x20, 0, 0x9b };
+    if (inet_pton(AF_INET, ip, a) == 1) {
+        if (a[0] == 100 && (a[1] & 0xC0) == 64) return VPN_TS_NB;
+        if (a[0] == 25) return VPN_HAMACHI;
+        if (a[0] == 26) return VPN_RADMIN;
+    } else if (inet_pton(AF_INET6, ip, a) == 1) {
+        if (!memcmp(a, ts6, 6)) return VPN_TS_NB;
+        if (!memcmp(a, ham6, 12)) return VPN_HAMACHI;
+    }
+    return VPN_NONE;
+}
+
+/* Which VPN an adapter is, from its name (and on Windows its description) and address; NULL: none. */
+static const char *vpn_name(const char *name, const char *desc, const char *ip)
+{
+    char t[300];
+    size_t i;
+    int r = vpn_range(ip);
+    snprintf(t, sizeof t, "%s|%s", name ? name : "", desc ? desc : "");
+    for (i = 0; t[i]; i++) t[i] = (char)tolower((unsigned char)t[i]);
+    if (strstr(t, "tailscale")) return "Tailscale";
+    if (strstr(t, "netbird") || !strncmp(t, "wt0", 3)) return "NetBird";
+    if (strstr(t, "zerotier") || !strncmp(t, "zt", 2)) return "ZeroTier";
+    if (strstr(t, "hamachi") || !strncmp(t, "ham", 3) || r == VPN_HAMACHI) return "Hamachi";
+    if (strstr(t, "radmin") || r == VPN_RADMIN) return "Radmin VPN";
+    if (strstr(t, "softether") || strstr(t, "vpn client adapter") || !strncmp(t, "vpn_", 4) || !strncmp(t, "vpn - ", 6))
+        return "SoftEther VPN";
+    if (r == VPN_TS_NB) return "Tailscale or NetBird";
+    return NULL;
+}
+
+static void vpn_report(int port)
+{
+    int found = 0;
+#ifdef _WIN32
+    ULONG sz = 32 * 1024;
+    IP_ADAPTER_ADDRESSES *aa = NULL, *a;
+    int k;
+    for (k = 0; k < 3; k++) {
+        ULONG r;
+        if (!(aa = (IP_ADAPTER_ADDRESSES *)malloc(sz))) return;
+        r = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &sz);
+        if (r == NO_ERROR) break;
+        free(aa); aa = NULL;
+        if (r != ERROR_BUFFER_OVERFLOW) return;
+    }
+    if (!aa) return;
+    for (a = aa; a; a = a->Next) {
+        IP_ADAPTER_UNICAST_ADDRESS *u;
+        char name[128], desc[160];
+        if (a->OperStatus != IfOperStatusUp) continue;
+        WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, name, sizeof name, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, a->Description, -1, desc, sizeof desc, NULL, NULL);
+        for (u = a->FirstUnicastAddress; u; u = u->Next) {
+            struct sockaddr_storage ss;
+            char ip[64];
+            const char *v;
+            memset(&ss, 0, sizeof ss);
+            memcpy(&ss, u->Address.lpSockaddr, (size_t)u->Address.iSockaddrLength);
+            addr_text(&ss, ip, sizeof ip);
+            if (!strncmp(ip, "fe80", 4) || !strncmp(ip, "169.254.", 8)) continue;
+            if (!(v = vpn_name(name, desc, ip))) continue;
+            logf_("%s: players there join at %s%s%s:%d (%s)", v, strchr(ip, ':') ? "[" : "", ip, strchr(ip, ':') ? "]" : "", port, name);
+            found++;
+        }
+    }
+    free(aa);
+    if (found && !g_service)
+        logf_("Windows Firewall: VPN networks are often \"Public\" ones. Let TCP and UDP %d in on public networks too (when "
+              "Windows asks, tick both boxes), or install the service (--install-service), which does it", port);
+#else
+    struct ifaddrs *ifs, *f;
+    if (getifaddrs(&ifs)) return;
+    for (f = ifs; f; f = f->ifa_next) {
+        struct sockaddr_storage ss;
+        char ip[64];
+        const char *v;
+        if (!f->ifa_addr || !(f->ifa_flags & IFF_UP)) continue;
+        if (f->ifa_addr->sa_family != AF_INET && f->ifa_addr->sa_family != AF_INET6) continue;
+        memset(&ss, 0, sizeof ss);
+        memcpy(&ss, f->ifa_addr, f->ifa_addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+        addr_text(&ss, ip, sizeof ip);
+        if (!strncmp(ip, "fe80", 4) || !strncmp(ip, "169.254.", 8)) continue;
+        if (!(v = vpn_name(f->ifa_name, NULL, ip))) continue;
+        logf_("%s: players there join at %s%s%s:%d (%s)", v, strchr(ip, ':') ? "[" : "", ip, strchr(ip, ':') ? "]" : "", port, f->ifa_name);
+        found++;
+    }
+    freeifaddrs(ifs);
+#endif
+    if (!found) logf_("no VPN on this machine (Tailscale, ZeroTier, Hamachi, SoftEther, NetBird, Radmin): players join on the local "
+                      "network, or from the internet with the game port forwarded");
+}
+
 /* ---- UDP, on the game port: helping the two players of a match connect ----------------------------------------------
  * Each match game registers its netplay socket: "MVP1", its token (32 hex), the match (u32 LE). The answer, "MVPE",
  * carries the other player's IPv4 address and port as seen here (4 + 2 bytes, network order; zero while unknown): the
@@ -1688,7 +1798,6 @@ static void default_data_dir(const char *argv0)
 /* ---- Windows service -------------------------------------------------------------------------------------------- */
 #include <aclapi.h>
 #define SVC_NAME "MvC2Lobby"
-static int g_service;
 static SERVICE_STATUS_HANDLE g_svc;
 static SERVICE_STATUS g_svc_st;
 static int g_svc_argc;
@@ -1728,6 +1837,51 @@ static void svc_data_default(char *out, size_t n)
 }
 
 /* --install-service: the data folder (Local Service may change it), then the service, started now and with Windows. */
+/* Runs a command line hidden and waits for it: its exit code, or -1. */
+static int run_hidden(const char *line)
+{
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    char cmd[1600];
+    DWORD code = (DWORD)-1;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    snprintf(cmd, sizeof cmd, "%s", line);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, 20000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return (int)code;
+}
+
+/* Windows Firewall rules for the server, on every kind of network (Hamachi, Radmin and ZeroTier are often "Public"):
+ * the game port, TCP and UDP, from anywhere (players, the search, netplay's help); the rest of the server (the web UI)
+ * only from the local network and the VPN ranges (the web UI checks who it answers itself too). */
+#define FW_RULE "MvC2 lobby server"
+static const char FW_NEAR[] = "LocalSubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,25.0.0.0/8,26.0.0.0/8,"
+                              "fc00::/7,fe80::/10,2620:9b::/96";
+static void fw_remove(void)
+{
+    run_hidden("netsh advfirewall firewall delete rule name=\"" FW_RULE " (game port)\"");
+    run_hidden("netsh advfirewall firewall delete rule name=\"" FW_RULE " (local network and VPNs)\"");
+}
+static int fw_add(const char *exe, int port)
+{
+    char c[1600];
+    int bad = 0;
+    fw_remove();
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_RULE " (game port)\" dir=in action=allow "
+             "program=\"%s\" protocol=TCP localport=%d profile=any", exe, port);
+    bad |= run_hidden(c) != 0;
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_RULE " (game port)\" dir=in action=allow "
+             "program=\"%s\" protocol=UDP localport=%d profile=any", exe, port);
+    bad |= run_hidden(c) != 0;
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_RULE " (local network and VPNs)\" dir=in "
+             "action=allow program=\"%s\" protocol=TCP remoteip=%s profile=any", exe, FW_NEAR);
+    bad |= run_hidden(c) != 0;
+    return !bad;
+}
+
 static int svc_install(const char *data, int port)
 {
     char exe[MAX_PATH], dir[600], cmd[1400];
@@ -1783,9 +1937,13 @@ static int svc_install(const char *data, int port)
         fa.dwResetPeriod = 86400; fa.cActions = 2; fa.lpsaActions = act;
         ChangeServiceConfig2A(h, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
     }
+    if (fw_add(exe, port ? port : 7400))
+        printf("Windows Firewall: the game port (TCP and UDP %d) is open on every network, VPNs included; the web UI only "
+               "to the local network and VPNs\n", port ? port : 7400);
+    else printf("Windows Firewall: could not add the rules: let TCP and UDP %d in yourself\n", port ? port : 7400);
     if (!StartServiceA(h, 0, NULL)) printf("installed, but it did not start (error %lu): see %s\\lobby.log\n", GetLastError(), dir);
     else printf("installed and started. Data and log (lobby.log): %s\n"
-                "The web UI's first password is in lobby.log. Let the game port (TCP) in through the firewall.\n", dir);
+                "The web UI's first password is in lobby.log. Forward only the game port on the router, never the web UI's.\n", dir);
     CloseServiceHandle(h);
     CloseServiceHandle(m);
     return 0;
@@ -1805,6 +1963,7 @@ static int svc_uninstall(void)
     if (ControlService(h, SERVICE_CONTROL_STOP, &st))
         for (k = 0; k < 50 && QueryServiceStatus(h, &st) && st.dwCurrentState != SERVICE_STOPPED; k++) Sleep(200);
     printf(DeleteService(h) ? "removed (the data folder is kept)\n" : "can't remove it (error %lu)\n", GetLastError());
+    fw_remove();
     CloseServiceHandle(h);
     CloseServiceHandle(m);
     return 0;
@@ -1897,6 +2056,7 @@ static int server_main(int argc, char **argv)
     logf_("MvC2 lobby \"%s\" on port %d, data in %s, room size %d (type help for commands)", S.name, S.port, g_data, S.max_players);
     web_init();
     stats_init();
+    vpn_report(S.port);
     {
 #ifdef _WIN32
         HANDLE th = CreateThread(NULL, 0, stdin_thread, NULL, 0, NULL);
@@ -1919,7 +2079,12 @@ static int server_main(int argc, char **argv)
             map[n++] = i;
         }
         n = web_poll_fill(pf, map, n);
-        r = poll_fn(pf, (unsigned)n, 50);
+        {   /* standby: nobody here, no match, no web page open: wake every 2 s, not 20 times a second (any packet,
+               connection or web visit still wakes it at once) */
+            int idle = g_m.state == MS_NONE && !web_any();
+            for (i = 0; i < MAX_CONN && idle; i++) if (g_c[i].used) idle = 0;
+            r = poll_fn(pf, (unsigned)n, idle ? 2000 : 50);
+        }
         if (r > 0) {
             for (i = 0; i < n; i++) {
                 Client *c;
