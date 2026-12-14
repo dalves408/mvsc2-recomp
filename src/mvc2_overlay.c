@@ -7,16 +7,22 @@
  * its pushbuffer thread waits in the flip (mvc2_overlay_flip_wait), the sound holds its place, and every pad reads
  * neutral. The window takes clicks but never the focus, so the keys still arrive through the game window (key_hook).
  *
+ * A tab's settings come first; actions are buttons under them, set apart (is_button_row), two to a line.
+ *
  * Choices are saved at once in data\settings.ini beside the game (mvc2_paths.c), [display]. Render scale and hi-res textures
  * apply when the game resumes; the others at once.
  *
  * Four tabs (Tab, Page Up/Down, LB/RB, or a click):
  *  - GAME: the display and game settings.
- *  - CONTROLS: your Button Config, the game's OPTION > BUTTON CONFIG (what each pad button does, and COMMAND), kept for
- *    you (mvc2_buttons.c): playing alone it is player 1's at once; in a room the server keeps it and it is yours from
- *    your next match, in whichever seat you play.
- *  - ROOM, a lobby server's room (mvc2_room.c): your name, the server's address, a search that fills the address in
- *    (mvc2_find.c: this PC's networks and VPNs), Join, and Leave when in a room. Joining starts the game again in the
+ *  - CONTROLS: your Button Config, the game's OPTION > BUTTON CONFIG, the other way round: a line per move (Light Punch,
+ *    ... Taunt) showing its button. A, Enter or a click waits for the button to give it: press it on controller 1, or
+ *    its key on the keyboard (config.exe's keys); Start, Back or Esc cancels. Left/Right step through the buttons too.
+ *    The button's old move goes to the move's old button (a swap), so nothing is lost. Then COMMAND, and Default settings
+ *    (a button). Kept for you (mvc2_buttons.c): playing alone it is player 1's at once; in a room the server keeps it and
+ *    it is yours from your next match, in whichever seat you play.
+ *  - ROOM, a lobby server's room (mvc2_room.c): your name, the server's address, the servers found (Left/Right: the
+ *    others; one fills the address in) and the input delay; under them the buttons: Search for servers (mvc2_find.c:
+ *    this PC's networks and VPNs), Join, and Leave when in a room. Joining starts the game again in the
  *    room's window (mvc2_room_switch). [lobby] name and server, saved as typed.
  *  - DIRECT, netplay straight to another PC (mvc2_netplay.c): host or join, the host's address, and Start, which starts
  *    the game again as host or joined ([netplay] role, address, port). During a session it shows the session's state and
@@ -158,44 +164,90 @@ static int ini_delay(void)
 /* ---- the menu's lines ---------------------------------------------------- */
 
 enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
-       IT_NAME, IT_ADDR, IT_SEARCH, IT_JOIN, IT_LEAVE,            /* ROOM */
+       IT_NAME, IT_ADDR, IT_SEARCH, IT_FIND, IT_JOIN, IT_LEAVE,   /* ROOM (IT_SEARCH: the servers found; IT_FIND: the button) */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
-       IT_BX, IT_BY, IT_BA, IT_BB, IT_BWHITE, IT_BBLACK, IT_BL, IT_BR, IT_BCMD, IT_BDEF,   /* CONTROLS */
+       IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_BDEF,       /* CONTROLS: the 12 moves, COMMAND, the defaults */
        IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
 #define LAYOUT_ROWS 14                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
     "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
-    "Your name", "Server address", "Search for servers", "Join the server", "Leave the room",
+    "Your name", "Server address", "Servers found", "Search for servers", "Join the server", "Leave the room",
     "Netplay", "Host's address", "Start",
-    "X button", "Y button", "A button", "B button", "RB (White)", "LB (Black)", "LT (L trigger)", "RT (R trigger)", "Command",
-    "Default settings",
+    "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
+    "HP + HK", "Partner A + B", "Taunt", "Command", "DEFAULT SETTINGS",
     "Input delay", "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "CONTROLS", "ROOM", "DIRECT" };
 
-/* CONTROLS: what a button does (the game's values, in its menu's order) and COMMAND. */
-static const char *const BTN_DOES[12] = { "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B",
-                                          "LP + HP", "LK + HK", "LP + LK", "HP + HK", "Partner A + B", "Taunt" };
+/* CONTROLS: a config is what each pad button does (X, Y, A, B, White, Black, L, R: the game's menu order), the move's
+ * number being its line here (IT_ACT0 + move); then COMMAND. */
+static const char *const BTN_NAME[8] = { "X", "Y", "A", "B", "RB", "LB", "LT", "RT" };
 static const char *const BTN_CMD[2] = { "Normal", "Long" };
 extern int  mvc2_buttons_mine(uint8_t out[9]);
 extern void mvc2_buttons_set_mine(const uint8_t c[9]);
 extern int  mvc2_buttons_parse(const char *s, uint8_t out[9]);
-static int is_btn_row(int i) { return i >= IT_BX && i <= IT_BCMD; }
+static int is_act_row(int i) { return i >= IT_ACT0 && i <= IT_ACT_LAST; }
+static int s_capture = -1;                          /* the move waiting for its button (a line), or -1 */
+static DWORD s_capture_t;
+
+/* The move gets button b; the button's old move goes to the move's old buttons. */
+static void act_assign(int move, int b)
+{
+    uint8_t c[9];
+    int old, k;
+    mvc2_buttons_mine(c);
+    old = c[b];
+    if (old == move) return;
+    for (k = 0; k < 8; k++) if (c[k] == move) c[k] = (uint8_t)old;
+    c[b] = (uint8_t)move;
+    mvc2_buttons_set_mine(c);
+}
+
+/* The first button of a move (8: none). */
+static int act_button(int move)
+{
+    uint8_t c[9];
+    int k;
+    mvc2_buttons_mine(c);
+    for (k = 0; k < 8; k++) if (c[k] == move) return k;
+    return 8;
+}
+
+/* A key on the keyboard that stands for a pad button (config.exe's [keys], else the defaults): the button, or -1. */
+static int key_button(unsigned vk)
+{
+    static const char *const id[8] = { "x", "y", "a", "b", "white", "black", "ltrigger", "rtrigger" };
+    static const int def[8] = { 'C', 'V', 'Z', 'X', 'Q', 'E', '1', '3' };
+    char path[MAX_PATH], k[24];
+    int b;
+    cfg_path(path, sizeof path);
+    for (b = 0; b < 8; b++) {
+        int k0, k1;
+        snprintf(k, sizeof k, "%s", id[b]);
+        k0 = (int)GetPrivateProfileIntA("keys", k, -1, path);
+        snprintf(k, sizeof k, "%s_alt", id[b]);
+        k1 = (int)GetPrivateProfileIntA("keys", k, -1, path);
+        if (k0 < 0 && k1 < 0) k0 = def[b];
+        if ((k0 > 0 && (unsigned)k0 == vk) || (k1 > 0 && (unsigned)k1 == vk)) return b;
+    }
+    return -1;
+}
 
 /* The lines of the open tab, then Close and Quit. */
 static int tab_rows(int *out)
 {
     int n = 0, i;
     if (s_tab == TAB_GAME) for (i = IT_RES; i <= IT_SFX; i++) out[n++] = i;
-    else if (s_tab == TAB_CONTROLS) for (i = IT_BX; i <= IT_BDEF; i++) out[n++] = i;
+    else if (s_tab == TAB_CONTROLS) for (i = IT_ACT0; i <= IT_BDEF; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
         out[n++] = IT_NAME;
         out[n++] = IT_ADDR;
         out[n++] = IT_SEARCH;
+        out[n++] = IT_DELAY;
+        out[n++] = IT_FIND;                         /* the buttons, under the settings */
         out[n++] = IT_JOIN;
         if (mvc2_room_active()) out[n++] = IT_LEAVE;
-        out[n++] = IT_DELAY;
     } else {
         out[n++] = IT_NMODE;
         out[n++] = IT_NADDR;
@@ -208,6 +260,8 @@ static int tab_rows(int *out)
 }
 
 static int is_text_row(int i) { return i == IT_NAME || i == IT_ADDR || i == IT_NADDR; }
+/* Lines drawn as buttons, apart from the settings above them (two to a line). */
+static int is_button_row(int i) { return i == IT_FIND || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF; }
 
 /* A text line's text and its size. */
 static char *text_of(int i, size_t *cap)
@@ -251,7 +305,6 @@ static int set_count(int i)
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
-    case IT_BX: case IT_BY: case IT_BA: case IT_BB: case IT_BWHITE: case IT_BBLACK: case IT_BL: case IT_BR: return 12;
     case IT_BCMD: return 2;
     case IT_MUSIC: case IT_SFX: return 21;                              /* 0-100 % in steps of 5 */
     case IT_NMODE: return mvc2_net_session() ? 0 : 2;                  /* Host, Join */
@@ -281,17 +334,29 @@ static int set_get(int i)
         return ini_delay() + 1;
     case IT_NMODE: return s_nmode;
     }
-    if (is_btn_row(i)) {
+    if (i == IT_BCMD) {
         uint8_t c[9];
         mvc2_buttons_mine(c);
-        return c[i - IT_BX];
+        return c[8];
     }
+    if (is_act_row(i)) return act_button(i - IT_ACT0);
     return 0;
 }
 
 static const char *set_text(int i)
 {
     int v = set_get(i);
+    if (is_act_row(i)) {                            /* its buttons: "X", "X + RB", or none */
+        static char t[48];
+        uint8_t c[9];
+        int k;
+        if (s_capture == i) return "Press a button...";
+        mvc2_buttons_mine(c);
+        t[0] = 0;
+        for (k = 0; k < 8; k++)
+            if (c[k] == i - IT_ACT0) snprintf(t + strlen(t), sizeof t - strlen(t), "%s%s", t[0] ? " + " : "", BTN_NAME[k]);
+        return t[0] ? t : "None";
+    }
     switch (i) {
     case IT_RES: return SET_RES[v];
     case IT_SPRITE: return SET_SPRITE[v];
@@ -339,14 +404,15 @@ static const char *set_text(int i)
         char desc[64];
         int st = mvc2_find_state(), n = mvc2_find_count();
         if (st == 1) return "Searching...";
-        if (st == 0) return "Search now";
-        if (!n) return "None found: again";
+        if (st == 0) return "Not searched yet";
+        if (!n) return "None found";
         if (s_found_pick >= n) s_found_pick = 0;
         if (!mvc2_find_get(s_found_pick, NULL, 0, desc, sizeof desc)) return "";
         if (n == 1) snprintf(t, sizeof t, "%s", desc);
         else snprintf(t, sizeof t, "%d of %d: %s", s_found_pick + 1, n, desc);
         return t;
     }
+    case IT_FIND: return mvc2_find_state() == 1 ? "Searching..." : "Search for servers";
     case IT_JOIN: {
         char a[64];
         trimmed(s_addr_txt, a, sizeof a);
@@ -358,8 +424,8 @@ static const char *set_text(int i)
     case IT_LEAVE: {
         static char t[300];
         if (s_join_armed == IT_LEAVE) return "Press again to leave";
-        snprintf(t, sizeof t, "Leave %s", room_now() ? room_now() : "");
-        return t;
+        (void)t;
+        return "Leave the room";
     }
     case IT_NMODE: {
         static char t[96];
@@ -375,15 +441,7 @@ static const char *set_text(int i)
         else snprintf(t, sizeof t, "Join a host");
         return t;
     }
-    case IT_BX: case IT_BY: case IT_BA: case IT_BB: case IT_BWHITE: case IT_BBLACK: case IT_BL: case IT_BR:
-        return BTN_DOES[v % 12];
     case IT_BCMD: return BTN_CMD[v & 1];
-    case IT_BDEF: {
-        uint8_t c[9], d[9];
-        mvc2_buttons_mine(c);
-        mvc2_buttons_parse("012367450", d);
-        return memcmp(c, d, 9) ? "Put them back" : "In use";
-    }
     case IT_NSTART: {
         static char t[96];
         char a[64];
@@ -427,10 +485,10 @@ static void set_put(int i, int v)
     }
     case IT_NMODE: s_nmode = v; s_join_armed = 0; ini_str("netplay", "role", v ? "join" : "host"); break;
     }
-    if (is_btn_row(i)) {
+    if (i == IT_BCMD) {
         uint8_t c[9];
         mvc2_buttons_mine(c);
-        c[i - IT_BX] = (uint8_t)v;
+        c[8] = (uint8_t)v;
         mvc2_buttons_set_mine(c);
     }
     mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
@@ -638,7 +696,7 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "%sThe server's address: an IP address or a name, with :port if it is not 7400. Type it (A: on-screen "
                  "keyboard), or let Search fill it in.", who);
         return;
-    case IT_SEARCH:
+    case IT_SEARCH: case IT_FIND:
         if (mvc2_find_state() == 2 && !mvc2_find_count())
             snprintf(msg, n, "%sNo server answered. One on the internet, or behind a firewall that blocks UDP port 7400, is not "
                      "found: type its address above.", who);
@@ -662,14 +720,25 @@ static void settings_hint(char *msg, size_t n)
                  "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
                  : "The game is paused while this menu is open: you hear the change when it closes.");
         return;
-    case IT_BX: case IT_BY: case IT_BA: case IT_BB: case IT_BWHITE: case IT_BBLACK: case IT_BL: case IT_BR: case IT_BCMD:
+    case IT_BCMD:
+        snprintf(msg, n, "COMMAND, the game's own option: Long gives you more time to finish a special move's motion "
+                 "(about 10 frames more). Left/Right changes it.");
+        return;
     case IT_BDEF:
-        if (mvc2_room_active())
-            snprintf(msg, n, "%sWhat each button does, as in the game's Button Config. The room's server keeps yours: it is used "
+        snprintf(msg, n, "Puts the game's own buttons back: X Light Punch, Y Heavy Punch, A Light Kick, B Heavy Kick, RB LP + HP, "
+                 "LB LK + HK, LT Partner A, RT Partner B; Command Normal.");
+        return;
+    default:
+        if (!is_act_row(s_sel)) break;
+        if (s_capture == s_sel)
+            snprintf(msg, n, "Press the button for %s on your controller (or its key on the keyboard). Start, Back or Esc "
+                     "cancels. A button that already had a move swaps with it.", SET_LABEL[s_sel]);
+        else if (mvc2_room_active())
+            snprintf(msg, n, "%sA or Enter, then press the button for this move. The room's server keeps yours: it is used "
                      "from your next match, as player 1 or player 2, on any PC you join from.", who);
         else
-            snprintf(msg, n, "What each button does, as in the game's Button Config (player 1's: it changes there too). Kept for "
-                     "you: in a room it is yours as player 1 or player 2. The keyboard's keys are pad buttons (config.exe).");
+            snprintf(msg, n, "A or Enter, then press the button for this move (Left/Right also steps through them). As the game's "
+                     "Button Config (player 1's: it changes there too); in a room it is yours as player 1 or player 2.");
         return;
     case IT_DELAY:
         snprintf(msg, n, "Frames between pressing a button and the move, in a netplay match. Auto picks it from the ping (1 on "
@@ -761,11 +830,39 @@ static void draw_settings(void)
     ry0 = dy + ui_px(&f, 98); rp = ui_px(&f, ROW_PITCH);
     s_nhit = 0;
     {
-        int rows[SET_ITEMS], n = tab_rows(rows), k;
+        int rows[SET_ITEMS], n = tab_rows(rows), k, y = ry0, nbtn = 0, lines = 0;
+        for (k = 0; k < n - 2; k++) nbtn += is_button_row(rows[k]);
         for (k = 0; k < n - 2; k++) {              /* the last two are the buttons */
             Hit *h = &s_hit[s_nhit++];
-            int it = rows[k], y = ry0 + k * rp;
+            int it = rows[k];
+            if (is_button_row(it)) {                /* buttons, not settings: two to a line, the first set apart */
+                int bi = 0, j, gap = ui_px(&f, 12), half = (x1 - x0 - gap) / 2, top = y + ui_px(&f, 2), bot;
+                char lab[96];
+                for (j = 0; j < k; j++) bi += is_button_row(rows[j]);
+                if (bi == 0 && lines + (nbtn + 1) / 2 + 1 <= LAYOUT_ROWS) { y += rp / 2; top = y + ui_px(&f, 2); }
+                bot = y + ui_px(&f, ROW_PITCH - 2);
+                if (bi % 2 == 1) SetRect(&row, x1 - half, top, x1, bot);             /* the second of a pair */
+                else if (bi + 1 < nbtn) SetRect(&row, x0, top, x0 + half, bot);       /* the first of a pair */
+                else SetRect(&row, x0 + (x1 - x0 - half) / 2, top, x0 + (x1 - x0 - half) / 2 + half, bot);   /* alone */
+                snprintf(lab, sizeof lab, "%s", it == IT_BDEF ? SET_LABEL[it] : set_text(it));
+                CharUpperA(lab);
+                ui_button(c.mdc, &f, &row, lab, 0, it == s_sel, it == s_hover && it != s_sel && !row_disabled(it));
+                if (row_disabled(it)) {             /* nothing to do yet: dimmed */
+                    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 150, 0 };
+                    HDC dc2 = CreateCompatibleDC(c.mdc);
+                    HBITMAP bm = CreateCompatibleBitmap(c.mdc, 1, 1);
+                    HGDIOBJ ob = SelectObject(dc2, bm);
+                    SetPixel(dc2, 0, 0, RGB(10, 14, 40));
+                    GdiAlphaBlend(c.mdc, row.left, row.top, row.right - row.left, row.bottom - row.top, dc2, 0, 0, 1, 1, bf);
+                    SelectObject(dc2, ob); DeleteObject(bm); DeleteDC(dc2);
+                }
+                h->r = row; h->it = it;
+                SetRectEmpty(&h->l); SetRectEmpty(&h->rr);
+                if (bi % 2 == 1 || bi + 1 == nbtn) { y += rp; lines++; }
+                continue;
+            }
             SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
+            y += rp; lines++;
             ui_option_row(c.mdc, &f, &row, SET_LABEL[it], set_text(it), it == s_sel, it == s_hover && it != s_sel,
                           row_disabled(it), &h->l, &h->rr);
             h->r = row; h->it = it;
@@ -784,7 +881,7 @@ static void draw_settings(void)
                 SetRectEmpty(&h->l); SetRectEmpty(&h->rr);
             }
         }
-        nrows = n - 2;
+        nrows = (y - ry0 + rp - 1) / rp;
     }
     if (s_osk) draw_osk(&c, &f, x0, x1, ry0 + nrows * rp + ui_px(&f, 6), ry0 + LAYOUT_ROWS * rp - ui_px(&f, 4));
     {
@@ -948,6 +1045,7 @@ static void open_overlay(int settings)
 
 static void close_overlay(void)
 {
+    s_capture = -1;
     if (s_active) {
         s_active = 0;
         if (s_paused) {
@@ -1051,6 +1149,7 @@ static void search_start(int asked)
 
 static void set_tab(int t)
 {
+    s_capture = -1;
     s_tab = (t + NTABS) % NTABS;
     s_sel = -1;                                     /* fix_sel: the tab's first line */
     s_armed = 0; s_join_armed = 0; s_osk = 0;
@@ -1127,6 +1226,7 @@ static void osk_press(void)
 
 static void select_row(int it)
 {
+    if (it != s_capture) s_capture = -1;
     if (it == s_sel) return;
     s_sel = it;
     s_armed = 0; s_join_armed = 0;
@@ -1134,12 +1234,12 @@ static void select_row(int it)
 }
 
 /* Enter, A or a click on the value: a setting moves on, a button-like line acts. */
-static int enter_dir(int i) { return set_count(i) ? +1 : 0; }
+static int enter_dir(int i) { return set_count(i) && !is_act_row(i) ? +1 : 0; }
 
 static void settings_change(int i, int dir)
 {
     int n = set_count(i);
-    if (i == IT_SEARCH) {
+    if (i == IT_SEARCH || i == IT_FIND) {
         if (dir == 0) search_start(1);
         else if (mvc2_find_count() > 1) found_fill((s_found_pick + dir + mvc2_find_count()) % mvc2_find_count());
         draw();
@@ -1147,6 +1247,12 @@ static void settings_change(int i, int dir)
     }
     if (i == IT_JOIN || i == IT_LEAVE) {
         if (dir == 0) net_join(i);
+        draw();
+        return;
+    }
+    if (is_act_row(i)) {                            /* A / Enter / a click: wait for the button; Left/Right: the next one */
+        if (dir == 0) { s_capture = s_capture == i ? -1 : i; s_capture_t = GetTickCount(); }
+        else { s_capture = -1; act_assign(i - IT_ACT0, (act_button(i - IT_ACT0) + (dir > 0 ? 1 : 7)) % 8); }
         draw();
         return;
     }
@@ -1300,6 +1406,15 @@ static int key_hook(unsigned w, long l, int down)
     }
     if (w == VK_F11 || (w == VK_RETURN && (l & (1L << 29))))
         return 0;                                   /* the window's own fullscreen keys; tick redraws */
+    if (s_active && s_settings && s_capture >= 0) {   /* CONTROLS: the key of the button for a move */
+        int b;
+        if (!down || repeat) return 1;
+        if (w == VK_ESCAPE || w == VK_RETURN || w == VK_BACK) s_capture = -1;   /* Start, Back */
+        else if ((b = key_button(w)) >= 0) { act_assign(s_capture - IT_ACT0, b); s_capture = -1; }
+        else return 1;
+        draw();
+        return 1;
+    }
     if (s_active && s_settings) {
         if (!down) return 1;
         if (s_osk) {                                /* the on-screen keyboard: arrows and Enter on its keys */
@@ -1378,6 +1493,24 @@ static void pad_overlay_poll(void)
     if (st.Gamepad.sThumbLY > 16000)  b |= XINPUT_GAMEPAD_DPAD_UP;
     if (st.Gamepad.sThumbLY < -16000) b |= XINPUT_GAMEPAD_DPAD_DOWN;
     if (!s_pad_valid) { prev = b; s_pad_valid = 1; return; }   /* what was held when it opened is not a press */
+    {   /* CONTROLS: the button for a move (the triggers too); Start or Back cancels; 10 s without one, too */
+        static int trig_prev;
+        int trig = (st.Gamepad.bLeftTrigger > 128 ? 1 : 0) | (st.Gamepad.bRightTrigger > 128 ? 2 : 0), tp = trig & ~trig_prev;
+        trig_prev = trig;
+        if (s_active && s_settings && s_capture >= 0) {
+            static const WORD bits[6] = { XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B,
+                                          XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER };
+            WORD pr = (WORD)(b & ~prev);
+            int k, got = -1;
+            prev = b;
+            for (k = 0; k < 6; k++) if (pr & bits[k]) got = k;
+            if (tp & 1) got = 6;
+            if (tp & 2) got = 7;
+            if (got >= 0) { act_assign(s_capture - IT_ACT0, got); s_capture = -1; draw(); }
+            else if ((pr & (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) || now - s_capture_t > 10000) { s_capture = -1; draw(); }
+            return;
+        }
+    }
     press = (WORD)(b & ~prev);
     dirs = (WORD)(b & 0x000F);
     prev = b;
