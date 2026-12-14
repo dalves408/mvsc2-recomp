@@ -1161,7 +1161,7 @@ void mvc2_net_hash_check(uint32_t f, uint64_t h, int remote)
             }
         } else if (f > s_hash_checked) {
             s_hash_checked = f;
-            if (f % 600 == 0) logf_("state before frame %u matches the peer", f);
+            if (f % 600 == 0) logf_("state before frame %u matches the peer (%016llX)", f, (unsigned long long)h);
         }
     }
 }
@@ -1604,18 +1604,27 @@ static void watch_frame(void)
         tick++;
         static uint32_t most;
         if (!most) { const char *v = getenv("MVC2_NET_WATCH_MAX"); most = v && atoi(v) > 1 ? (uint32_t)atoi(v) : 8; }   /* tests: a slow PC */
-        if (behind > 600) runs = most;                                       /* far behind: catch up */
+        /* Faster than real time only in a fight, away from loading, where the players' games re-run frames too: the
+         * menus and loading wait on things that run in real time (the loader, the sound driver), so a spectator that
+         * caught up through them at 8 frames a tick came out of the menus differently (another team, or stuck at the
+         * title) and played the inputs into a different game. */
+        int fast_ok = match_mode() && s_frame - s_last_load >= LOAD_QUIET;
+        if (behind > 600) runs = fast_ok ? most : 1;                         /* far behind: catch up */
         else if (behind < WATCH_BUFFER / 4) runs = tick % 4 ? 1 : 0;         /* running low: 75% speed */
         else if (behind < WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 0;        /* 90% */
+        else if (!fast_ok) runs = 1;
         else if (behind > 3 * WATCH_BUFFER) runs = tick % 4 ? 1 : 2;         /* too much: 125% */
         else if (behind > 3 * WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 2;    /* 110% */
         else runs = 1;
     }
     if (!runs) { wait_vblank(); return; }
     for (r = 0; r < runs && s_frame < s_watch_n; r++) {
+        if (s_frame % s_dump_every == 0 && s_frame)                        /* the players log the same at their checks */
+            logf_("watch: state before frame %u %016llX", s_frame, (unsigned long long)(hash_live_np() | 1));
         s_cur_in[0] = s_watch[(size_t)s_frame * 2];
         s_cur_in[1] = s_watch[(size_t)s_frame * 2 + 1];
         run_one(r + 1 < runs, s_frame);                                    /* the extra ones: not drawn */
+        dump_state(s_frame);                                               /* MVC2_NET_DUMP: compare two spectators */
         s_frame++;
     }
     if (s_frame % 600 == 0) logf_("watch frame %u, %u received", s_frame, s_watch_n);

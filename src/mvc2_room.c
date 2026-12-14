@@ -15,8 +15,7 @@
  * and 'I', 'y' (the pads are the panel's) and 'u' (the room's window covers the game: it is silent then).
  *
  * Every match starts a fresh game: when the server says a match starts ('G' to its two players, 'V' to everyone else),
- * the lobby passes it to the game, which first shows the game's own finish (the KO, the win pose and the tally, until
- * the game leaves the fight, 16 s at most; a spectator the same, a few seconds behind: the server passes on the
+ * the lobby passes it to the game, which first shows the game's own finish (the K.O. or the time over, 3 s; a spectator the same, a few seconds behind: the server passes on the
  * host's inputs of the match just over), then says it is done ('z') and ends; then the room covers it with the
  * winner's screen and the board. The lobby starts the next one once the old one is gone (it holds the game's
  * partition files until then). A game that does not answer within 25 s is ended and the lobby starts the next one
@@ -780,7 +779,7 @@ static int   s_mute_want = -1, s_mute_done = -1;   /* the game: what the room wa
 extern void  xa2_set_muted(int muted);
 extern int   xa2_is_active(void);
 #define WIN_DELAY 0                       /* (the game shows its own finish first; then win_cover) */
-#define WIN_SHOW  6000                    /* the winner's screen; then the board */
+#define WIN_SHOW  12000                   /* the winner's screen; then the board */
 static volatile LONG s_board_seq;
 static DWORD s_board_drawn_t;
 static int board_up(void);            /* the loading screen's last frame */
@@ -2118,7 +2117,8 @@ static void draw_panel(HDC dc, const UiFonts *f, const Board *b, int pi, int dx,
 #undef PY
 }
 
-/* The right column's panel: the latest results (-1) or one of the server's, a different one at random every 6 s. */
+/* The right column's panel: the latest results (-1) or one of the server's, a different one at random every 10 s. */
+#define PANEL_MS 10000
 static int board_panel_pick(const Board *b, DWORD now)
 {
     /* the featured panel (the room's wins and losses) every other time; between, a shuffled deck of the rest (and
@@ -2127,7 +2127,7 @@ static int board_panel_pick(const Board *b, DWORD now)
     static int deck[24], nd, pos, cur = -2;
     static DWORD t;
     int n = b->npan + 1, i, tries, feat = -2;
-    if (cur != -2 && cur < b->npan && t && now - t < 6000) return cur;
+    if (cur != -2 && cur < b->npan && t && now - t < PANEL_MS) return cur;
     t = now;
     for (i = 0; i < b->npan; i++) if (b->pan[i].featured && b->pan[i].nrow) { feat = i; break; }
     if (feat >= 0 && cur != feat) return cur = feat;
@@ -2278,7 +2278,7 @@ static void draw_board(HDC dc, const RECT *area)
         SelectClipRgn(dc, NULL);
     }
 
-    /* the latest results, or one of the stat panels: a different one at random every 6 s */
+    /* the latest results, or one of the stat panels: a different one at random every 10 s */
     x0 = mid + 12; x1 = 874;
     {
         int pi = board_panel_pick(&b, now);
