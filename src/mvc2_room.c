@@ -10,7 +10,8 @@
  * with --lobby-child <pipe in>,<pipe out>,<window> (its window a child of the lobby's: RECOMP_FB_PARENT, toolkit patch
  * 0041). The game talks to the server through the lobby: what it sends on the pipe (the same framing as the server's)
  * the lobby passes on, apart from the lobby's own types ('z' start this next, 'k' a key for the panel, 'p' the pads for
- * the letter dial, 'L' join another room or leave: the F1 menu's Network tab); to the game the lobby passes 'G', 'V'
+ * the letter dial, 'L' join another room or leave: the F1 menu's Network tab, 'r' ready to be seen, 'c' a spectator's
+ * game catching up: its frame and the frames it has); to the game the lobby passes 'G', 'V'
  * and 'I', 'y' (the pads are the panel's) and 'u' (the room's window covers the game: it is silent then).
  *
  * Every match starts a fresh game: when the server says a match starts ('G' to its two players, 'V' to everyone else),
@@ -737,6 +738,8 @@ static Board s_board;
 static struct { int have, winner, forfeit; uint32_t match; char name[2][40]; DWORD t; } s_win;
 static int   s_cover;                     /* the room's window covers the game's (a restart, a boot) */
 static DWORD s_cover_from, s_cover_t;     /* from when, and since when (a game that never says it is ready) */
+static uint32_t s_catch_f, s_catch_have;  /* a spectator's game catching up ('c'): its frame, the frames it has */
+static DWORD s_catch_t;                   /* when it last said so */
 static uint32_t s_game_match;             /* the match the room's game plays or watches (0: none) */
 static int   s_win_pending;               /* a result whose finish the game is still showing */
 /* The game has shown its finish (it says so with 'z', or it ended): the room covers it with the winner's screen. A
@@ -1037,6 +1040,15 @@ void mvc2_room_frame(void)
                 extern void mvc2_net_watch_info(uint32_t *frame, uint32_t *have);
                 mvc2_net_watch_info(&f, &have);
                 ready = f >= 3300 && have >= f && have - f <= 400;      /* caught up, past the walk (AUTO_VS_END) */
+                if (!ready) {   /* still catching up: says how far, once a second (the room keeps its screen up) */
+                    static DWORD t_said;
+                    if (GetTickCount() - t_said >= 1000) {
+                        char c[40];
+                        snprintf(c, sizeof c, "%u %u", f, have);
+                        send_text('c', c);
+                        t_said = GetTickCount();
+                    }
+                }
             } else if (s_match_arg) {
                 extern int mvc2_net_auto_versus_busy(void);
                 ready = mvc2_net_session() && mvc2_net_confirmed() > 30 && !mvc2_net_auto_versus_busy();
@@ -1352,6 +1364,14 @@ static void lobby_from_game(Msg *m)
     switch (m->type) {
     case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; win_cover(); break;
     case 'r': s_cover = 0; break;                          /* the game is ready to be seen */
+    case 'c': {                                             /* a spectator's game catching up: "<frame> <have>" */
+        unsigned f = 0, have = 0;
+        if (sscanf((const char *)m->d, "%u %u", &f, &have) == 2) {
+            if (f > s_catch_f || GetTickCount() - s_catch_t > 5000) s_cover_t = GetTickCount();   /* moving: not stuck */
+            s_catch_f = f; s_catch_have = have; s_catch_t = GetTickCount();
+        }
+        break;
+    }
     case 'k':
         if (m->n && m->d[0] == '2') { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
         else if (m->n && m->d[0] == 'T') { extern int mvc2_panel_chat_key(void); mvc2_panel_chat_key(); }
@@ -2230,7 +2250,10 @@ static void draw_board(HDC dc, const RECT *area)
     }
     {
         static const char *const dots[] = { "", ".", "..", "..." };
-        snprintf(t, sizeof t, "%s%s", s_closing ? "Leaving the room" : "Loading the game", dots[(now / 400) % 4]);
+        if (!s_closing && s_catch_have && now - s_catch_t < 3000)
+            snprintf(t, sizeof t, "Catching up with the match: %u%%%s", s_catch_f >= s_catch_have ? 100u : (unsigned)((uint64_t)s_catch_f * 100 / s_catch_have),
+                     dots[(now / 400) % 4]);
+        else snprintf(t, sizeof t, "%s%s", s_closing ? "Leaving the room" : "Loading the game", dots[(now / 400) % 4]);
         board_text(dc, f->key, UI_WHITE, r.left, r.top, r.right, r.bottom, t, DT_CENTER);
     }
 #undef X

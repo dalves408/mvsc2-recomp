@@ -503,6 +503,7 @@ static void jt_0007651E(void)
  * (mvc2_netplay.c), so a level of one's own changes nothing the other PC sees. */
 extern void sub_00207770(void);
 extern int mvc2_music_atten(void);
+extern void apu_music_begin(void), apu_music_end(void);   /* xboxrecomp apu_vp.c: not a sound effect (the effects level) */
 extern size_t xbox_GetMappedSize(void);
 static volatile uint32_t s_mus_obj[8];
 static int mus_obj_ok(uint32_t o) { return o >= 0x10000u && o + 0x100u < xbox_GetMappedSize(); }
@@ -519,7 +520,9 @@ static void music_setvol(void)
     }
     vol += mvc2_music_atten();
     KM32(g_esp + 8) = (uint32_t)(vol < -999 ? -999 : vol > 0 ? 0 : vol);
+    apu_music_begin();                                        /* the voice whose volume this sets is the music's */
     sub_00207770();
+    apu_music_end();
 }
 void mvc2_music_resend(void)
 {

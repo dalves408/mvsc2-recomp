@@ -597,6 +597,47 @@ void mvc2_music_volume_set(int pct)
     WritePrivateProfileStringA("sound", "music", v, ini);
     mvc2_music_resend();
 }
+/* The sound effects level, 0-100 (F1 > GAME > Effects volume; [sound] effects in settings.ini, default 100;
+ * MVC2_SFX_VOLUME for tests): every voice of the sound chip but the music's is scaled by it (the toolkit's
+ * apu_set_sfx_gain), heard as the square of its fraction like the music's. */
+static volatile LONG s_sfx_pct = -1, s_sfx_sent = -1;
+int mvc2_sfx_volume(void)
+{
+    if (s_sfx_pct < 0) {
+        char ini[MAX_PATH];
+        const char *e = getenv("MVC2_SFX_VOLUME");
+        int v;
+        music_ini(ini, sizeof ini);
+        v = e ? atoi(e) : (int)GetPrivateProfileIntA("sound", "effects", 100, ini);
+        InterlockedExchange(&s_sfx_pct, v < 0 ? 0 : v > 100 ? 100 : v);
+    }
+    return (int)s_sfx_pct;
+}
+void mvc2_sfx_volume_set(int pct)
+{
+    char ini[MAX_PATH], v[16];
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    InterlockedExchange(&s_sfx_pct, pct);
+    music_ini(ini, sizeof ini);
+    snprintf(v, sizeof v, "%d", pct);
+    WritePrivateProfileStringA("sound", "effects", v, ini);
+}
+/* Once a frame (mvc2_net_run_frame): the effects level to the sound chip when it changes, and the music's volume sent
+ * again, 4 times a second and when a voice the music played on went off: the sound chip marks a voice as the music's
+ * when the music's volume reaches it, and the console's DirectSound only passes a volume on to a buffer that plays
+ * (a track's first volume comes before it plays). */
+void mvc2_music_frame(void)
+{
+    extern void apu_set_sfx_gain(float g);
+    extern long apu_music_voice_offs(void);
+    extern void mvc2_music_resend(void);
+    static long offs;
+    static int n;
+    int p = mvc2_sfx_volume();
+    long o = apu_music_voice_offs();
+    if (p != s_sfx_sent) { apu_set_sfx_gain((float)(p / 100.0) * (float)(p / 100.0)); InterlockedExchange(&s_sfx_sent, p); }
+    if (o != offs || ++n >= 15) { offs = o; n = 0; mvc2_music_resend(); }
+}
 /* TEST (MVC2_MUSIC_STEPTEST=seconds,level): the level changes that long after the start, as the F1 slider changes it. */
 static DWORD WINAPI music_step_test(LPVOID unused)
 {

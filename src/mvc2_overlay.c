@@ -60,6 +60,8 @@ extern void mvc2_video_request(int scale, int hires, int sprite_filter, int smoo
 extern int mvc2_pack_count(void);
 extern int mvc2_music_volume(void);
 extern void mvc2_music_volume_set(int pct);
+extern int mvc2_sfx_volume(void);
+extern void mvc2_sfx_volume_set(int pct);
 extern void mvc2_pack_rescan(void);
 
 /* The pack is there: found by the renderer, or just installed from this menu (the renderer picks it up next). */
@@ -152,15 +154,15 @@ static int ini_delay(void)
 
 /* ---- the menu's lines ---------------------------------------------------- */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC,
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
        IT_NAME, IT_ADDR, IT_SEARCH, IT_JOIN, IT_LEAVE,            /* ROOM */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
        IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_ROOM, TAB_DIRECT, NTABS };
-#define LAYOUT_ROWS 13                   /* the most lines a tab has; the buttons go under them */
+#define LAYOUT_ROWS 14                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume",
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
     "Your name", "Server address", "Search for servers", "Join the server", "Leave the room",
     "Netplay", "Host's address", "Start",
     "Input delay", "Close menu", "Quit game" };
@@ -170,7 +172,7 @@ static const char *const TABS[NTABS] = { "GAME", "ROOM", "DIRECT" };
 static int tab_rows(int *out)
 {
     int n = 0, i;
-    if (s_tab == TAB_GAME) for (i = IT_RES; i <= IT_MUSIC; i++) out[n++] = i;
+    if (s_tab == TAB_GAME) for (i = IT_RES; i <= IT_SFX; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
         out[n++] = IT_NAME;
         out[n++] = IT_ADDR;
@@ -233,7 +235,7 @@ static int set_count(int i)
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
-    case IT_MUSIC: return 21;                                           /* 0-100 % in steps of 5 */
+    case IT_MUSIC: case IT_SFX: return 21;                              /* 0-100 % in steps of 5 */
     case IT_NMODE: return mvc2_net_session() ? 0 : 2;                  /* Host, Join */
     }
     return 0;
@@ -255,6 +257,7 @@ static int set_get(int i)
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
     case IT_MUSIC: return (mvc2_music_volume() + 2) / 5;
+    case IT_SFX: return (mvc2_sfx_volume() + 2) / 5;
     case IT_DELAY:
         if (mvc2_net_session()) return mvc2_net_delay_is_auto() ? 0 : mvc2_net_delay() + 1;
         return ini_delay() + 1;
@@ -271,7 +274,7 @@ static const char *set_text(int i)
     case IT_SPRITE: return SET_SPRITE[v];
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? SET_LEVEL[v] : "Needs a sprite filter";
     case IT_STRETCH: return SET_STRETCH[v];
-    case IT_MUSIC: return "";                   /* the bar shows it (draw_settings) */
+    case IT_MUSIC: case IT_SFX: return "";      /* the bar shows it (draw_settings) */
     case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
     case IT_HIRES:
         if (pack_ok()) return SET_OFFON[v];
@@ -381,6 +384,7 @@ static void set_put(int i, int v)
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
     case IT_MUSIC: mvc2_music_volume_set(v * 5); break;
+    case IT_SFX: mvc2_sfx_volume_set(v * 5); break;
     case IT_DELAY: {
         char val[16];
         if (v == 0) snprintf(val, sizeof val, "auto");
@@ -431,7 +435,7 @@ typedef struct { HDC sdc, mdc; HBITMAP bm; HGDIOBJ oldbm; uint32_t *px; int cw, 
 typedef struct { RECT r, l, rr; int it; } Hit;
 static Hit  s_hit[SET_ITEMS];
 static int  s_nhit;
-static RECT s_music_bar;                            /* the music volume's bar, for the mouse */
+static RECT s_vol_bar[2];                           /* the music's and the effects' volume bars, for the mouse */
 static RECT s_tab_r[NTABS], s_btn_r[2], s_quit_r[2], s_osk_rc[OSK_ROWS][OSK_COLS];
 static int  s_hover = -1, s_hover_tab = -1, s_hover_btn = -1, s_hover_key = -1, s_mouse_in;
 
@@ -497,7 +501,7 @@ static void canvas_end(Canvas *c, int dx, int dy, int dw, int dh)
  * size and scaled to the game window, so every line fits a 640x480 window too. */
 #define SET_BASE_W 790                   /* 600 of settings, the art column to their right */
 #define SET_CONTENT_W 600
-#define SET_BASE_H 636
+#define SET_BASE_H 667
 #define ROW_PITCH 31                     /* a settings line and the gap under it */
 #define QUIT_BASE_W 640
 #define QUIT_CONTENT_W 470
@@ -615,6 +619,11 @@ static void settings_hint(char *msg, size_t n)
                  "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
                  : "The game is paused while this menu is open: you hear the change when it closes.");
         return;
+    case IT_SFX:
+        snprintf(msg, n, "How loud the sound effects and voices are, from off to full; the music stays as it is. "
+                 "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
+                 : "The game is paused while this menu is open: you hear the change when it closes.");
+        return;
     case IT_DELAY:
         snprintf(msg, n, "Frames between pressing a button and the move, in a netplay match. Auto picks it from the ping (1 on "
                  "a LAN, 3 at 100 ms) and keeps adjusting during the match. More delay: fewer rollbacks.");
@@ -642,14 +651,19 @@ static void settings_hint(char *msg, size_t n)
                  "B closes.");
 }
 
-/* The music volume's line: a bar between the arrows, filled to the level, the level on it. */
+/* A volume line (music, effects): its level, set, bar. */
+static int vol_get(int it) { return it == IT_SFX ? mvc2_sfx_volume() : mvc2_music_volume(); }
+static void vol_set(int it, int v) { if (it == IT_SFX) mvc2_sfx_volume_set(v); else mvc2_music_volume_set(v); }
+static RECT *vol_bar_r(int it) { return &s_vol_bar[it == IT_SFX]; }
+
+/* A volume line: a bar between the arrows, filled to the level, the level on it. */
 static void music_bar(Canvas *c, const UiFonts *f, const Hit *h, int hot)
 {
     RECT t, fill_r;
-    int v = mvc2_music_volume(), in = ui_px(f, 2);
+    int v = vol_get(h->it), in = ui_px(f, 2);
     char pct[16];
     SetRect(&t, h->l.right + ui_px(f, 2), h->l.top + in, h->rr.left - ui_px(f, 2), h->l.bottom - in);
-    s_music_bar = t;
+    *vol_bar_r(h->it) = t;
     ui_round(c->mdc, &t, ui_px(f, 5), UI_BOX, hot ? UI_YELLOW : UI_EDGE, 1);
     fill_r = t;
     InflateRect(&fill_r, -ui_px(f, 2), -ui_px(f, 2));
@@ -659,12 +673,13 @@ static void music_bar(Canvas *c, const UiFonts *f, const Hit *h, int hot)
     ui_text(c->mdc, f->key, UI_WHITE, &t, pct, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
-/* The music volume from a point on its bar. */
-static int music_from_x(int x)
+/* A volume from a point on its bar. */
+static int music_from_x(int it, int x)
 {
-    int w = s_music_bar.right - s_music_bar.left, v;
-    if (w <= 0) return mvc2_music_volume();
-    v = (x - s_music_bar.left) * 100 / w;
+    const RECT *b = vol_bar_r(it);
+    int w = b->right - b->left, v;
+    if (w <= 0) return vol_get(it);
+    v = (x - b->left) * 100 / w;
     v = (v + 2) / 5 * 5;
     return v < 0 ? 0 : v > 100 ? 100 : v;
 }
@@ -707,7 +722,7 @@ static void draw_settings(void)
             ui_option_row(c.mdc, &f, &row, SET_LABEL[it], set_text(it), it == s_sel, it == s_hover && it != s_sel,
                           row_disabled(it), &h->l, &h->rr);
             h->r = row; h->it = it;
-            if (it == IT_MUSIC) music_bar(&c, &f, h, it == s_sel || it == s_hover);
+            if (it == IT_MUSIC || it == IT_SFX) music_bar(&c, &f, h, it == s_sel || it == s_hover);
             if (is_text_row(it)) {                  /* typed, not stepped: no arrows */
                 HBRUSH br = CreateSolidBrush(it == s_sel || it == s_hover ? UI_PANEL_HOT : UI_PANEL);
                 int a = ui_px(&f, 7);
@@ -1109,7 +1124,7 @@ static void settings_change(int i, int dir)
         draw();
         return;
     }
-    if (i == IT_MUSIC) {                            /* a slider: it stops at the ends */
+    if (i == IT_MUSIC || i == IT_SFX) {             /* a slider: it stops at the ends */
         int v = set_get(i) + dir;
         if (v >= 0 && v < n && dir) set_put(i, v);
         draw();
@@ -1146,9 +1161,9 @@ static void mouse_move(int x, int y)
                     if (PtInRect(&s_osk_rc[r][c], p)) key = r * OSK_COLS + (r == 4 ? osk_group(c) : c);
     } else
         for (k = 0; k < 2; k++) if (PtInRect(&s_quit_r[k], p)) btn = k;
-    if (s_settings && s_sel == IT_MUSIC && (GetKeyState(VK_LBUTTON) & 0x8000) && PtInRect(&s_music_bar, p)
-        && music_from_x(x) != mvc2_music_volume()) {   /* dragged along the bar */
-        mvc2_music_volume_set(music_from_x(x));
+    if (s_settings && (s_sel == IT_MUSIC || s_sel == IT_SFX) && (GetKeyState(VK_LBUTTON) & 0x8000)
+        && PtInRect(vol_bar_r(s_sel), p) && music_from_x(s_sel, x) != vol_get(s_sel)) {   /* dragged along the bar */
+        vol_set(s_sel, music_from_x(s_sel, x));
         draw();
     }
     if (hov != s_hover || tab != s_hover_tab || btn != s_hover_btn || key != s_hover_key) {
@@ -1188,7 +1203,7 @@ static void mouse_click(int x, int y)
             draw();
             return;
         }
-        if (h->it == IT_MUSIC && PtInRect(&s_music_bar, p)) { mvc2_music_volume_set(music_from_x(x)); draw(); return; }
+        if ((h->it == IT_MUSIC || h->it == IT_SFX) && PtInRect(vol_bar_r(h->it), p)) { vol_set(h->it, music_from_x(h->it, x)); draw(); return; }
         if (PtInRect(&h->l, p)) settings_change(h->it, -1);
         else if (PtInRect(&h->rr, p)) settings_change(h->it, +1);
         else settings_change(h->it, enter_dir(h->it));

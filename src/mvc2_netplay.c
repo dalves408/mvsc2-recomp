@@ -1602,7 +1602,9 @@ static void watch_frame(void)
     {
         static uint32_t tick;
         tick++;
-        if (behind > 600) runs = 8;                                          /* far behind: catch up */
+        static uint32_t most;
+        if (!most) { const char *v = getenv("MVC2_NET_WATCH_MAX"); most = v && atoi(v) > 1 ? (uint32_t)atoi(v) : 8; }   /* tests: a slow PC */
+        if (behind > 600) runs = most;                                       /* far behind: catch up */
         else if (behind < WATCH_BUFFER / 4) runs = tick % 4 ? 1 : 0;         /* running low: 75% speed */
         else if (behind < WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 0;        /* 90% */
         else if (behind > 3 * WATCH_BUFFER) runs = tick % 4 ? 1 : 2;         /* too much: 125% */
@@ -1648,7 +1650,9 @@ void mvc2_net_run_frame(void)
 {
     {   /* the lobby (mvc2_room.c): messages, the match's start and result; once per real frame */
         extern void mvc2_room_frame(void);
+        extern void mvc2_music_frame(void);
         mvc2_room_frame();
+        mvc2_music_frame();                                 /* the effects level; the music's voice (mvc2_music.c) */
     }
     switch (s_mode) {
     case M_OFF:
