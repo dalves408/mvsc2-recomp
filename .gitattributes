@@ -1,1 +1,4 @@
 patches/*.patch -text
+# run on Linux: Unix line endings in every checkout
+lobby/packaging/appimage/* text eol=lf
+lobby/packaging/mvc2-lobby.service text eol=lf

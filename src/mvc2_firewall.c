@@ -17,6 +17,7 @@
 #pragma comment(lib, "shell32.lib")
 
 #define FW_NAME "Marvel vs. Capcom 2 (MvC2 Recomp)"
+#define FW_SERVER "MvC2 Recomp server"           /* mvc2_server.exe and mvc2_server_cli.exe beside the game (lobby/) */
 
 enum { FW_UNKNOWN, FW_OPEN, FW_CLOSED, FW_ASKING, FW_DECLINED, FW_FAILED };
 static volatile LONG s_state, s_busy;
@@ -60,21 +61,40 @@ static void exe_path(char *p, size_t n)
 static void fw_remove(void)
 {
     run_hidden("netsh advfirewall firewall delete rule name=\"" FW_NAME "\"", NULL, 0);
+    run_hidden("netsh advfirewall firewall delete rule name=\"" FW_SERVER "\"", NULL, 0);
+}
+
+/* TCP and UDP in, every network, for one program: 1 if both were added. */
+static int fw_add_program(const char *name, const char *exe)
+{
+    char c[1200];
+    int bad = 0;
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"%s\" dir=in action=allow program=\"%s\" "
+             "protocol=TCP profile=any", name, exe);
+    bad |= run_hidden(c, NULL, 0) != 0;
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"%s\" dir=in action=allow program=\"%s\" "
+             "protocol=UDP profile=any", name, exe);
+    bad |= run_hidden(c, NULL, 0) != 0;
+    return !bad;
 }
 
 static int fw_add(void)
 {
-    char exe[MAX_PATH], c[1200];
-    int bad = 0;
+    static const char *const servers[] = { "mvc2_server.exe", "mvc2_server_cli.exe" };
+    char exe[MAX_PATH], srv[MAX_PATH + 32], *sl;
+    int ok, i;
     exe_path(exe, sizeof exe);
     fw_remove();
-    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_NAME "\" dir=in action=allow program=\"%s\" "
-             "protocol=TCP profile=any", exe);
-    bad |= run_hidden(c, NULL, 0) != 0;
-    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_NAME "\" dir=in action=allow program=\"%s\" "
-             "protocol=UDP profile=any", exe);
-    bad |= run_hidden(c, NULL, 0) != 0;
-    return !bad;
+    ok = fw_add_program(FW_NAME, exe);
+    /* the room server, when it is installed beside the game: players reach it the same way (its web page keeps its
+     * own limit, web_access) */
+    for (i = 0; i < 2; i++) {
+        snprintf(srv, sizeof srv, "%s", exe);
+        if ((sl = strrchr(srv, '\\')) == NULL) continue;
+        snprintf(sl + 1, sizeof srv - (size_t)(sl + 1 - srv), "%s", servers[i]);
+        if (GetFileAttributesA(srv) != INVALID_FILE_ATTRIBUTES) ok &= fw_add_program(FW_SERVER, srv);
+    }
+    return ok;
 }
 
 /* --open-firewall / --close-firewall: the exit code; -1: neither was asked. */

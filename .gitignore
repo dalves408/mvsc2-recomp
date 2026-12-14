@@ -59,6 +59,7 @@ Thumbs.db
 *_log.txt
 *.wav
 *.png
+!lobby/packaging/mvc2-server.png
 *.bmp
 
 

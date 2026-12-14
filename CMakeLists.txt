@@ -226,6 +226,9 @@ if(MVC2_RELEASE)
     target_compile_definitions(mvc2_texture_download PRIVATE Z7_NO_METHODS_FILTERS)
     target_link_libraries(mvc2_texture_download PRIVATE winhttp bcrypt shell32)
     target_include_directories(mvc2_config PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    # The room server for players who run their own: mvc2_server.exe (the icon in the notification area) and
+    # mvc2_server_cli.exe (the terminal), built beside the game (lobby/CMakeLists.txt; Linux builds it on its own).
+    add_subdirectory(lobby ${CMAKE_BINARY_DIR}/lobby)
 endif()
 
 # The texture pack this build installs, from installer/texture_payload.iss (written by scripts/build_texture_pack.py),

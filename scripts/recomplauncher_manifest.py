@@ -137,7 +137,8 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     archive = args.out / f'MvC2-v{args.version}-Windows-x64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as package:
-        for name in ('mvc2_recomp.exe', 'SDL3.dll', 'mvc2_import.exe', 'config.exe', 'mvc2_texture_download.exe'):
+        for name in ('mvc2_recomp.exe', 'SDL3.dll', 'mvc2_import.exe', 'config.exe', 'mvc2_texture_download.exe',
+                     'mvc2_server.exe', 'mvc2_server_cli.exe'):   # the room server: tray and terminal (lobby/)
             package.write(args.build / name, name)
         for picture in make_all(here / 'installer' / 'borders') + [here / 'installer' / 'borders' / 'README.txt']:
             package.write(picture, f'borders/{picture.name}')

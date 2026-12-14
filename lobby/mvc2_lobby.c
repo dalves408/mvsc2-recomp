@@ -8,6 +8,12 @@
  *
  *   mvc2_lobby [--data <folder>] [--port <n>]
  *   mvc2_lobby --install-service [--data <folder>] [--port <n>]     (Windows, as administrator; --uninstall-service)
+ *   mvc2_lobby -cli | console [command]                              (Linux: no tray icon | the running server's console)
+ *
+ * Windows also builds mvc2_server.exe (an icon in the notification area: lobby_tray.c) and mvc2_server_cli.exe (this,
+ * for a terminal or the service), shipped beside the game. On a Linux desktop the server has a tray icon, and every
+ * Linux server takes console commands through console.sock in its data folder (lobby_tray_linux.c);
+ * packaging/appimage builds the AppImage.
  *
  * As a Windows service ("MvC2Lobby", runs as Local Service, starts with Windows) the data folder is by default
  * %ProgramData%\MvC2 Lobby and the log goes to lobby.log in it. On Linux, packaging/mvc2-lobby.service runs it under
@@ -69,7 +75,9 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600          /* WSAPoll, inet_ntop */
 #endif
+#ifndef WIN32_LEAN_AND_MEAN                 /* the game's build sets it when it builds this beside the game */
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -1344,6 +1352,7 @@ static pthread_mutex_t g_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef _WIN32
 static DWORD WINAPI stdin_thread(LPVOID a)
 #else
+static void lx_poke(void);                  /* lobby_tray_linux.c: wakes the loop */
 static void *stdin_thread(void *a)
 #endif
 {
@@ -1353,6 +1362,9 @@ static void *stdin_thread(void *a)
         CMD_LOCK();
         if ((g_cmd_head + 1) % 16 != g_cmd_tail) { snprintf(g_cmd[g_cmd_head], sizeof g_cmd[0], "%s", line); g_cmd_head = (g_cmd_head + 1) % 16; }
         CMD_UNLOCK();
+#ifndef _WIN32
+        lx_poke();
+#endif
     }
     return 0;
 }
@@ -1477,7 +1489,9 @@ static void addr_text(const struct sockaddr_storage *ss, char *out, size_t n)
  * addresses): Tailscale and NetBird 100.64.0.0/10 (Tailscale's IPv6 fd7a:115c:a1e0::/48), Hamachi 25.0.0.0/8
  * (IPv6 2620:9b::/96), Radmin VPN 26.0.0.0/8. ZeroTier and SoftEther use private ranges: the "lan" access. At the start
  * the log names the VPNs found and the address players there use. */
-static int g_service;                /* Windows: run by the service manager */
+#ifdef _WIN32
+static int g_service;                /* run by the service manager */
+#endif
 enum { VPN_NONE, VPN_TS_NB, VPN_HAMACHI, VPN_RADMIN };
 static int vpn_range(const char *ip)
 {
@@ -1784,13 +1798,31 @@ static void default_data_dir(const char *argv0)
     {
         char exe[MAX_PATH], *sl;
         (void)argv0;
+        char old[MAX_PATH + 32];
         GetModuleFileNameA(NULL, exe, sizeof exe);
         if ((sl = strrchr(exe, '\\')) != NULL) *sl = 0;
-        snprintf(g_data, sizeof g_data, "%s\\data", exe);
+        /* "server" beside the exe: beside the game, its own "data" folder is the game's. A server that already keeps
+         * its settings in "data" (before 1.1.0) goes on using them. */
+        snprintf(old, sizeof old, "%s\\data\\lobby.ini", exe);
+        snprintf(g_data, sizeof g_data, GetFileAttributesA(old) != INVALID_FILE_ATTRIBUTES ? "%s\\data" : "%s\\server", exe);
     }
 #else
     (void)argv0;
-    snprintf(g_data, sizeof g_data, "/var/lib/mvc2-lobby");
+    /* root, or the service's folder open to this user: /var/lib/mvc2-lobby, as before. Anyone else (the tray on a
+     * desktop, the AppImage): ~/.local/share/mvc2-server. */
+    if (geteuid() == 0 || access("/var/lib/mvc2-lobby", W_OK) == 0) snprintf(g_data, sizeof g_data, "/var/lib/mvc2-lobby");
+    else {
+        const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
+        if (x && *x) snprintf(g_data, sizeof g_data, "%s/mvc2-server", x);
+        else if (h && *h) {
+            char share[560];
+            snprintf(share, sizeof share, "%s/.local", h);
+            mkdir(share, 0755);
+            snprintf(share, sizeof share, "%s/.local/share", h);
+            mkdir(share, 0755);
+            snprintf(g_data, sizeof g_data, "%s/.local/share/mvc2-server", h);
+        } else snprintf(g_data, sizeof g_data, "/var/lib/mvc2-lobby");
+    }
 #endif
 }
 
@@ -1969,10 +2001,19 @@ static int svc_uninstall(void)
     return 0;
 }
 
+#ifdef MVC2_TRAY
+static void tray_server_tick(void);
+#include "lobby_tray.c"
+#endif
+
 int main(int argc, char **argv)
 {
     int i, port = 0;
     const char *data = NULL;
+#ifdef MVC2_TRAY
+    if (tray_wants_icon(argc, argv)) return tray_main(argc, argv);
+    tray_console(argc, argv);
+#endif
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[i + 1];
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[i + 1]);
@@ -1992,8 +2033,29 @@ int main(int argc, char **argv)
 }
 #else
 static int server_main(int argc, char **argv);
-int main(int argc, char **argv) { return server_main(argc, argv); }
+#include "lobby_tray_linux.c"
+int main(int argc, char **argv)
+{
+    int rc;
+    if (argc >= 2 && !strcmp(argv[1], "console")) return lx_console_client(argc, argv);
+    rc = server_main(argc, argv);
+    lx_end(rc);
+    return rc;
+}
 #endif
+
+/* The program's name as it was started, for the usage text: mvc2_lobby, mvc2_server_cli. */
+static const char *prog_name(const char *argv0)
+{
+    static char n[64];
+    const char *b = argv0, *p;
+    char *dot;
+    for (p = argv0; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
+    snprintf(n, sizeof n, "%s", *b ? b : "mvc2_lobby");
+    dot = strrchr(n, '.');
+    if (dot && (!strcmp(dot, ".exe") || !strcmp(dot, ".EXE"))) *dot = 0;
+    return n;
+}
 
 static int server_main(int argc, char **argv)
 {
@@ -2002,7 +2064,10 @@ static int server_main(int argc, char **argv)
 #ifdef _WIN32
     WSADATA wd;
     WSAStartup(MAKEWORD(2, 2), &wd);
-    InitializeCriticalSection(&g_cmd_lock);
+    {   /* once (the tray's thread may run this after its window has queued a command) */
+        static int ready;
+        if (!ready) { InitializeCriticalSection(&g_cmd_lock); ready = 1; }
+    }
     if (!g_service) SetConsoleCtrlHandler(on_ctrl, TRUE);
     else {
         char d[MAX_PATH];
@@ -2025,18 +2090,36 @@ static int server_main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(g_data, sizeof g_data, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port_arg = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--service")) continue;
+        else if (!strcmp(argv[i], "--service") || !strcmp(argv[i], "-cli") || !strcmp(argv[i], "--cli") || !strcmp(argv[i], "/cli")) continue;
         else {
-            printf("usage: mvc2_lobby [--data <folder>] [--port <n>]\n"
+            printf(
+#ifdef MVC2_TRAY
+                   "usage: mvc2_server [--data <folder>] [--port <n>]          (the icon in the notification area)\n"
+                   "       mvc2_server -cli [--data <folder>] [--port <n>]     (in a console window; Ctrl+C stops it)\n"
+                   "       mvc2_server --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
+                   "       mvc2_server --uninstall-service\n"
+#elif !defined(_WIN32)
+                   "usage: %s [--data <folder>] [--port <n>]       (on a desktop, with an icon in the tray)\n"
+                   "       %s -cli [--data <folder>] [--port <n>]  (in this terminal only)\n"
+                   "       %s console [--data <folder>] [command]  (the running server's console)\n"
+#else
+                   "usage: %s [--data <folder>] [--port <n>]\n"
 #ifdef _WIN32
-                   "       mvc2_lobby --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
-                   "       mvc2_lobby --uninstall-service\n"
+                   "       %s --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
+                   "       %s --uninstall-service\n"
+#endif
+#endif
+#if !defined(MVC2_TRAY)
+                   , prog_name(argv[0]), prog_name(argv[0]), prog_name(argv[0])
 #endif
                    );
             return 2;
         }
     }
     make_dir(g_data);
+#ifndef _WIN32
+    if (lx_start(argc, argv)) return 3;              /* one server per data folder */
+#endif
 #ifdef _WIN32
     if (g_service) {                                  /* no console: the log goes to a file */
         char lp[600];
@@ -2067,8 +2150,11 @@ static int server_main(int argc, char **argv)
 #endif
     }
     while (!g_quit) {
-        struct pollfd pf[MAX_CONN + WEB_MAX + 3];
-        int map[MAX_CONN + WEB_MAX + 3], n = 0, r;
+        struct pollfd pf[MAX_CONN + WEB_MAX + 4];
+        int map[MAX_CONN + WEB_MAX + 4], n = 0, r;
+#ifndef _WIN32
+        if (lx_wake_fd() >= 0) { pf[n].fd = lx_wake_fd(); pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -4; }
+#endif
         if (g_us != SOCK_BAD) { udp_drain(); pf[n].fd = g_us; pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -3; }
         pf[n].fd = ls; pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -1;
         for (i = 0; i < MAX_CONN; i++) {
@@ -2090,6 +2176,9 @@ static int server_main(int argc, char **argv)
                 Client *c;
                 if (!pf[i].revents) continue;
                 if (map[i] == -3) { udp_drain(); continue; }
+#ifndef _WIN32
+                if (map[i] == -4) { lx_wake_drain(); continue; }
+#endif
                 if (map[i] == -1) { on_accept(ls); continue; }
                 if (map[i] < -1) { web_poll_event(map[i], pf[i].revents); continue; }
                 c = &g_c[map[i]];
@@ -2107,10 +2196,18 @@ static int server_main(int argc, char **argv)
             if (g_cmd_tail != g_cmd_head) { snprintf(line, sizeof line, "%s", g_cmd[g_cmd_tail]); g_cmd_tail = (g_cmd_tail + 1) % 16; have = 1; }
             CMD_UNLOCK();
             if (!have) break;
+#ifndef _WIN32
+            if (line[0] == 0x1d) { lx_cmd_mark(line); continue; }   /* a one-command console's command is done */
+#endif
             console_cmd(line);
         }
         tick();
         web_tick();
+#ifdef MVC2_TRAY
+        tray_server_tick();
+#elif !defined(_WIN32)
+        lx_tick();
+#endif
     }
     logf_("shutting down");
     for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'O', "the server is closing"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }

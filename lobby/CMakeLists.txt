@@ -14,14 +14,35 @@ add_custom_command(OUTPUT ${WEBUI_H}
 add_executable(mvc2_lobby mvc2_lobby.c ${WEBUI_H})
 target_include_directories(mvc2_lobby PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WIN32)
-    target_link_libraries(mvc2_lobby PRIVATE ws2_32 bcrypt advapi32 iphlpapi)
+    # What players get on Windows (in the game's installer and ZIP): mvc2_server.exe, the icon in the notification area
+    # (lobby_tray.c; -cli for a console window), and mvc2_server_cli.exe, the same server in the terminal it is started
+    # from. mvc2_lobby.exe is the plain build the scripts and tests use. Built beside the game when this folder is
+    # added from the game's CMakeLists.txt.
+    add_executable(mvc2_server WIN32 mvc2_lobby.c lobby_tray.c server.rc ${WEBUI_H})
+    target_compile_definitions(mvc2_server PRIVATE MVC2_TRAY)
+    add_executable(mvc2_server_cli mvc2_lobby.c server.rc ${WEBUI_H})
+    set_source_files_properties(lobby_tray.c PROPERTIES HEADER_FILE_ONLY TRUE)   # included by mvc2_lobby.c
+    foreach(t mvc2_lobby mvc2_server mvc2_server_cli)
+        target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+        target_link_libraries(${t} PRIVATE ws2_32 bcrypt advapi32 iphlpapi)
+        set_target_properties(${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+        if(MSVC)
+            # the C runtime linked in, so the server runs on a PC without the Visual C++ redistributable
+            set_property(TARGET ${t} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+            target_compile_options(${t} PRIVATE /W3)
+        endif()
+    endforeach()
+    target_link_libraries(mvc2_server PRIVATE shell32 user32 gdi32)
     if(MSVC)
-        # the C runtime linked in, so the server runs on a PC without the Visual C++ redistributable
-        set_property(TARGET mvc2_lobby PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        target_compile_options(mvc2_lobby PRIVATE /W3)
+        target_link_options(mvc2_server PRIVATE /ENTRY:mainCRTStartup)   # main(), as the other two
     endif()
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(mvc2_lobby PRIVATE Threads::Threads m)
-    target_compile_options(mvc2_lobby PRIVATE -Wall -Wextra -Wno-format-truncation -O2)   # truncating copies into fixed fields are intended
+    # dl: the tray icon's GTK and AppIndicator, loaded when the server starts on a desktop (lobby_tray_linux.c)
+    target_link_libraries(mvc2_lobby PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
+    target_compile_definitions(mvc2_lobby PRIVATE _GNU_SOURCE)                            # pipe2, accept4
+    target_compile_options(mvc2_lobby PRIVATE -Wall -Wextra -O2 $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)   # truncating copies into fixed fields are intended (GCC)
+    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c)
+    # the tray's icon, beside the program
+    configure_file(packaging/mvc2-server.png ${CMAKE_BINARY_DIR}/mvc2-server.png COPYONLY)
 endif()

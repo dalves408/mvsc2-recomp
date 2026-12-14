@@ -219,10 +219,11 @@ def main():
 
     for rc in ('mvc2.rc', 'config.rc'):
         set_rc_version(ROOT / 'resources' / rc, args.version)
+    set_rc_version(ROOT / 'lobby' / 'server.rc', args.version)   # mvc2_server.exe, mvc2_server_cli.exe
     if not args.skip_build:
         run('cmake', '-S', ROOT, '-B', BUILD, '-DMVC2_RELEASE=ON')
         run('cmake', '--build', BUILD, '--config', 'Release', '-j', '12', '--target', 'mvc2_recomp', 'mvc2_import', 'mvc2_config',
-            'mvc2_texture_download')
+            'mvc2_texture_download', 'mvc2_server', 'mvc2_server_cli')
     keep_symbols(args.version)
     wizard_images()
     import borders_art                        # the built-in borders, installed as <game>\borders
