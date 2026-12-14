@@ -24,7 +24,11 @@
  *
  * Protocol (TCP, one port): each message is a u32 little-endian length (of what follows), a type byte, a payload.
  * Control payloads are "key=value" lines (UTF-8); 'I' (inputs) is binary. Client to server:
- *   'H' hello      proto=1, build=<exe hash, hex>, id=<install ID, hex>, name=<name>, port=<netplay UDP port>
+ *   'H' hello      proto=1, build=<exe hash, hex>, id=<install ID, hex>, name=<name>, port=<netplay UDP port>,
+ *                  buttons=<Button Config> and buttons_t=<when it changed, unix time> (or buttons=- for a bot: the game's
+ *                  defaults always). A Button Config is 9 hex digits: what X, Y, A, B, White, Black, L and R do (0-11, the
+ *                  game's menu order) and COMMAND (0-1); see the game's mvc2_buttons.c
+ *   'T' buttons    buttons=, buttons_t=: the player changed theirs
  *   'R' ready      (get in line)           'U' unready (leave the line; a waiting winner gives up the spot)
  *   'C' chat       the text                'P' pong (echoes the server's ping payload)
  *   'S' status     match=<id>, state=running (the player's game is in the match), ping=<ms to the other player>
@@ -32,14 +36,17 @@
  *   'I' inputs     (the host only) u32 match, u32 first frame, u16 frame count, u16 bytes a frame, the frames
  * Server to client:
  *   'W' welcome    proto, you=<your number>, room, max, build     'E' refused: the reason (then closed)
+ *   'T' buttons    buttons=, buttons_t=: the server has a newer Button Config for this name (set on another PC); it is
+ *                  the player's from now on. The server keeps the newest per name in buttons.txt
  *   'K' kicked     the reason (then closed)                       'P' ping: 8 bytes, to echo
  *   'L' room       room, max, paused, streakcap, select, match=<id> <p1> <p2> <state> (or 0), people=<count>, line=<numbers>,
  *                  p=<number>\t<name>\t<ping>\t<streak>\t<flags> per person (flags: P playing, W waiting winner, M muted)
  *   'C' chat       id=<message id>, from=<number, 0 = server>, name, text
  *   'G' go         (to the two players) match, side=1|2, role=host|join, peer=<host address:port> (join),
  *                  port=<UDP port to host on>, select=<character select seconds>, unlock=0|1, auto=0|1 (walk the
- *                  menus to Versus' character select), p1, p2 (names), stage=<0-16> (the stages setting)
- *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers), unlock, stage: a match starts; its inputs
+ *                  menus to Versus' character select), p1, p2 (names), stage=<0-16> (the stages setting), b1, b2 (the Button Configs of the
+ *                  players in seats 1 and 2, fixed when the match starts; the defaults for one without)
+ *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers), unlock, stage, b1, b2: a match starts; its inputs
  *                  follow
  *   'I' inputs     as sent by the host
  *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2, then for ok how=ko|time, life1, life2
@@ -109,6 +116,7 @@ typedef int sock_t;
 #define CHAT_KEEP      100           /* chat lines sent to someone joining */
 #define CHAT_LEN       300
 #define NAME_LEN       24
+#define BUTTONS_DEFAULT "012367450"  /* the game's Button Config defaults (the hello's buttons=) */
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* small helpers */
@@ -471,6 +479,8 @@ typedef struct {
     char token[33];          /* lets its game come back after a restart (the hello's resume=) */
     int away;                /* its connection dropped: kept for RESUME_MS (no socket) */
     uint64_t t_away;
+    char buttons[10];        /* its Button Config (9 hex digits); empty: the game's defaults */
+    char bname[NAME_LEN + 1];  /* the name it is kept under: the one asked for (without a clash number) */
 } Client;
 
 static Client g_c[MAX_CONN];
@@ -501,6 +511,7 @@ typedef struct {
     int udp_known[2];
     uint64_t relayed[2];      /* bytes relayed from each side */
     int stage;                /* the stage, 0-16 */
+    char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
 static Match g_m;
 
@@ -737,8 +748,8 @@ static void send_view(Client *c, int catchup)
 {
     char t[512];
     uint32_t f = 0;
-    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
-             g_m.num[1], S.unlock_all, g_m.stage);
+    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d\nb1=%s\nb2=%s", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
+             g_m.num[1], S.unlock_all, g_m.stage, g_m.buttons[0], g_m.buttons[1]);
     send_text(c, 'V', t);
     while (catchup && f < g_m.frames) {
         uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
@@ -778,6 +789,7 @@ static void match_try_start(void)
         if (!pc[k]) { memset(&g_m, 0, sizeof g_m); return; }   /* left the room; can't happen: leaving takes them out of the line */
         snprintf(g_m.name[k], sizeof g_m.name[k], "%s", pc[k]->name);
         snprintf(g_m.install[k], sizeof g_m.install[k], "%s", pc[k]->install);
+        snprintf(g_m.buttons[k], sizeof g_m.buttons[k], "%s", pc[k]->buttons[0] ? pc[k]->buttons : BUTTONS_DEFAULT);
     }
     g_m.id = ++S.match_seq;
     g_m.stage = stage_draw();
@@ -786,9 +798,9 @@ static void match_try_start(void)
     g_m.t_start = now_ms();
     for (k = 0; k < 2; k++) {
         if (k == 0)
-            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage);
+            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, g_m.buttons[0], g_m.buttons[1]);
         else
-            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage);
+            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, g_m.buttons[0], g_m.buttons[1]);
         send_text(pc[k], 'G', t);
     }
     for (k = 0; k < MAX_CONN; k++)
@@ -1006,6 +1018,128 @@ static void send_welcome(Client *c, int motd)
     if (g_m.state != MS_NONE && !in_match(c->num)) send_view(c, 1);
 }
 
+/* ---- Button Configs: the newest per name, in buttons.txt ("name<TAB>config<TAB>unix time" per line) ------------------- */
+typedef struct { char name[NAME_LEN + 1]; char b[10]; long long t; } BtnRow;
+static BtnRow *g_btn;
+static int g_nbtn = -1, g_btn_cap;
+
+static int buttons_ok(const char *s)
+{
+    int i;
+    if (!s || strlen(s) != 9) return 0;
+    for (i = 0; i < 9; i++) {
+        int c = tolower((unsigned char)s[i]), v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (v < 0 || v > (i < 8 ? 11 : 1)) return 0;
+    }
+    return 1;
+}
+
+static void buttons_load(void)
+{
+    char path[600], line[200];
+    FILE *f;
+    if (g_nbtn >= 0) return;
+    g_nbtn = 0;
+    path_of(path, sizeof path, "buttons.txt");
+    if (!(f = fopen(path, "r"))) return;
+    while (fgets(line, sizeof line, f)) {
+        char *a = strchr(line, '\t'), *b = a ? strchr(a + 1, '\t') : NULL;
+        BtnRow r;
+        if (!b) continue;
+        *a = 0; *b = 0;
+        memset(&r, 0, sizeof r);
+        snprintf(r.name, sizeof r.name, "%s", line);
+        snprintf(r.b, sizeof r.b, "%s", a + 1);
+        r.t = atoll(b + 1);
+        if (!r.name[0] || !buttons_ok(r.b)) continue;
+        if (g_nbtn == g_btn_cap) {
+            BtnRow *n = (BtnRow *)realloc(g_btn, sizeof *g_btn * (size_t)(g_btn_cap ? g_btn_cap * 2 : 64));
+            if (!n) break;
+            g_btn = n; g_btn_cap = g_btn_cap ? g_btn_cap * 2 : 64;
+        }
+        g_btn[g_nbtn++] = r;
+    }
+    fclose(f);
+}
+
+static int strcasecmp_(const char *a, const char *b)
+{
+    for (; *a && tolower((unsigned char)*a) == tolower((unsigned char)*b); a++, b++) {}
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static BtnRow *buttons_find(const char *name)
+{
+    int i;
+    buttons_load();
+    for (i = 0; i < g_nbtn; i++) if (!strcasecmp_(g_btn[i].name, name)) return &g_btn[i];
+    return NULL;
+}
+
+static void buttons_store(const char *name, const char *b, long long t)
+{
+    BtnRow *r = buttons_find(name);
+    char path[600], tmp[620];
+    FILE *f;
+    int i;
+    if (!r) {
+        if (g_nbtn == g_btn_cap) {
+            BtnRow *n = (BtnRow *)realloc(g_btn, sizeof *g_btn * (size_t)(g_btn_cap ? g_btn_cap * 2 : 64));
+            if (!n) return;
+            g_btn = n; g_btn_cap = g_btn_cap ? g_btn_cap * 2 : 64;
+        }
+        r = &g_btn[g_nbtn++];
+        memset(r, 0, sizeof *r);
+        snprintf(r->name, sizeof r->name, "%s", name);
+    }
+    snprintf(r->b, sizeof r->b, "%s", b);
+    r->t = t;
+    path_of(path, sizeof path, "buttons.txt");
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!(f = fopen(tmp, "w"))) return;
+    for (i = 0; i < g_nbtn; i++) fprintf(f, "%s\t%s\t%lld\n", g_btn[i].name, g_btn[i].b, g_btn[i].t);
+    fclose(f);
+    remove(path);
+    rename(tmp, path);
+}
+
+/* The hello's Button Config (name: the name the player asked for, before a clash number). The newer of the player's and
+ * the server's is the one: a newer one here goes back to the player's game ('T'). */
+static void buttons_hello(Client *c, const char *text, const char *name)
+{
+    char b[16], v[32];
+    long long t = kv_get(text, "buttons_t", v, sizeof v) ? atoll(v) : 0;
+    BtnRow *r;
+    int have = kv_get(text, "buttons", b, sizeof b) != NULL;
+    c->buttons[0] = 0;
+    c->bname[0] = 0;
+    if (have && !strcmp(b, "-")) return;                       /* a bot: the defaults */
+    snprintf(c->bname, sizeof c->bname, "%s", name);
+    have = have && buttons_ok(b);
+    r = buttons_find(name);
+    if (r && (!have || r->t > t)) {
+        char m[64];
+        snprintf(c->buttons, sizeof c->buttons, "%s", r->b);
+        if (!have || strcmp(r->b, b)) {
+            snprintf(m, sizeof m, "buttons=%s\nbuttons_t=%lld", r->b, r->t);
+            send_text(c, 'T', m);
+        }
+    } else if (have) {
+        snprintf(c->buttons, sizeof c->buttons, "%s", b);
+        if (!r || strcmp(r->b, b) || r->t != t) buttons_store(name, b, t);
+    }
+}
+
+/* 'T': the player changed theirs; it is used from their next match. */
+static void on_buttons(Client *c, const char *text)
+{
+    char b[16], v[32];
+    if (!c->bname[0] || !kv_get(text, "buttons", b, sizeof b) || !buttons_ok(b)) return;
+    snprintf(c->buttons, sizeof c->buttons, "%s", b);
+    buttons_store(c->bname, b, kv_get(text, "buttons_t", v, sizeof v) ? atoll(v) : (long long)time(NULL));
+    logf_("%s changed their controls: %s", c->name, b);
+}
+
 static void on_hello(Client *c, const char *text)
 {
     char v[256], tok[64], name[NAME_LEN + 1];
@@ -1045,6 +1179,7 @@ static void on_hello(Client *c, const char *text)
             memcpy(c->chat_t, o->chat_t, sizeof c->chat_t);
             memset(o, 0, sizeof *o);
             send_welcome(c, 0);
+            buttons_hello(c, text, name);
             logf_("%s is back (%s)", c->name, c->ip);
             g_dirty = 1;
             return;
@@ -1074,6 +1209,7 @@ static void on_hello(Client *c, const char *text)
         to_hex(r, sizeof r, c->token);
     }
     send_welcome(c, 1);
+    buttons_hello(c, text, name);
     logf_("%s joined as %d from %s (install %s)", c->name, c->num, c->ip, c->install);
     server_say("%s joined", c->name);
     g_dirty = 1;
@@ -1179,6 +1315,7 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     } else if (type == 'Q') { room_leave(c, "left"); client_close(c, 1); }
     else if (type == 'C') on_chat(c, text);
     else if (type == 'S') on_status(c, text);
+    else if (type == 'T') { if (c->num) on_buttons(c, text); }
     else if (type == 'M') on_result(c, text);
     free(text);
 }

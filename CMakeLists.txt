@@ -84,6 +84,7 @@ set(GAME_SOURCES
     src/mvc2_diag.c
     src/mvc2_unlocks.c
     src/mvc2_vibrate.c
+    src/mvc2_buttons.c
     src/mvc2_borders.c
     src/mvc2_music.c
     src/mvc2_music_dec.c

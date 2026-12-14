@@ -416,6 +416,7 @@ void mvc2_net_pad_hook(void)
     extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
     extern void mvc2_bot_team_hook(void);           /* MVC2_BOT_TEAM: the teams, set while a match loads */
     mvc2_bot_team_hook();
+    { extern void mvc2_buttons_frame(void); mvc2_buttons_frame(); }   /* a room's match: each seat's Button Config */
     {   /* typing into the room's chat (mvc2_panel.c), on the keyboard or the pad's letter dial: the pads do nothing
          * in the game meanwhile */
         extern int mvc2_panel_typing(void);
@@ -698,6 +699,7 @@ void mvc2_net_title(const char *s) { note("%s", s); }
 
 /* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
 int mvc2_net_session(void) { return s_mode == M_NET; }
+int mvc2_net_offline(void) { return s_mode == M_OFF; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
 

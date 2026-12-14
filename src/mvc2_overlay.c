@@ -10,8 +10,11 @@
  * Choices are saved at once in data\settings.ini beside the game (mvc2_paths.c), [display]. Render scale and hi-res textures
  * apply when the game resumes; the others at once.
  *
- * Three tabs (Tab, Page Up/Down, LB/RB, or a click):
+ * Four tabs (Tab, Page Up/Down, LB/RB, or a click):
  *  - GAME: the display and game settings.
+ *  - CONTROLS: your Button Config, the game's OPTION > BUTTON CONFIG (what each pad button does, and COMMAND), kept for
+ *    you (mvc2_buttons.c): playing alone it is player 1's at once; in a room the server keeps it and it is yours from
+ *    your next match, in whichever seat you play.
  *  - ROOM, a lobby server's room (mvc2_room.c): your name, the server's address, a search that fills the address in
  *    (mvc2_find.c: this PC's networks and VPNs), Join, and Leave when in a room. Joining starts the game again in the
  *    room's window (mvc2_room_switch). [lobby] name and server, saved as typed.
@@ -157,22 +160,35 @@ static int ini_delay(void)
 enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
        IT_NAME, IT_ADDR, IT_SEARCH, IT_JOIN, IT_LEAVE,            /* ROOM */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
+       IT_BX, IT_BY, IT_BA, IT_BB, IT_BWHITE, IT_BBLACK, IT_BL, IT_BR, IT_BCMD, IT_BDEF,   /* CONTROLS */
        IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
-enum { TAB_GAME, TAB_ROOM, TAB_DIRECT, NTABS };
+enum { TAB_GAME, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
 #define LAYOUT_ROWS 14                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
     "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
     "Your name", "Server address", "Search for servers", "Join the server", "Leave the room",
     "Netplay", "Host's address", "Start",
+    "X button", "Y button", "A button", "B button", "RB (White)", "LB (Black)", "LT (L trigger)", "RT (R trigger)", "Command",
+    "Default settings",
     "Input delay", "Close menu", "Quit game" };
-static const char *const TABS[NTABS] = { "GAME", "ROOM", "DIRECT" };
+static const char *const TABS[NTABS] = { "GAME", "CONTROLS", "ROOM", "DIRECT" };
+
+/* CONTROLS: what a button does (the game's values, in its menu's order) and COMMAND. */
+static const char *const BTN_DOES[12] = { "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B",
+                                          "LP + HP", "LK + HK", "LP + LK", "HP + HK", "Partner A + B", "Taunt" };
+static const char *const BTN_CMD[2] = { "Normal", "Long" };
+extern int  mvc2_buttons_mine(uint8_t out[9]);
+extern void mvc2_buttons_set_mine(const uint8_t c[9]);
+extern int  mvc2_buttons_parse(const char *s, uint8_t out[9]);
+static int is_btn_row(int i) { return i >= IT_BX && i <= IT_BCMD; }
 
 /* The lines of the open tab, then Close and Quit. */
 static int tab_rows(int *out)
 {
     int n = 0, i;
     if (s_tab == TAB_GAME) for (i = IT_RES; i <= IT_SFX; i++) out[n++] = i;
+    else if (s_tab == TAB_CONTROLS) for (i = IT_BX; i <= IT_BDEF; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
         out[n++] = IT_NAME;
         out[n++] = IT_ADDR;
@@ -235,6 +251,8 @@ static int set_count(int i)
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
+    case IT_BX: case IT_BY: case IT_BA: case IT_BB: case IT_BWHITE: case IT_BBLACK: case IT_BL: case IT_BR: return 12;
+    case IT_BCMD: return 2;
     case IT_MUSIC: case IT_SFX: return 21;                              /* 0-100 % in steps of 5 */
     case IT_NMODE: return mvc2_net_session() ? 0 : 2;                  /* Host, Join */
     }
@@ -262,6 +280,11 @@ static int set_get(int i)
         if (mvc2_net_session()) return mvc2_net_delay_is_auto() ? 0 : mvc2_net_delay() + 1;
         return ini_delay() + 1;
     case IT_NMODE: return s_nmode;
+    }
+    if (is_btn_row(i)) {
+        uint8_t c[9];
+        mvc2_buttons_mine(c);
+        return c[i - IT_BX];
     }
     return 0;
 }
@@ -352,6 +375,15 @@ static const char *set_text(int i)
         else snprintf(t, sizeof t, "Join a host");
         return t;
     }
+    case IT_BX: case IT_BY: case IT_BA: case IT_BB: case IT_BWHITE: case IT_BBLACK: case IT_BL: case IT_BR:
+        return BTN_DOES[v % 12];
+    case IT_BCMD: return BTN_CMD[v & 1];
+    case IT_BDEF: {
+        uint8_t c[9], d[9];
+        mvc2_buttons_mine(c);
+        mvc2_buttons_parse("012367450", d);
+        return memcmp(c, d, 9) ? "Put them back" : "In use";
+    }
     case IT_NSTART: {
         static char t[96];
         char a[64];
@@ -394,6 +426,12 @@ static void set_put(int i, int v)
         break;
     }
     case IT_NMODE: s_nmode = v; s_join_armed = 0; ini_str("netplay", "role", v ? "join" : "host"); break;
+    }
+    if (is_btn_row(i)) {
+        uint8_t c[9];
+        mvc2_buttons_mine(c);
+        c[i - IT_BX] = (uint8_t)v;
+        mvc2_buttons_set_mine(c);
     }
     mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
 }
@@ -623,6 +661,15 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "How loud the sound effects and voices are, from off to full; the music stays as it is. "
                  "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
                  : "The game is paused while this menu is open: you hear the change when it closes.");
+        return;
+    case IT_BX: case IT_BY: case IT_BA: case IT_BB: case IT_BWHITE: case IT_BBLACK: case IT_BL: case IT_BR: case IT_BCMD:
+    case IT_BDEF:
+        if (mvc2_room_active())
+            snprintf(msg, n, "%sWhat each button does, as in the game's Button Config. The room's server keeps yours: it is used "
+                     "from your next match, as player 1 or player 2, on any PC you join from.", who);
+        else
+            snprintf(msg, n, "What each button does, as in the game's Button Config (player 1's: it changes there too). Kept for "
+                     "you: in a room it is yours as player 1 or player 2. The keyboard's keys are pad buttons (config.exe).");
         return;
     case IT_DELAY:
         snprintf(msg, n, "Frames between pressing a button and the move, in a netplay match. Auto picks it from the ping (1 on "
@@ -1100,6 +1147,14 @@ static void settings_change(int i, int dir)
     }
     if (i == IT_JOIN || i == IT_LEAVE) {
         if (dir == 0) net_join(i);
+        draw();
+        return;
+    }
+    if (i == IT_BDEF) {                             /* the game's defaults */
+        uint8_t d[9], c[9];
+        mvc2_buttons_parse("012367450", d);
+        mvc2_buttons_mine(c);
+        if (dir == 0 && memcmp(c, d, 9)) mvc2_buttons_set_mine(d);
         draw();
         return;
     }

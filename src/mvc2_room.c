@@ -22,7 +22,8 @@
  * itself. While the game shows, a banner over its top names player 1 and player 2 (banner_tick). The connection to the server stays: the room never sees the player leave. The command line the
  * game is started with adds:
  *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 [--lobby-auto 0|1]
- *   [--stage 0-16: the match's stage, the server's stages setting]
+ *   [--stage 0-16: the match's stage, the server's stages setting] [--buttons <p1>,<p2>: the two seats' Button Configs,
+ *   mvc2_buttons.c]
  *   (a match: the menus walked to Versus' character select), --lobby-after <pid of the game before>, and --host <port>
  *   or --join <address:port> for the players.
  *
@@ -284,8 +285,13 @@ static DWORD WINAPI room_thread(LPVOID unused)
         s_out_n = 0;
         s_connected = 1;
         LeaveCriticalSection(&s_lock);
-        snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
-                 s_token[0] ? "\nresume=" : "", s_token);
+        {
+            extern void mvc2_buttons_hello(char *out, size_t n);   /* your Button Config (mvc2_buttons.c) */
+            char btn[64];
+            mvc2_buttons_hello(btn, sizeof btn);
+            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
+                     s_token[0] ? "\nresume=" : "", s_token, btn);
+        }
         send_text('H', hello);
         logf_("connected to %s", s_server);
         while (!s_stop) {
@@ -352,7 +358,8 @@ static void build_cmd(const char *extra, wchar_t *exe, wchar_t *cmd)
     int argc = 0, i;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const wchar_t *with_value[] = { L"--join", L"--delay", L"--lobby", L"--lobby-token", L"--lobby-match", L"--lobby-watch",
-                                           L"--lobby-side", L"--unlock", L"--stage", L"--lobby-after", L"--lobby-auto", L"--lobby-child" };
+                                           L"--lobby-side", L"--unlock", L"--stage", L"--lobby-after", L"--lobby-auto", L"--lobby-child",
+                                           L"--buttons" };
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     _snwprintf(cmd, 4096, L"\"%ls\"", exe);
     for (i = 1; argv && i < argc; i++) {                  /* the command line, without the netplay and room switches */
@@ -903,6 +910,26 @@ static void inputs_keep(const uint8_t *d, size_t n)
     s_ib_n += 4 + n;
 }
 static void lobby_to_game(char type, const void *d, size_t n);
+/* A match's 'G' or 'V': the two seats' Button Configs (b1, b2) as the game's --buttons, or nothing (an older server). */
+static void buttons_arg(const char *t, char *out, size_t n)
+{
+    char b1[16], b2[16];
+    uint8_t c[9];
+    extern int mvc2_buttons_parse(const char *s, uint8_t out[9]);
+    out[0] = 0;
+    if (kv_get(t, "b1", b1, sizeof b1) && kv_get(t, "b2", b2, sizeof b2) && mvc2_buttons_parse(b1, c) && mvc2_buttons_parse(b2, c))
+        snprintf(out, n, " --buttons %s,%s", b1, b2);
+}
+
+/* Yours changed (mvc2_buttons.c): the server keeps it for your next match. */
+void mvc2_room_buttons_changed(const char *hex, long long t)
+{
+    char m[64];
+    if (!s_on) return;
+    snprintf(m, sizeof m, "buttons=%s\nbuttons_t=%lld", hex, t);
+    send_text('T', m);
+}
+
 static void on_message(Msg *m)
 {
     const char *t = (const char *)m->d;
@@ -918,6 +945,12 @@ static void on_message(Msg *m)
         break;
     case 'L': on_room(t); break;
     case 'B': on_board((const char *)m->d, m->n); break;
+    case 'T': {                                             /* your Button Config, newer on the server (another PC) */
+        extern void mvc2_buttons_from_server(const char *hex, long long t);
+        char b[16];
+        if (kv_get(t, "buttons", b, sizeof b)) mvc2_buttons_from_server(b, kv_get(t, "buttons_t", v, sizeof v) ? _atoi64(v) : 0);
+        break;
+    }
     case 'C': {
         char name[40], text[400];
         uint32_t id = kv_get(t, "id", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
@@ -935,7 +968,7 @@ static void on_message(Msg *m)
         break;
     }
     case 'G': {                                             /* this game plays the next match */
-        char role[8], peer[128], extra[600], unlock[8], autovs[8], stage[8];
+        char role[8], peer[128], extra[700], unlock[8], autovs[8], stage[8], btn[40];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         int side = kv_get(t, "side", v, sizeof v) ? atoi(v) : 0;
         if (!id || id == s_match_arg) break;               /* the match this game was started for */
@@ -950,6 +983,8 @@ static void on_message(Msg *m)
         else
             snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
                      peer, s_server, s_token, id, side, unlock, autovs, atoi(stage));
+        buttons_arg(t, btn, sizeof btn);
+        strncat(extra, btn, sizeof extra - strlen(extra) - 1);
         logf_("match %u: playing as player %d", id, side);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 1); break; }
         upload_flush();
@@ -957,13 +992,15 @@ static void on_message(Msg *m)
         break;
     }
     case 'V': {                                             /* a match starts (or is on): watch it from its first frame */
-        char extra[600], unlock[8], stage[8];
+        char extra[700], unlock[8], stage[8], btn[40];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         if (!id || id == s_watch_arg || id == s_match_arg) break;
         if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
         if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
         snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s --stage %d", s_server, s_token, id, unlock,
                  atoi(stage));
+        buttons_arg(t, btn, sizeof btn);
+        strncat(extra, btn, sizeof extra - strlen(extra) - 1);
         logf_("match %u starts: watching", id);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 0); break; }
         restart_soon(extra, 0);
@@ -1127,6 +1164,7 @@ void mvc2_room_init(void)
         else if (!_stricmp(a, "--unlock")) { s_unlock = atoi(n) != 0; i++; }
         else if (!_stricmp(a, "--stage")) { s_stage_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--lobby-auto")) { s_auto_arg = atoi(n) != 0; i++; }
+        else if (!_stricmp(a, "--buttons")) { extern void mvc2_buttons_set_seats(const char *); mvc2_buttons_set_seats(n); i++; }
         else if (!_stricmp(a, "--lobby-child")) {          /* a game in the lobby's window: its pipes and the window */
             unsigned long long pin = 0, pout = 0, wnd = 0;
             if (sscanf(n, "%llu,%llu,%llu", &pin, &pout, &wnd) == 3) {
@@ -2340,10 +2378,12 @@ static void draw_board(HDC dc, const RECT *area)
     }
     {
         static const char *const dots[] = { "", ".", "..", "..." };
-        if (!s_closing && s_catch_have && now - s_catch_t < 3000)
-            snprintf(t, sizeof t, "Catching up with the match: %u%%%s", s_catch_f >= s_catch_have ? 100u : (unsigned)((uint64_t)s_catch_f * 100 / s_catch_have),
+        /* catching up: a spectator that joined mid-match, more frames behind than a game that is current (the 400 of
+         * the ready check); a game that is current (a player's, or a spectator's from the match's start) loads */
+        if (!s_closing && s_catch_have && now - s_catch_t < 3000 && s_catch_have > s_catch_f + 400)
+            snprintf(t, sizeof t, "Catching up with the match: %u%%%s", (unsigned)((uint64_t)s_catch_f * 100 / s_catch_have),
                      dots[(now / 400) % 4]);
-        else snprintf(t, sizeof t, "%s%s", s_closing ? "Leaving the room" : "Loading the game", dots[(now / 400) % 4]);
+        else snprintf(t, sizeof t, "%s%s", s_closing ? "Leaving the room" : "Loading Next Match-Up", dots[(now / 400) % 4]);
         board_text(dc, f->key, UI_WHITE, r.left, r.top, r.right, r.bottom, t, DT_CENTER);
     }
 #undef X
