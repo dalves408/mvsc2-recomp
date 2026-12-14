@@ -25,11 +25,17 @@
 #define WM_LOGTEXT   (WM_APP + 2)   /* new text from the server */
 #define WM_SRV_DONE  (WM_APP + 3)   /* the server's thread has ended: wParam its exit code */
 #define WM_SRV_UP    (WM_APP + 4)   /* the server is listening */
+#include "mvc2_ui.h"                       /* the game's look: src/mvc2_ui.c */
 #define ID_CONSOLE 1001
 #define ID_WEB     1002
 #define ID_COPY    1003
 #define ID_STARTUP 1004
 #define ID_QUIT    1005
+#define ID_QR      1006
+#define ID_LANBTN  2101
+#define ID_PW1     2201
+#define ID_PW2     2202
+#define T_PW_WAIT  3                /* g_tw's timer: the new password reaches the server */
 #define ID_INPUT   2001
 #define ID_SEND    2002
 #define ID_LOG     2003
@@ -54,6 +60,118 @@ static HFONT  g_mono, g_ui;
 static char   g_chist[32][256];              /* the console's typed lines, Up / Down */
 static int    g_nchist, g_chpos;
 static WNDPROC g_in_proc;
+static HWND   g_pw, g_pw1, g_pw2;             /* the password window, its two boxes */
+static int    g_pw_after, g_pw_wait;          /* then: 1 open the web page, 2 the QR window */
+static HWND   g_qw;                           /* the QR window */
+static UiFonts g_uf;                          /* the game's look (src/mvc2_ui.c), as config.exe and the F1 menu */
+static HBRUSH g_box;                          /* UI_BOX: the text boxes */
+static HCURSOR g_hand;
+
+#include "lobby_qr.c"
+
+/* ---- the windows' look: the game's (src/mvc2_ui.c). Painted buttons; text boxes are EDIT controls on dark boxes ---- */
+
+typedef struct { RECT r; const char *text; int primary, hover, shown; } UiBtn;
+
+static int ui_btn_at(UiBtn *b, int n, int x, int y)
+{
+    POINT p;
+    int i;
+    p.x = x; p.y = y;
+    for (i = 0; i < n; i++) if (b[i].shown && PtInRect(&b[i].r, p)) return i;
+    return -1;
+}
+
+/* hover: 1 when it changed (repaint) */
+static int ui_btn_hover(UiBtn *b, int n, int x, int y)
+{
+    int i, at = ui_btn_at(b, n, x, y), ch = 0;
+    for (i = 0; i < n; i++) if (b[i].hover != (i == at)) { b[i].hover = i == at; ch = 1; }
+    return ch;
+}
+
+/* WM_MOUSEMOVE / WM_MOUSELEAVE for a window's buttons */
+static void ui_btn_mouse(HWND h, UINT m, LPARAM l, UiBtn *b, int n)
+{
+    TRACKMOUSEEVENT tm;
+    int x = m == WM_MOUSELEAVE ? -1 : (short)LOWORD(l), y = m == WM_MOUSELEAVE ? -1 : (short)HIWORD(l);
+    if (m == WM_MOUSEMOVE) { tm.cbSize = sizeof tm; tm.dwFlags = TME_LEAVE; tm.hwndTrack = h; tm.dwHoverTime = 0; TrackMouseEvent(&tm); }
+    if (ui_btn_hover(b, n, x, y)) InvalidateRect(h, NULL, FALSE);
+}
+
+static void ui_btns_draw(HDC dc, UiBtn *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) if (b[i].shown) ui_button(dc, &g_uf, &b[i].r, b[i].text, b[i].primary, 0, b[i].hover);
+}
+
+/* A whole window drawn off screen, then shown (no flicker; its EDIT children paint themselves) */
+static void ui_paint(HWND h, void (*draw)(HDC, const RECT *))
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps), mem = CreateCompatibleDC(dc);
+    RECT r;
+    HBITMAP bm;
+    HGDIOBJ old;
+    GetClientRect(h, &r);
+    bm = CreateCompatibleBitmap(dc, r.right, r.bottom);
+    old = SelectObject(mem, bm);
+    ui_background(mem, &r);
+    SetBkMode(mem, TRANSPARENT);
+    draw(mem, &r);
+    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bm);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+/* The height ui_note_box takes for this text at this width */
+static int ui_note_h(int w, const char *text)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateCompatibleBitmap(GetDC(NULL), w + 8, 600);
+    HGDIOBJ old = SelectObject(dc, bm);
+    RECT r = { 0, 0, w, 600 };
+    int h = ui_note_box(dc, &g_uf, &r, text);
+    SelectObject(dc, old);
+    DeleteObject(bm);
+    DeleteDC(dc);
+    return h;
+}
+
+/* A text box: a dark rounded box, the EDIT inside it */
+static void ui_edit_box(HDC dc, const RECT *r, int focused)
+{
+    ui_round(dc, r, ui_px(&g_uf, 8), UI_BOX, focused ? UI_EDGE : UI_BOX_EDGE, focused ? 2 : 1);
+}
+
+static HWND ui_edit(HWND p, const RECT *box, DWORD style, int id)
+{
+    int ih = ui_px(&g_uf, 22);
+    HWND c = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | style,
+                             box->left + ui_px(&g_uf, 12), box->top + (box->bottom - box->top - ih) / 2,
+                             box->right - box->left - ui_px(&g_uf, 24), ih, p, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_uf.body, TRUE);
+    return c;
+}
+
+static HWND ui_window(const wchar_t *cls, WNDPROC proc, const wchar_t *title, int w, int h, DWORD style, DWORD ex)
+{
+    WNDCLASSW wc;
+    RECT r = { 0, 0, w, h };
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hIcon = g_ico_l;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.lpszClassName = cls;
+    RegisterClassW(&wc);
+    AdjustWindowRectEx(&r, style, FALSE, ex);
+    return CreateWindowExW(ex, cls, title, style | WS_CLIPCHILDREN,
+                           (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)) / 2, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)) / 2,
+                           r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+}
 
 /* ---- what the server prints: a pipe in place of stdout, read here into the console and lobby.log ---- */
 
@@ -184,21 +302,28 @@ static void tray_icon(DWORD op, int balloon)
 }
 
 /* "<this PC's address>:<port>", the one other PCs on its network join (the address the default route leaves from). */
-static void tray_join_address(char *out, size_t n)
+/* This PC's address on the way out (no packet is sent) */
+static void tray_lan_ip(char *ip, size_t n)
 {
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     struct sockaddr_in a, me;
     int len = sizeof me;
-    char ip[64] = "127.0.0.1";
+    snprintf(ip, n, "127.0.0.1");
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_port = htons(53);
-    inet_pton(AF_INET, "192.0.2.1", &a.sin_addr);  /* nothing is sent: connect only picks the route */
+    inet_pton(AF_INET, "192.0.2.1", &a.sin_addr);
     if (s != INVALID_SOCKET) {
         if (!connect(s, (struct sockaddr *)&a, sizeof a) && !getsockname(s, (struct sockaddr *)&me, &len))
-            inet_ntop(AF_INET, &me.sin_addr, ip, sizeof ip);
+            inet_ntop(AF_INET, &me.sin_addr, ip, (socklen_t)n);
         closesocket(s);
     }
+}
+
+static void tray_join_address(char *out, size_t n)
+{
+    char ip[64];
+    tray_lan_ip(ip, sizeof ip);
     snprintf(out, n, "%s:%d", ip, S.port);
 }
 
@@ -260,11 +385,275 @@ static void tray_startup_set(int on)
     RegCloseKey(k);
 }
 
+/* ---- the web page: a first password, then opened signed in (a one-time code) ---- */
+
+static void pw_show(int after);
+static void qr_show(void);
+
+static void tray_web_open(void)
+{
+    char url[96], code[25];
+    web_code_new(code);
+    snprintf(url, sizeof url, "http://localhost:%d/k/%s", S.web_port, code);
+    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+}
+
 static void tray_web(void)
 {
-    char url[64];
-    snprintf(url, sizeof url, "http://localhost:%d/", S.web_port);
-    ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL);
+    if (!g_srv_up) return;
+    if (!g_web_has_pw) pw_show(1);
+    else tray_web_open();
+}
+
+static void tray_qr(void)
+{
+    if (!g_srv_up) return;
+    if (!g_web_has_pw) pw_show(2);
+    else qr_show();
+}
+
+/* g_tw's timer after OK in the password window: on once the server has the password */
+static void pw_wait_tick(void)
+{
+    if (g_web_has_pw) {
+        KillTimer(g_tw, T_PW_WAIT);
+        if (g_pw_after == 2) qr_show(); else tray_web_open();
+    } else if (++g_pw_wait > 80) {
+        KillTimer(g_tw, T_PW_WAIT);
+        MessageBoxA(NULL, "The server did not take the password. Try again, or look in the console.", "MvC2 server", MB_OK | MB_ICONWARNING);
+    }
+}
+
+/* "Open the web page (create a password to enable)": two password boxes; OK gives it to the server */
+static const char PW_NOTE[] = "Create a password for the server's web page, where you run the room. You sign in with it from a "
+                              "browser on this PC or another one. The QR code in the tray's menu signs your phone in without it.";
+static RECT g_pw_band, g_pw_note, g_pw_box1, g_pw_box2, g_pw_lab1, g_pw_lab2, g_pw_errr;
+static UiBtn g_pw_btn[2];                     /* OK, CANCEL */
+static char g_pw_err[120];
+
+static void pw_ok(void)
+{
+    wchar_t w1[160], w2[160];
+    char pw[400], cmd[420];
+    const char *err = NULL;
+    GetWindowTextW(g_pw1, w1, ARRAYSIZE(w1));
+    GetWindowTextW(g_pw2, w2, ARRAYSIZE(w2));
+    pw[0] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, w1, -1, pw, sizeof pw, NULL, NULL);
+    if (wcscmp(w1, w2)) err = "The two passwords are not the same. Try again.";
+    else if (strlen(pw) < 8) err = "A password needs at least 8 characters.";
+    else if (strlen(pw) > 127) err = "That password is too long (127 characters at most).";
+    if (err) { snprintf(g_pw_err, sizeof g_pw_err, "%s", err); InvalidateRect(g_pw, NULL, FALSE); }
+    else {
+        snprintf(cmd, sizeof cmd, "\x1e" "PW %s", pw);
+        tray_cmd_push(cmd);
+        g_pw_wait = 0;
+        SetTimer(g_tw, T_PW_WAIT, 100, NULL);
+        DestroyWindow(g_pw);
+    }
+    SecureZeroMemory(w1, sizeof w1); SecureZeroMemory(w2, sizeof w2);
+    SecureZeroMemory(pw, sizeof pw); SecureZeroMemory(cmd, sizeof cmd);
+}
+
+static void pw_draw(HDC dc, const RECT *r)
+{
+    HWND f = GetFocus();
+    (void)r;
+    ui_header(dc, &g_uf, &g_pw_band, "MVC2 RECOMP SERVER", "WEB PAGE PASSWORD", NULL, 0, 0, -1, NULL);
+    ui_note_box(dc, &g_uf, &g_pw_note, PW_NOTE);
+    ui_text(dc, g_uf.head, UI_TEXT, &g_pw_lab1, "PASSWORD (8 CHARACTERS OR MORE)", DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+    ui_edit_box(dc, &g_pw_box1, f == g_pw1);
+    ui_text(dc, g_uf.head, UI_TEXT, &g_pw_lab2, "THE SAME AGAIN", DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+    ui_edit_box(dc, &g_pw_box2, f == g_pw2);
+    if (g_pw_err[0]) ui_text(dc, g_uf.body, UI_RED_HOT, &g_pw_errr, g_pw_err, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    ui_btns_draw(dc, g_pw_btn, 2);
+}
+static void pw_paint_cb(HDC dc, const RECT *r) { pw_draw(dc, r); }
+
+static LRESULT CALLBACK pw_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ui_paint(h, pw_paint_cb); return 0;
+    case WM_CTLCOLOREDIT:
+        SetBkColor((HDC)w, UI_BOX);
+        SetTextColor((HDC)w, UI_WHITE);
+        return (LRESULT)g_box;
+    case WM_MOUSEMOVE: case WM_MOUSELEAVE: ui_btn_mouse(h, m, l, g_pw_btn, 2); return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) {
+            POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+            if (ui_btn_at(g_pw_btn, 2, p.x, p.y) >= 0) { SetCursor(g_hand); return TRUE; }
+        }
+        break;
+    case WM_LBUTTONUP:
+        switch (ui_btn_at(g_pw_btn, 2, (short)LOWORD(l), (short)HIWORD(l))) {
+        case 0: pw_ok(); break;
+        case 1: DestroyWindow(h); break;
+        }
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(w) == IDOK) { pw_ok(); return 0; }
+        if (LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; }
+        if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(h, NULL, FALSE);   /* the focused box's edge */
+        break;
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: g_pw = NULL; return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void pw_show(int after)
+{
+    g_pw_after = after;
+    if (!g_pw) {
+        int W = ui_px(&g_uf, 640), pad = ui_px(&g_uf, 30), y, bh = ui_px(&g_uf, 40), eh = ui_px(&g_uf, 40), lh = ui_px(&g_uf, 26);
+        SetRect(&g_pw_band, pad, ui_px(&g_uf, 18), W - pad, ui_px(&g_uf, 100));
+        y = g_pw_band.bottom + ui_px(&g_uf, 10);
+        SetRect(&g_pw_note, pad, y, W - pad, y + 10);
+        g_pw_note.bottom = y + ui_note_h(W - 2 * pad, PW_NOTE);
+        y = g_pw_note.bottom + ui_px(&g_uf, 14);
+        SetRect(&g_pw_lab1, pad, y, W - pad, y + lh); y += lh + ui_px(&g_uf, 4);
+        SetRect(&g_pw_box1, pad, y, W - pad, y + eh); y += eh + ui_px(&g_uf, 12);
+        SetRect(&g_pw_lab2, pad, y, W - pad, y + lh); y += lh + ui_px(&g_uf, 4);
+        SetRect(&g_pw_box2, pad, y, W - pad, y + eh); y += eh + ui_px(&g_uf, 6);
+        SetRect(&g_pw_errr, pad, y, W - pad, y + lh); y += lh + ui_px(&g_uf, 10);
+        memset(g_pw_btn, 0, sizeof g_pw_btn);
+        SetRect(&g_pw_btn[1].r, W - pad - ui_px(&g_uf, 150), y, W - pad, y + bh);
+        SetRect(&g_pw_btn[0].r, g_pw_btn[1].r.left - ui_px(&g_uf, 12) - ui_px(&g_uf, 150), y, g_pw_btn[1].r.left - ui_px(&g_uf, 12), y + bh);
+        g_pw_btn[0].text = "OK"; g_pw_btn[0].primary = 1; g_pw_btn[0].shown = 1;
+        g_pw_btn[1].text = "CANCEL"; g_pw_btn[1].shown = 1;
+        y += bh + pad;
+        g_pw_err[0] = 0;
+        g_pw = ui_window(L"MvC2ServerPassword", pw_proc, L"MvC2 server: the web page's password", W, y,
+                         WS_CAPTION | WS_SYSMENU, WS_EX_TOPMOST);
+        g_pw1 = ui_edit(g_pw, &g_pw_box1, ES_PASSWORD, ID_PW1);
+        g_pw2 = ui_edit(g_pw, &g_pw_box2, ES_PASSWORD, ID_PW2);
+    }
+    ShowWindow(g_pw, SW_SHOW);
+    SetForegroundWindow(g_pw);
+    SetFocus(g_pw1);
+}
+
+/* ---- the QR code: a one-time sign-in link for a phone on this PC's network ---- */
+
+static const char QR_NOTE[] = "Scan this with your phone's camera. It opens the server's web page signed in as the operator, "
+                              "with no password. The code works once and changes every 2 minutes.";
+static char g_qkey[25], g_qurl[160], g_qshown[96], g_qlast[120];
+static uint64_t g_qt;
+static QrCode g_qcode;
+static int g_qlan_was = -1;
+static RECT g_q_band, g_q_note, g_q_card, g_q_addr, g_q_last, g_q_warn;
+static UiBtn g_q_btn[1];                      /* LET THE LOCAL NETWORK IN */
+
+static void qr_new(void)
+{
+    char ip[64];
+    tray_lan_ip(ip, sizeof ip);
+    web_code_new(g_qkey);
+    snprintf(g_qshown, sizeof g_qshown, "http://%s:%d/", ip, S.web_port);
+    snprintf(g_qurl, sizeof g_qurl, "http://%s:%d/k/%s", ip, S.web_port, g_qkey);
+    if (!qr_encode(g_qurl, &g_qcode)) g_qcode.size = 0;
+    g_qt = now_ms();
+    if (g_qw) InvalidateRect(g_qw, NULL, FALSE);
+}
+
+static void qr_tick(void)
+{
+    char who[64];
+    int st = web_code_state(g_qkey, who, sizeof who);
+    if (st == 1) { snprintf(g_qlast, sizeof g_qlast, "Signed in: the browser at %s", who); qr_new(); }
+    else if (st < 0 || now_ms() - g_qt > 120000) qr_new();
+    if (g_qlan_was != g_web_lan) {
+        g_qlan_was = g_web_lan;
+        g_q_btn[0].shown = !g_web_lan;
+        g_q_btn[0].text = "LET THE LOCAL NETWORK IN";
+        InvalidateRect(g_qw, NULL, FALSE);
+    }
+}
+
+static void qr_draw(HDC dc, const RECT *r)
+{
+    (void)r;
+    ui_header(dc, &g_uf, &g_q_band, "MVC2 RECOMP SERVER", "PHONE SIGN-IN", NULL, 0, 0, -1, NULL);
+    ui_note_box(dc, &g_uf, &g_q_note, QR_NOTE);
+    ui_round(dc, &g_q_card, ui_px(&g_uf, 14), RGB(255, 255, 255), UI_EDGE, 3);
+    if (g_qcode.size) {
+        int n = g_qcode.size + 8, sc = (g_q_card.right - g_q_card.left - ui_px(&g_uf, 8)) / n, x0, y0, x, y;
+        HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+        x0 = g_q_card.left + (g_q_card.right - g_q_card.left - sc * g_qcode.size) / 2;
+        y0 = g_q_card.top + (g_q_card.bottom - g_q_card.top - sc * g_qcode.size) / 2;
+        for (y = 0; y < g_qcode.size; y++)
+            for (x = 0; x < g_qcode.size; x++)
+                if (g_qcode.m[y][x]) { RECT m = { x0 + x * sc, y0 + y * sc, x0 + (x + 1) * sc, y0 + (y + 1) * sc }; FillRect(dc, &m, black); }
+        DeleteObject(black);
+    }
+    ui_text(dc, g_uf.head, UI_WHITE, &g_q_addr, g_qshown, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (g_qlast[0]) ui_text(dc, g_uf.body, RGB(120, 230, 140), &g_q_last, g_qlast, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (!g_web_lan)
+        ui_text(dc, g_uf.body, UI_YELLOW, &g_q_warn, "The web page answers this PC only, so a phone cannot open it yet.",
+                DT_CENTER | DT_WORDBREAK);
+    else
+        ui_text(dc, g_uf.fine, UI_DIM, &g_q_warn, "The phone must be on this PC's network (its Wi-Fi). If the page does not open, "
+                "let mvc2_server through Windows Firewall on private networks.", DT_CENTER | DT_WORDBREAK);
+    ui_btns_draw(dc, g_q_btn, 1);
+}
+
+static LRESULT CALLBACK qr_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ui_paint(h, qr_draw); return 0;
+    case WM_TIMER: qr_tick(); return 0;
+    case WM_MOUSEMOVE: case WM_MOUSELEAVE: ui_btn_mouse(h, m, l, g_q_btn, 1); return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) {
+            POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+            if (ui_btn_at(g_q_btn, 1, p.x, p.y) >= 0) { SetCursor(g_hand); return TRUE; }
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (ui_btn_at(g_q_btn, 1, (short)LOWORD(l), (short)HIWORD(l)) == 0) {
+            g_q_btn[0].text = "ONE MOMENT...";
+            InvalidateRect(h, NULL, FALSE);
+            tray_cmd_push("\x1e" "LAN");
+        }
+        return 0;
+    case WM_COMMAND:
+        if (LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; }
+        break;
+    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_DESTROY: KillTimer(h, 1); g_qw = NULL; g_qlan_was = -1; return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void qr_show(void)
+{
+    if (!g_qw) {
+        int W = ui_px(&g_uf, 560), pad = ui_px(&g_uf, 30), y, cs = ui_px(&g_uf, 380), lh = ui_px(&g_uf, 28);
+        SetRect(&g_q_band, pad, ui_px(&g_uf, 18), W - pad, ui_px(&g_uf, 100));
+        y = g_q_band.bottom + ui_px(&g_uf, 10);
+        SetRect(&g_q_note, pad, y, W - pad, y + ui_note_h(W - 2 * pad, QR_NOTE));
+        y = g_q_note.bottom + ui_px(&g_uf, 16);
+        SetRect(&g_q_card, (W - cs) / 2, y, (W + cs) / 2, y + cs); y += cs + ui_px(&g_uf, 10);
+        SetRect(&g_q_addr, pad, y, W - pad, y + lh); y += lh;
+        SetRect(&g_q_last, pad, y, W - pad, y + lh); y += lh + ui_px(&g_uf, 4);
+        SetRect(&g_q_warn, pad, y, W - pad, y + ui_px(&g_uf, 44)); y += ui_px(&g_uf, 48);
+        memset(g_q_btn, 0, sizeof g_q_btn);
+        SetRect(&g_q_btn[0].r, (W - ui_px(&g_uf, 320)) / 2, y, (W + ui_px(&g_uf, 320)) / 2, y + ui_px(&g_uf, 42));
+        g_q_btn[0].primary = 1;
+        g_q_btn[0].text = "LET THE LOCAL NETWORK IN";
+        y += ui_px(&g_uf, 42) + pad;
+        g_qw = ui_window(L"MvC2ServerQR", qr_proc, L"MvC2 server: sign in on your phone", W, y,
+                         WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 0);
+        g_qlast[0] = 0;
+        qr_new();
+        qr_tick();
+        SetTimer(g_qw, 1, 1000, NULL);
+    }
+    ShowWindow(g_qw, IsIconic(g_qw) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g_qw);
 }
 
 static void tray_quit(void)
@@ -349,26 +738,61 @@ static LRESULT CALLBACK con_input_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return CallWindowProcW(g_in_proc, h, m, w, l);
 }
 
+static RECT g_c_band, g_c_logbox, g_c_inbox;
+static UiBtn g_c_btn[1];                      /* SEND */
+
 static void con_layout(HWND h)
 {
     RECT r;
-    int pad = 8, ih = 28, bw = 80;
+    int pad = ui_px(&g_uf, 20), ih = ui_px(&g_uf, 40), bw = ui_px(&g_uf, 120), in = ui_px(&g_uf, 10);
     GetClientRect(h, &r);
-    MoveWindow(g_clog, pad, pad, r.right - 2 * pad, r.bottom - 3 * pad - ih, TRUE);
-    MoveWindow(g_cin, pad, r.bottom - pad - ih, r.right - 3 * pad - bw, ih, TRUE);
-    MoveWindow(g_csend, r.right - pad - bw, r.bottom - pad - ih, bw, ih, TRUE);
+    SetRect(&g_c_band, pad + ui_px(&g_uf, 10), ui_px(&g_uf, 14), r.right - pad, ui_px(&g_uf, 96));
+    SetRect(&g_c_logbox, pad, g_c_band.bottom + ui_px(&g_uf, 8), r.right - pad, r.bottom - 2 * pad - ih + ui_px(&g_uf, 8));
+    SetRect(&g_c_inbox, pad, r.bottom - pad - ih, r.right - 2 * pad - bw + ui_px(&g_uf, 8), r.bottom - pad);
+    SetRect(&g_c_btn[0].r, r.right - pad - bw, r.bottom - pad - ih, r.right - pad, r.bottom - pad);
+    g_c_btn[0].text = "SEND"; g_c_btn[0].primary = 1; g_c_btn[0].shown = 1;
+    MoveWindow(g_clog, g_c_logbox.left + in, g_c_logbox.top + in, g_c_logbox.right - g_c_logbox.left - 2 * in,
+               g_c_logbox.bottom - g_c_logbox.top - 2 * in, TRUE);
+    MoveWindow(g_cin, g_c_inbox.left + ui_px(&g_uf, 12), g_c_inbox.top + (ih - ui_px(&g_uf, 22)) / 2,
+               g_c_inbox.right - g_c_inbox.left - ui_px(&g_uf, 24), ui_px(&g_uf, 22), TRUE);
+    InvalidateRect(h, NULL, FALSE);
+}
+
+static void con_draw(HDC dc, const RECT *r)
+{
+    char title[96];
+    (void)r;
+    snprintf(title, sizeof title, "CONSOLE");
+    ui_header(dc, &g_uf, &g_c_band, S.name, title, NULL, 0, 0, -1, NULL);
+    ui_round(dc, &g_c_logbox, ui_px(&g_uf, 10), UI_BOX, UI_BOX_EDGE, 1);
+    ui_edit_box(dc, &g_c_inbox, GetFocus() == g_cin);
+    ui_btns_draw(dc, g_c_btn, 1);
 }
 
 static LRESULT CALLBACK con_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_SIZE: con_layout(h); return 0;
-    case WM_COMMAND: if (LOWORD(w) == ID_SEND) { con_send(); SetFocus(g_cin); } return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ui_paint(h, con_draw); return 0;
+    case WM_MOUSEMOVE: case WM_MOUSELEAVE: ui_btn_mouse(h, m, l, g_c_btn, 1); return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) {
+            POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+            if (ui_btn_at(g_c_btn, 1, p.x, p.y) >= 0) { SetCursor(g_hand); return TRUE; }
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (ui_btn_at(g_c_btn, 1, (short)LOWORD(l), (short)HIWORD(l)) == 0) { con_send(); SetFocus(g_cin); }
+        return 0;
+    case WM_COMMAND:
+        if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(h, NULL, FALSE);
+        return 0;
     case WM_SETFOCUS: SetFocus(g_cin); return 0;
     case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT:
-        SetTextColor((HDC)w, RGB(220, 226, 240));
-        SetBkColor((HDC)w, RGB(14, 16, 28));
-        return (LRESULT)g_dark;
+        SetTextColor((HDC)w, (HWND)l == g_cin ? UI_WHITE : UI_TEXT);
+        SetBkColor((HDC)w, UI_BOX);
+        return (LRESULT)g_box;
     case WM_CLOSE: ShowWindow(h, SW_HIDE); return 0;   /* the server goes on: Quit is in the icon's menu */
     }
     return DefWindowProcW(h, m, w, l);
@@ -384,21 +808,19 @@ static void con_show(void)
         wc.hInstance = GetModuleHandleW(NULL);
         wc.hIcon = g_ico_l;
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wc.hbrBackground = g_dark;
+        wc.hbrBackground = NULL;
         wc.lpszClassName = L"MvC2ServerConsole";
         RegisterClassW(&wc);
         MultiByteToWideChar(CP_UTF8, 0, S.name, -1, name, ARRAYSIZE(name));
         swprintf(title, ARRAYSIZE(title), L"MvC2 server: %ls", name);
-        g_cw = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 980, 560, NULL, NULL, wc.hInstance, NULL);
+        g_cw = CreateWindowExW(0, wc.lpszClassName, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 640,
+                               NULL, NULL, wc.hInstance, NULL);
         g_clog = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                                  0, 0, 10, 10, g_cw, (HMENU)(INT_PTR)ID_LOG, wc.hInstance, NULL);
-        g_cin = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        g_cin = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                 0, 0, 10, 10, g_cw, (HMENU)(INT_PTR)ID_INPUT, wc.hInstance, NULL);
-        g_csend = CreateWindowExW(0, L"BUTTON", L"Send", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                  0, 0, 10, 10, g_cw, (HMENU)(INT_PTR)ID_SEND, wc.hInstance, NULL);
         SendMessageW(g_clog, WM_SETFONT, (WPARAM)g_mono, TRUE);
         SendMessageW(g_cin, WM_SETFONT, (WPARAM)g_mono, TRUE);
-        SendMessageW(g_csend, WM_SETFONT, (WPARAM)g_ui, TRUE);
         SendMessageW(g_clog, EM_SETLIMITTEXT, 0, 0);
         SendMessageW(g_cin, EM_SETCUEBANNER, TRUE, (LPARAM)L"A command for the server (help lists them), then Enter");
         g_in_proc = (WNDPROC)SetWindowLongPtrW(g_cin, GWLP_WNDPROC, (LONG_PTR)con_input_proc);
@@ -444,7 +866,9 @@ static void tray_menu(int x, int y)
     tray_join_address(addr, sizeof addr);
     snprintf(label, sizeof label, "Copy the join address (%s)", addr);
     AppendMenuA(m, MF_STRING, ID_CONSOLE, "Console");
-    AppendMenuA(m, MF_STRING, ID_WEB, "Open the web page");
+    AppendMenuA(m, MF_STRING | (g_srv_up ? 0 : MF_GRAYED), ID_WEB,
+                g_web_has_pw ? "Open the web page" : "Open the web page (create a password to enable)");
+    AppendMenuA(m, MF_STRING | (g_srv_up ? 0 : MF_GRAYED), ID_QR, "QR code: sign in on your phone");
     AppendMenuA(m, MF_STRING, ID_COPY, label);
     AppendMenuA(m, MF_SEPARATOR, 0, NULL);
     AppendMenuA(m, MF_STRING | (st == 1 ? MF_CHECKED : 0), ID_STARTUP,
@@ -456,6 +880,7 @@ static void tray_menu(int x, int y)
     switch (TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, g_tw, NULL)) {
     case ID_CONSOLE: con_show(); break;
     case ID_WEB: tray_web(); break;
+    case ID_QR: tray_qr(); break;
     case ID_COPY: tray_copy(addr); break;
     case ID_STARTUP: tray_startup_set(st != 1); break;
     case ID_QUIT: tray_quit(); break;
@@ -487,7 +912,10 @@ static LRESULT CALLBACK tray_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         tray_icon(NIM_MODIFY, 1);
         SetTimer(h, 1, 2000, NULL);
         return 0;
-    case WM_TIMER: tray_icon(NIM_MODIFY, 0); return 0;
+    case WM_TIMER:
+        if (w == T_PW_WAIT) pw_wait_tick();
+        else tray_icon(NIM_MODIFY, 0);
+        return 0;
     case WM_SRV_DONE:
         KillTimer(h, 1);
         tray_icon(NIM_DELETE, 0);
@@ -547,6 +975,10 @@ static int tray_main(int argc, char **argv)
     g_dark = CreateSolidBrush(RGB(14, 16, 28));
     g_mono = CreateFontA(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, "Consolas");
     g_ui = CreateFontA(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    ui_fonts_make(&g_uf, 0.8f);
+    g_box = CreateSolidBrush(UI_BOX);
+    g_hand = LoadCursor(NULL, IDC_HAND);
+    g_web_tray = 1;                                 /* the first password comes from "Open the web page" */
     g_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = tray_proc;
@@ -560,6 +992,8 @@ static int tray_main(int argc, char **argv)
     CloseHandle(th);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
         if (g_cw && IsDialogMessageA(g_cw, &msg)) continue;
+        if (g_pw && IsDialogMessageW(g_pw, &msg)) continue;
+        if (g_qw && IsDialogMessageW(g_qw, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }

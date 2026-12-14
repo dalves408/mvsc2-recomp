@@ -2193,9 +2193,15 @@ static int server_main(int argc, char **argv)
             char line[512];
             int have = 0;
             CMD_LOCK();
-            if (g_cmd_tail != g_cmd_head) { snprintf(line, sizeof line, "%s", g_cmd[g_cmd_tail]); g_cmd_tail = (g_cmd_tail + 1) % 16; have = 1; }
+            if (g_cmd_tail != g_cmd_head) {
+                snprintf(line, sizeof line, "%s", g_cmd[g_cmd_tail]);
+                memset(g_cmd[g_cmd_tail], 0, sizeof g_cmd[0]);       /* a password from the tray stays nowhere */
+                g_cmd_tail = (g_cmd_tail + 1) % 16;
+                have = 1;
+            }
             CMD_UNLOCK();
             if (!have) break;
+            if (line[0] == 0x1e) { web_tray_cmd(line + 1); memset(line, 0, sizeof line); continue; }
 #ifndef _WIN32
             if (line[0] == 0x1d) { lx_cmd_mark(line); continue; }   /* a one-command console's command is done */
 #endif

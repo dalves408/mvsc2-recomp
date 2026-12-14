@@ -47,6 +47,16 @@ static sock_t g_wls = SOCK_BAD;
 typedef struct { char ip[64]; uint64_t t[5]; } LoginFails;
 static LoginFails g_fails[32];
 
+/* The tray (lobby_tray.c, lobby_tray_linux.c). Its first run makes the operator with no password: the tray's
+ * "Open the web page (create a password to enable)" asks for one. A server without the tray makes a random one and
+ * prints it, as before. The tray signs browsers in with one-time codes, /k/<code>: Open the web page on this PC, the
+ * QR code on a phone. A code works once and for 3 minutes; the tray's thread makes them (under CMD_LOCK). */
+static int g_web_tray;
+static volatile int g_web_has_pw;            /* an operator has a password (the tray's menu) */
+static volatile int g_web_lan;               /* the local network may open the page (the QR window) */
+typedef struct { char code[25]; uint64_t t; int used; char who[64]; } SignCode;
+static SignCode g_codes[8];
+
 static double g_cpu_pct;
 static double g_out_kbs;
 
@@ -190,24 +200,30 @@ static void web_load(void)
     }
     if (!g_nacc) {                                   /* first run: the operator's account */
         const char *pw = getenv("MVC2_LOBBY_ADMIN_PASSWORD");
-        char gen[16];
         Account *a = &g_acc[g_nacc++];
         memset(a, 0, sizeof *a);
         snprintf(a->name, sizeof a->name, "operator");
         a->role = ROLE_OP;
         a->stats = 1;
-        if (!pw || !*pw) {
-            static const char al[] = "abcdefghijkmnpqrstuvwxyzACDEFGHJKLMNPQRTUVWXY34679";
-            uint8_t r[12];
-            int i;
-            random_bytes(r, sizeof r);
-            for (i = 0; i < 12; i++) gen[i] = al[r[i] % (sizeof al - 1)];
-            gen[12] = 0;
-            pw = gen;
-            logf_("web UI: first run, account \"operator\" made with the password %s (change it in the web UI)", gen);
-        } else logf_("web UI: first run, account \"operator\" made with MVC2_LOBBY_ADMIN_PASSWORD");
-        acct_set_password(a, pw);
+        if (pw && *pw) { acct_set_password(a, pw); logf_("web UI: first run, account \"operator\" made with MVC2_LOBBY_ADMIN_PASSWORD"); }
+        else if (g_web_tray) logf_("web UI: first run, account \"operator\" made; its password: the tray's \"Open the web page\"");
         accounts_save();
+    }
+    {   /* an operator with no password yet (made by the tray) and no tray now: a random one, printed */
+        int i;
+        for (i = 0; i < g_nacc && !g_web_tray; i++)
+            if (g_acc[i].role == ROLE_OP && !g_acc[i].hash[0]) {
+                static const char al[] = "abcdefghijkmnpqrstuvwxyzACDEFGHJKLMNPQRTUVWXY34679";
+                uint8_t r[12];
+                char gen[16];
+                int k;
+                random_bytes(r, sizeof r);
+                for (k = 0; k < 12; k++) gen[k] = al[r[k] % (sizeof al - 1)];
+                gen[12] = 0;
+                acct_set_password(&g_acc[i], gen);
+                accounts_save();
+                logf_("web UI: account \"%s\" made with the password %s (change it in the web UI)", g_acc[i].name, gen);
+            }
     }
     path_of(p, sizeof p, "sessions.txt");
     g_nses = 0;
@@ -296,7 +312,7 @@ static const char *header_get(const char *head, const char *name, char *out, siz
 static void web_send(WebConn *w, int code, const char *ctype, const void *body, size_t n, const char *extra)
 {
     char h[512];
-    const char *st = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 429 ? "Too Many Requests" : "Bad Request";
+    const char *st = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 429 ? "Too Many Requests" : code == 303 ? "See Other" : "Bad Request";
     snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nCache-Control: no-store\r\n"
              "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n%s\r\n",
              code, st, ctype, (unsigned)n, extra ? extra : "");
@@ -622,6 +638,105 @@ static void login_failed(const char *ip)
     g_fails[slot].t[4] = now_ms();
 }
 
+/* A new session for this browser: its cookie in extra. */
+static void session_new(WebConn *w, const Account *t, char *extra, size_t n)
+{
+    Session *s;
+    uint8_t r[32];
+    if (g_nses >= (int)(sizeof g_ses / sizeof g_ses[0])) {      /* the least recently used goes */
+        int i, o = 0;
+        for (i = 1; i < g_nses; i++) if (g_ses[i].last < g_ses[o].last) o = i;
+        g_ses[o] = g_ses[--g_nses];
+    }
+    s = &g_ses[g_nses++];
+    random_bytes(r, sizeof r);
+    to_hex(r, sizeof r, s->tok);
+    snprintf(s->acct, sizeof s->acct, "%s", t->name);
+    s->created = s->last = (long long)time(NULL);
+    snprintf(s->ip, sizeof s->ip, "%s", w->ip);
+    sessions_save();
+    snprintf(extra, n, "Set-Cookie: mvc2s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d\r\n", s->tok, SESSION_DAYS * 86400);
+}
+
+/* ---- one-time sign-in codes (any thread) ---- */
+
+static void web_code_new(char out[25])
+{
+    uint8_t r[12];
+    int i, slot = 0;
+    uint64_t now = now_ms();
+    random_bytes(r, sizeof r);
+    to_hex(r, sizeof r, out);
+    CMD_LOCK();
+    for (i = 0; i < 8; i++) {
+        if (!g_codes[i].code[0] || now - g_codes[i].t > 180000) { slot = i; break; }
+        if (g_codes[i].t < g_codes[slot].t) slot = i;
+    }
+    memset(&g_codes[slot], 0, sizeof g_codes[slot]);
+    snprintf(g_codes[slot].code, sizeof g_codes[slot].code, "%s", out);
+    g_codes[slot].t = now;
+    CMD_UNLOCK();
+}
+
+/* 1: a good code, now used (by who) */
+static int web_code_use(const char *code, const char *who)
+{
+    int i, ok = 0;
+    uint64_t now = now_ms();
+    if (strlen(code) != 24) return 0;
+    CMD_LOCK();
+    for (i = 0; i < 8; i++)
+        if (g_codes[i].code[0] && !g_codes[i].used && same_bytes((const uint8_t *)g_codes[i].code, (const uint8_t *)code, 24)) {
+            ok = now - g_codes[i].t <= 180000;
+            g_codes[i].used = 1;
+            snprintf(g_codes[i].who, sizeof g_codes[i].who, "%s", who);
+        }
+    CMD_UNLOCK();
+    return ok;
+}
+
+/* The QR window asks: 1 used (who in out), 0 waiting, -1 gone (old or unknown) */
+static int web_code_state(const char *code, char *who, size_t n)
+{
+    int i, st = -1;
+    CMD_LOCK();
+    for (i = 0; i < 8; i++)
+        if (g_codes[i].code[0] && !strcmp(g_codes[i].code, code)) {
+            if (g_codes[i].used) { st = 1; snprintf(who, n, "%s", g_codes[i].who); }
+            else st = now_ms() - g_codes[i].t <= 180000 ? 0 : -1;
+        }
+    CMD_UNLOCK();
+    return st;
+}
+
+/* The tray's commands, through the console's queue (a line starting with 0x1e, never printed):
+ *   PW <password>   the operator's password (the first one, from "Open the web page")
+ *   LAN             let the local network open the page (the QR window, for a phone) */
+static void web_tray_cmd(const char *c)
+{
+    if (!strncmp(c, "PW ", 3)) {
+        Account *a = NULL;
+        int i;
+        for (i = 0; i < g_nacc && !a; i++) if (g_acc[i].role == ROLE_OP) a = &g_acc[i];
+        if (!a && g_nacc < (int)(sizeof g_acc / sizeof g_acc[0])) {
+            a = &g_acc[g_nacc++];
+            memset(a, 0, sizeof *a);
+            snprintf(a->name, sizeof a->name, "operator");
+            a->role = ROLE_OP;
+            a->stats = 1;
+        }
+        if (!a || strlen(c + 3) < 8) return;
+        acct_set_password(a, c + 3);
+        accounts_save();
+        action_log("tray", "set the password of %s", a->name);
+        logf_("web UI: the password of \"%s\" was set from the tray", a->name);
+    } else if (!strcmp(c, "LAN") && !strstr(S.web_access, "lan")) {
+        int vpn = strstr(S.web_access, "vpn") || strstr(S.web_access, "tailscale");
+        if (act_set("web_access", vpn ? "lan+vpn" : "lan", "tray"))
+            logf_("web UI: the local network may open it now (the tray's QR code)");
+    }
+}
+
 static void web_request(WebConn *w, const char *head, const char *body)
 {
     char method[8], path[256], cookie[512], hdr[64], tok[65];
@@ -641,6 +756,25 @@ static void web_request(WebConn *w, const char *head, const char *body)
         return;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/api/health")) { web_json(w, 200, "{\"ok\":true}"); return; }
+    if (!strcmp(method, "GET") && !strncmp(path, "/k/", 3)) {
+        /* a one-time sign-in link (the tray's Open the web page, its QR code): this browser signed in as the operator,
+         * then the page (which asks for the password when the code was no good) */
+        Account *op = NULL;
+        char extra[320] = "", ck[256] = "";
+        int i;
+        if (login_blocked(w->ip)) { web_err(w, 429, "too many failed sign-ins: wait a minute"); return; }
+        for (i = 0; i < g_nacc && !op; i++) if (g_acc[i].role == ROLE_OP) op = &g_acc[i];
+        if (op && web_code_use(path + 3, w->ip)) {
+            session_new(w, op, ck, sizeof ck);
+            action_log(op->name, "signed in to the web UI from %s with the tray's sign-in code", w->ip);
+        } else {
+            login_failed(w->ip);
+            logf_("web UI: an old or wrong sign-in code from %s", w->ip);
+        }
+        snprintf(extra, sizeof extra, "%sLocation: /\r\n", ck);
+        web_send(w, 303, "text/plain", "", 0, extra);
+        return;
+    }
     if (!strcmp(method, "POST")) {
         header_get(head, "X-MVC2", hdr, sizeof hdr);
         if (strcmp(hdr, "1")) { web_err(w, 403, "missing X-MVC2 header"); return; }
@@ -653,22 +787,9 @@ static void web_request(WebConn *w, const char *head, const char *body)
         form_get(body, "password", pw, sizeof pw);
         t = acct_find(name);
         if (!t || !acct_check(t, pw)) { login_failed(w->ip); logf_("web UI: failed sign-in as \"%s\" from %s", name, w->ip); web_err(w, 401, "wrong name or password"); return; }
-        if (g_nses >= (int)(sizeof g_ses / sizeof g_ses[0])) {      /* the least recently used goes */
-            int i, o = 0;
-            for (i = 1; i < g_nses; i++) if (g_ses[i].last < g_ses[o].last) o = i;
-            g_ses[o] = g_ses[--g_nses];
-        }
         {
-            Session *s = &g_ses[g_nses++];
-            uint8_t r[32];
             char extra[256];
-            random_bytes(r, sizeof r);
-            to_hex(r, sizeof r, s->tok);
-            snprintf(s->acct, sizeof s->acct, "%s", t->name);
-            s->created = s->last = (long long)time(NULL);
-            snprintf(s->ip, sizeof s->ip, "%s", w->ip);
-            sessions_save();
-            snprintf(extra, sizeof extra, "Set-Cookie: mvc2s=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d\r\n", s->tok, SESSION_DAYS * 86400);
+            session_new(w, t, extra, sizeof extra);
             web_send(w, 200, "application/json", "{\"ok\":true}", 11, extra);
             action_log(t->name, "signed in to the web UI from %s", w->ip);
         }
@@ -836,6 +957,12 @@ static void web_tick(void)
     uint64_t now = now_ms();
     int i;
     if (now - t_cpu >= 2000) { web_cpu(); t_cpu = now; }
+    {   /* for the tray */
+        int pw = 0;
+        for (i = 0; i < g_nacc; i++) if (g_acc[i].role == ROLE_OP && g_acc[i].hash[0]) pw = 1;
+        g_web_has_pw = pw;
+        g_web_lan = strstr(S.web_access, "lan") != NULL;
+    }
     for (i = 0; i < WEB_MAX; i++) {
         WebConn *w = &g_w[i];
         if (!w->used) continue;

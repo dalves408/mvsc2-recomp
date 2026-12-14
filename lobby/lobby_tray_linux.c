@@ -21,6 +21,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <pwd.h>
+#include <ctype.h>
+
+#include "lobby_qr.c"                   /* the tray's QR code */
 
 /* ---- the program and its data folder ---------------------------------------------------------------------------- */
 
@@ -405,10 +408,44 @@ static void (*p_app_indicator_set_status)(Obj, int);
 static void (*p_app_indicator_set_menu)(Obj, Obj);
 static void (*p_app_indicator_set_title)(Obj, const char *);
 static void (*p_app_indicator_set_icon_theme_path)(Obj, const char *);
+/* the password and QR windows */
+static Obj  (*p_gtk_window_new)(int);
+static void (*p_gtk_window_set_position)(Obj, int);
+static void (*p_gtk_window_set_resizable)(Obj, int);
+static void (*p_gtk_window_present)(Obj);
+static Obj  (*p_gtk_box_new)(int, int);
+static void (*p_gtk_box_pack_start)(Obj, Obj, int, int, unsigned);
+static void (*p_gtk_container_add)(Obj, Obj);
+static void (*p_gtk_container_set_border_width)(Obj, unsigned);
+static Obj  (*p_gtk_label_new)(const char *);
+static void (*p_gtk_label_set_text)(Obj, const char *);
+static void (*p_gtk_label_set_line_wrap)(Obj, int);
+static void (*p_gtk_label_set_max_width_chars)(Obj, int);
+static void (*p_gtk_label_set_xalign)(Obj, float);
+static void (*p_gtk_label_set_justify)(Obj, int);
+static Obj  (*p_gtk_entry_new)(void);
+static void (*p_gtk_entry_set_visibility)(Obj, int);
+static const char *(*p_gtk_entry_get_text)(Obj);
+static void (*p_gtk_entry_set_text)(Obj, const char *);
+static Obj  (*p_gtk_button_new_with_label)(const char *);
+static void (*p_gtk_widget_set_halign)(Obj, int);
+static void (*p_gtk_widget_set_visible)(Obj, int);
+static void (*p_gtk_widget_grab_focus)(Obj);
+static void (*p_gtk_widget_set_can_focus)(Obj, int);
+static Obj  (*p_gtk_image_new)(void);
+static void (*p_gtk_image_set_from_pixbuf)(Obj, Obj);
+static Obj  (*p_gtk_widget_get_style_context)(Obj);
+static void (*p_gtk_style_context_add_class)(Obj, const char *);
+static Obj  (*p_gtk_css_provider_new)(void);
+static int  (*p_gtk_css_provider_load_from_data)(Obj, const char *, long, void **);
+static void (*p_gtk_style_context_add_provider_for_screen)(Obj, Obj, unsigned);
+static Obj  (*p_gdk_screen_get_default)(void);
+static Obj  (*p_gdk_pixbuf_new_from_data)(const unsigned char *, int, int, int, int, int, int, void (*)(unsigned char *, void *), void *);
+static void (*p_g_object_unref)(Obj);
 
 #define LX_SYM(lib, name) (*(void **)&p_##name = dlsym(lib, #name))
 
-static Obj lx_ind, lx_state_item, lx_addr_item;
+static Obj lx_ind, lx_state_item, lx_addr_item, lx_web_item;
 static pthread_mutex_t lx_tlock = PTHREAD_MUTEX_INITIALIZER;
 static char lx_tip[160] = "starting";
 static volatile int lx_people, lx_tray_started;
@@ -479,13 +516,349 @@ static void lx_on_console(void *item, void *data)
     logf_("tray: no terminal program found (set TERMINAL); the console: %s console --data %s", exe, g_data);
 }
 
+/* ---- the windows: the game's look (src/mvc2_ui.c's palette) in GTK's CSS ---- */
+
+/* two palettes, one layout: the desktop's light or dark setting picks one when a window opens */
+static const char LX_CSS_DARK[] =
+    "window.mvc2 { background-image: linear-gradient(to bottom, #142060, #090f34 55%, #030410); }\n"
+    ".mvc2 label { color: #d6def6; }\n"
+    ".mvc2 .strip { background-color: #f4f4f8; color: #de1e24; }\n"
+    ".mvc2 .title { color: #fce420; text-shadow: 3px 3px #de1e24, -1px -1px #000000, 1px 1px #000000; }\n"
+    ".mvc2 .note { background-color: #07091a; border: 1px solid #9cacf0; }\n"
+    ".mvc2 .head { color: #d6def6; }\n"
+    ".mvc2 entry { background-color: #07091a; color: #f6f6fc; border: 1px solid #6070c8; caret-color: #f6f6fc; }\n"
+    ".mvc2 entry:focus { border: 2px solid #9cacf0; }\n"
+    ".mvc2 .err { color: #fa4040; }\n.mvc2 .ok { color: #78e68c; }\n.mvc2 .warn { color: #fce420; }\n"
+    ".mvc2 .dim { color: #808ec6; }\n.mvc2 .addr { color: #f6f6fc; }\n";
+
+static const char LX_CSS_LIGHT[] =
+    "window.mvc2 { background-image: linear-gradient(to bottom, #ffffff, #e6eafa 55%, #cdd5f4); }\n"
+    ".mvc2 label { color: #1a2350; }\n"
+    ".mvc2 .strip { background-color: #142060; color: #fce420; }\n"
+    ".mvc2 .title { color: #de1e24; text-shadow: 3px 3px #fce420, -1px -1px #142060, 1px 1px #142060; }\n"
+    ".mvc2 .note { background-color: #ffffff; border: 1px solid #6070c8; }\n"
+    ".mvc2 .head { color: #142060; }\n"
+    ".mvc2 entry { background-color: #ffffff; color: #101838; border: 1px solid #8090d0; caret-color: #101838; }\n"
+    ".mvc2 entry:focus { border: 2px solid #2840b2; }\n"
+    ".mvc2 .err { color: #c01018; }\n.mvc2 .ok { color: #157a34; }\n.mvc2 .warn { color: #8a5a00; }\n"
+    ".mvc2 .dim { color: #4a5890; }\n.mvc2 .addr { color: #101838; }\n";
+
+static const char LX_CSS_BOTH[] =
+    ".mvc2 .strip { font-weight: bold; font-style: italic; letter-spacing: 3px; padding: 3px 12px; }\n"
+    ".mvc2 .title { font-family: Impact, 'Anton', 'Arial Black', sans-serif; font-size: 26pt; font-weight: 900; font-style: italic; }\n"
+    ".mvc2 .note { border-radius: 10px; padding: 10px 12px; }\n"
+    ".mvc2 .head { font-weight: bold; }\n"
+    ".mvc2 entry { background-image: none; border-radius: 8px; padding: 6px 10px; box-shadow: none; }\n"
+    ".mvc2 button { background-image: none; background-color: #2840b2; color: #ffffff; border: 2px solid #9cacf0;"
+    " border-radius: 10px; font-weight: bold; letter-spacing: 2px; padding: 6px 22px; box-shadow: none; text-shadow: none; }\n"
+    ".mvc2 button label { color: #ffffff; }\n"
+    ".mvc2 button:hover { background-color: #3a5ad6; }\n"
+    ".mvc2 button.primary { background-color: #de1e24; border-color: #ffb0b0; }\n"
+    ".mvc2 button.primary:hover { background-color: #fa4040; }\n"
+    ".mvc2 button:disabled { opacity: 0.6; }\n"
+    ".mvc2 .dim { font-size: smaller; }\n.mvc2 .addr { font-weight: bold; }\n";
+
+/* GLib and GIO's: optional, for the desktop's light or dark setting */
+static void *(*p_g_settings_schema_source_get_default)(void);
+static void *(*p_g_settings_schema_source_lookup)(void *, const char *, int);
+static int   (*p_g_settings_schema_has_key)(void *, const char *);
+static void  (*p_g_settings_schema_unref)(void *);
+static Obj   (*p_g_settings_new)(const char *);
+static char *(*p_g_settings_get_string)(Obj, const char *);
+static void  (*p_g_free)(void *);
+static Obj   (*p_gtk_settings_get_default)(void);
+static void  (*p_g_object_get)(Obj, const char *, ...);
+
+static int lx_has_dark(const char *s)
+{
+    char low[256];
+    size_t k;
+    if (!s) return 0;
+    for (k = 0; s[k] && k < sizeof low - 1; k++) low[k] = (char)tolower((unsigned char)s[k]);
+    low[k] = 0;
+    return strstr(low, "dark") != NULL;
+}
+
+/* 1 when the desktop asks for dark: GNOME's (and the portal's) color-scheme, then GTK's own dark
+   preference, then a theme whose name says dark (Adwaita-dark, Yaru-dark, Mint-Y-Dark, Breeze-Dark ...) */
+static int lx_desktop_dark(void)
+{
+    const char *env = getenv("GTK_THEME");
+    void *src, *sch;
+    if (env && *env) return lx_has_dark(env);           /* GTK_THEME wins in GTK too */
+    if (p_g_settings_schema_source_get_default && (src = p_g_settings_schema_source_get_default()) != NULL &&
+        (sch = p_g_settings_schema_source_lookup(src, "org.gnome.desktop.interface", 1)) != NULL) {
+        int has = p_g_settings_schema_has_key(sch, "color-scheme"), r = -1;
+        p_g_settings_schema_unref(sch);
+        if (has) {                                       /* a missing schema or key would abort GLib: checked first */
+            Obj gs = p_g_settings_new("org.gnome.desktop.interface");
+            char *v = gs ? p_g_settings_get_string(gs, "color-scheme") : NULL;
+            if (v) { r = !strcmp(v, "prefer-dark") ? 1 : !strcmp(v, "prefer-light") ? 0 : -1; p_g_free(v); }
+            if (gs) p_g_object_unref(gs);
+            if (r >= 0) return r;
+        }
+    }
+    if (p_gtk_settings_get_default && p_g_object_get) {
+        Obj st = p_gtk_settings_get_default();
+        int pref = 0;
+        char *name = NULL;
+        if (st) {
+            p_g_object_get(st, "gtk-application-prefer-dark-theme", &pref, NULL);
+            p_g_object_get(st, "gtk-theme-name", &name, NULL);
+            pref = pref || lx_has_dark(name);
+            if (name) p_g_free(name);
+            return pref;
+        }
+    }
+    return 0;
+}
+
+static void lx_css_apply(void)
+{
+    static Obj prov;
+    static int was = -1;
+    int dark = lx_desktop_dark();
+    char css[8192];
+    if (prov && dark == was) return;
+    if (!prov) {
+        prov = p_gtk_css_provider_new();
+        p_gtk_style_context_add_provider_for_screen(p_gdk_screen_get_default(), prov, 800 /* APPLICATION */);
+    }
+    snprintf(css, sizeof css, "%s%s", LX_CSS_BOTH, dark ? LX_CSS_DARK : LX_CSS_LIGHT);
+    p_gtk_css_provider_load_from_data(prov, css, -1, NULL);   /* replaces the old one: open windows change too */
+    was = dark;
+}
+
+static void lx_class(Obj w, const char *c) { p_gtk_style_context_add_class(p_gtk_widget_get_style_context(w), c); }
+
+static Obj lx_label(Obj box, const char *text, const char *cls, int wrap)
+{
+    Obj l = p_gtk_label_new(text);
+    if (cls) lx_class(l, cls);
+    if (wrap) { p_gtk_label_set_line_wrap(l, 1); p_gtk_label_set_max_width_chars(l, 52); }
+    p_gtk_label_set_xalign(l, 0.0f);
+    p_gtk_box_pack_start(box, l, 0, 0, 0);
+    return l;
+}
+
+/* a window in the game's look: the white strip, the yellow title; its contents go in the box returned */
+static Obj lx_window(const char *title, const char *heading, Obj *win)
+{
+    Obj w = p_gtk_window_new(0 /* TOPLEVEL */), box = p_gtk_box_new(1 /* VERTICAL */, 10), s, h;
+    lx_css_apply();
+    p_gtk_window_set_title(w, title);
+    p_gtk_window_set_position(w, 1 /* CENTER */);
+    p_gtk_window_set_resizable(w, 0);
+    lx_class(w, "mvc2");
+    p_gtk_container_set_border_width(box, 22);
+    s = p_gtk_label_new("MVC2 RECOMP SERVER");
+    lx_class(s, "strip");
+    p_gtk_label_set_xalign(s, 1.0f);
+    p_gtk_box_pack_start(box, s, 0, 0, 0);
+    h = p_gtk_label_new(heading);
+    lx_class(h, "title");
+    p_gtk_label_set_xalign(h, 0.0f);
+    p_gtk_box_pack_start(box, h, 0, 0, 0);
+    p_gtk_container_add(w, box);
+    *win = w;
+    return box;
+}
+
+static Obj lx_button(Obj row, const char *text, int primary, void (*cb)(void *, void *))
+{
+    Obj b = p_gtk_button_new_with_label(text);
+    if (primary) lx_class(b, "primary");
+    p_g_signal_connect_data(b, "clicked", (void (*)(void))cb, NULL, NULL, 0);
+    p_gtk_box_pack_start(row, b, 0, 0, 0);
+    return b;
+}
+
+static void lx_qr_show(void);
+
+static void lx_web_open(void)
+{
+    char url[96], code[25];
+    char *argv[] = { "xdg-open", url, NULL };
+    web_code_new(code);
+    snprintf(url, sizeof url, "http://localhost:%d/k/%s", S.web_port, code);   /* signed in, once */
+    lx_spawn(argv);
+}
+
+/* "Open the web page (create a password to enable)": two password boxes; OK gives it to the server */
+static Obj lx_pw_win, lx_pw1, lx_pw2, lx_pw_err;
+static int lx_pw_after, lx_pw_wait;               /* then: 1 open the web page, 2 the QR window */
+
+static int lx_pw_wait_tick(void *d)
+{
+    (void)d;
+    if (g_web_has_pw) { if (lx_pw_after == 2) lx_qr_show(); else lx_web_open(); return 0; }
+    if (++lx_pw_wait > 80) { logf_("tray: the server did not take the password"); return 0; }
+    return 1;
+}
+
+static void lx_pw_destroyed(void *w, void *d) { (void)w; (void)d; lx_pw_win = NULL; }
+static void lx_pw_cancel(void *w, void *d) { (void)w; (void)d; if (lx_pw_win) p_gtk_widget_destroy(lx_pw_win); }
+
+static void lx_pw_ok(void *w, void *d)
+{
+    char pw[400], cmd[420];
+    const char *a = p_gtk_entry_get_text(lx_pw1), *b = p_gtk_entry_get_text(lx_pw2), *err = NULL;
+    (void)w; (void)d;
+    snprintf(pw, sizeof pw, "%s", a);
+    if (strcmp(a, b)) err = "The two passwords are not the same. Try again.";
+    else if (strlen(pw) < 8) err = "A password needs at least 8 characters.";
+    else if (strlen(pw) > 127) err = "That password is too long (127 characters at most).";
+    if (err) p_gtk_label_set_text(lx_pw_err, err);
+    else {
+        snprintf(cmd, sizeof cmd, "\x1e" "PW %s", pw);
+        lx_cmd_push(cmd);
+        p_gtk_entry_set_text(lx_pw1, "");
+        p_gtk_entry_set_text(lx_pw2, "");
+        lx_pw_wait = 0;
+        p_g_timeout_add(100, lx_pw_wait_tick, NULL);
+        p_gtk_widget_destroy(lx_pw_win);
+    }
+    memset(pw, 0, sizeof pw); memset(cmd, 0, sizeof cmd);
+}
+
+static void lx_pw_show(int after)
+{
+    Obj box, row;
+    lx_pw_after = after;
+    if (!lx_pw_win) {
+        box = lx_window("MvC2 server: the web page's password", "WEB PAGE PASSWORD", &lx_pw_win);
+        lx_label(box, "Create a password for the server's web page, where you run the room. You sign in with it from a "
+                 "browser on this PC or another one. The QR code in the tray's menu signs your phone in without it.", "note", 1);
+        lx_label(box, "PASSWORD (8 CHARACTERS OR MORE)", "head", 0);
+        lx_pw1 = p_gtk_entry_new();
+        p_gtk_entry_set_visibility(lx_pw1, 0);
+        p_gtk_box_pack_start(box, lx_pw1, 0, 0, 0);
+        lx_label(box, "THE SAME AGAIN", "head", 0);
+        lx_pw2 = p_gtk_entry_new();
+        p_gtk_entry_set_visibility(lx_pw2, 0);
+        p_gtk_box_pack_start(box, lx_pw2, 0, 0, 0);
+        lx_pw_err = lx_label(box, "", "err", 0);
+        row = p_gtk_box_new(0 /* HORIZONTAL */, 10);
+        p_gtk_widget_set_halign(row, 2 /* END */);
+        lx_button(row, "OK", 1, lx_pw_ok);
+        lx_button(row, "CANCEL", 0, lx_pw_cancel);
+        p_gtk_box_pack_start(box, row, 0, 0, 0);
+        p_g_signal_connect_data(lx_pw1, "activate", (void (*)(void))lx_pw_ok, NULL, NULL, 0);
+        p_g_signal_connect_data(lx_pw2, "activate", (void (*)(void))lx_pw_ok, NULL, NULL, 0);
+        p_g_signal_connect_data(lx_pw_win, "destroy", (void (*)(void))lx_pw_destroyed, NULL, NULL, 0);
+        p_gtk_window_set_keep_above(lx_pw_win, 1);
+        p_gtk_widget_show_all(lx_pw_win);
+        p_gtk_widget_grab_focus(lx_pw1);
+    }
+    p_gtk_window_present(lx_pw_win);
+}
+
+/* ---- the QR code: a one-time sign-in link for a phone on this PC's network ---- */
+
+static Obj lx_qr_win, lx_qr_img, lx_qr_addr, lx_qr_last, lx_qr_warn, lx_qr_lan;
+static char lx_qkey[25];
+static uint64_t lx_qt;
+static int lx_qlan_was = -1;
+
+static void lx_lan_ip(char *ip, size_t n)
+{
+    char a[96], *c;
+    lx_join_address(a, sizeof a);
+    if ((c = strrchr(a, ':')) != NULL) *c = 0;
+    snprintf(ip, n, "%s", a);
+}
+
+static void lx_pix_free(unsigned char *p, void *d) { (void)d; free(p); }
+
+static void lx_qr_new(void)
+{
+    char ip[64], url[160], shown[96];
+    QrCode q;
+    lx_lan_ip(ip, sizeof ip);
+    web_code_new(lx_qkey);
+    lx_qt = now_ms();
+    snprintf(url, sizeof url, "http://%s:%d/k/%s", ip, S.web_port, lx_qkey);
+    snprintf(shown, sizeof shown, "http://%s:%d/", ip, S.web_port);
+    p_gtk_label_set_text(lx_qr_addr, shown);
+    if (qr_encode(url, &q)) {   /* black modules on white, 4 modules of white around, 8 pixels a module */
+        int sc = 8, n = q.size + 8, w = n * sc, x, y;
+        unsigned char *px = malloc((size_t)w * w * 3);
+        Obj pb;
+        if (!px) return;
+        memset(px, 255, (size_t)w * w * 3);
+        for (y = 0; y < w; y++)
+            for (x = 0; x < w; x++) {
+                int mx = x / sc - 4, my = y / sc - 4;
+                if (mx >= 0 && my >= 0 && mx < q.size && my < q.size && q.m[my][mx]) memset(px + ((size_t)y * w + x) * 3, 0, 3);
+            }
+        pb = p_gdk_pixbuf_new_from_data(px, 0 /* RGB */, 0, 8, w, w, w * 3, lx_pix_free, NULL);
+        p_gtk_image_set_from_pixbuf(lx_qr_img, pb);
+        p_g_object_unref(pb);
+    }
+}
+
+static int lx_qr_tick(void *d)
+{
+    char who[64], line[120];
+    int st;
+    (void)d;
+    if (!lx_qr_win) return 0;
+    st = web_code_state(lx_qkey, who, sizeof who);
+    if (st == 1) { snprintf(line, sizeof line, "Signed in: the browser at %s", who); p_gtk_label_set_text(lx_qr_last, line); lx_qr_new(); }
+    else if (st < 0 || now_ms() - lx_qt > 120000) lx_qr_new();
+    if (lx_qlan_was != g_web_lan) {
+        lx_qlan_was = g_web_lan;
+        p_gtk_label_set_text(lx_qr_warn, g_web_lan
+            ? "The phone must be on this PC's network (its Wi-Fi). If the page does not open, let the server's port through the firewall."
+            : "The web page answers this PC only, so a phone cannot open it yet.");
+        p_gtk_widget_set_visible(lx_qr_lan, !g_web_lan);
+        p_gtk_widget_set_sensitive(lx_qr_lan, 1);
+    }
+    return 1;
+}
+
+static void lx_qr_destroyed(void *w, void *d) { (void)w; (void)d; lx_qr_win = NULL; lx_qlan_was = -1; }
+static void lx_qr_lan_click(void *w, void *d) { (void)w; (void)d; p_gtk_widget_set_sensitive(lx_qr_lan, 0); lx_cmd_push("\x1e" "LAN"); }
+
+static void lx_qr_show(void)
+{
+    if (!lx_qr_win) {
+        Obj box = lx_window("MvC2 server: sign in on your phone", "PHONE SIGN-IN", &lx_qr_win), row;
+        lx_label(box, "Scan this with your phone's camera. It opens the server's web page signed in as the operator, with no "
+                 "password. The code works once and changes every 2 minutes.", "note", 1);
+        lx_qr_img = p_gtk_image_new();
+        p_gtk_box_pack_start(box, lx_qr_img, 0, 0, 4);
+        lx_qr_addr = lx_label(box, "", "addr", 0);
+        p_gtk_label_set_xalign(lx_qr_addr, 0.5f);
+        lx_qr_last = lx_label(box, "", "ok", 0);
+        p_gtk_label_set_xalign(lx_qr_last, 0.5f);
+        lx_qr_warn = lx_label(box, "", "warn", 1);
+        p_gtk_label_set_xalign(lx_qr_warn, 0.5f);
+        p_gtk_label_set_justify(lx_qr_warn, 2 /* CENTER */);
+        row = p_gtk_box_new(0, 0);
+        p_gtk_widget_set_halign(row, 3 /* CENTER */);
+        lx_qr_lan = lx_button(row, "LET THE LOCAL NETWORK IN", 1, lx_qr_lan_click);
+        p_gtk_widget_set_can_focus(lx_qr_lan, 0);       /* a click only: an Enter left over from the password must not press it */
+        p_gtk_box_pack_start(box, row, 0, 0, 0);
+        p_g_signal_connect_data(lx_qr_win, "destroy", (void (*)(void))lx_qr_destroyed, NULL, NULL, 0);
+        p_gtk_widget_show_all(lx_qr_win);
+        lx_qr_new();
+        lx_qr_tick(NULL);
+        p_g_timeout_add(1000, lx_qr_tick, NULL);
+    }
+    p_gtk_window_present(lx_qr_win);
+}
+
 static void lx_on_web(void *item, void *data)
 {
-    char url[64];
-    char *argv[] = { "xdg-open", url, NULL };
     (void)item; (void)data;
-    snprintf(url, sizeof url, "http://localhost:%d/", S.web_port);
-    lx_spawn(argv);
+    if (!g_web_has_pw) lx_pw_show(1); else lx_web_open();
+}
+
+static void lx_on_qr(void *item, void *data)
+{
+    (void)item; (void)data;
+    if (!g_web_has_pw) lx_pw_show(2); else lx_qr_show();
 }
 
 static void lx_on_copy(void *item, void *data)
@@ -536,6 +909,8 @@ static int lx_on_timer(void *data)
     lx_join_address(addr, sizeof addr);
     snprintf(line, sizeof line, "Copy the join address (%s)", addr);
     p_gtk_menu_item_set_label(lx_addr_item, line);
+    if (lx_pw_win || lx_qr_win) lx_css_apply();         /* the desktop went light or dark: the open windows follow */
+    p_gtk_menu_item_set_label(lx_web_item, g_web_has_pw ? "Open the web page" : "Open the web page (create a password to enable)");
     return 1;                                           /* keep the timer */
 }
 
@@ -561,7 +936,8 @@ static void *lx_tray_thread(void *a)
     p_gtk_widget_set_sensitive(lx_state_item, 0);
     p_gtk_menu_shell_append(menu, p_gtk_separator_menu_item_new());
     lx_add(menu, p_gtk_menu_item_new_with_label("Console"), lx_on_console, "activate");
-    lx_add(menu, p_gtk_menu_item_new_with_label("Open the web page"), lx_on_web, "activate");
+    lx_web_item = lx_add(menu, p_gtk_menu_item_new_with_label("Open the web page"), lx_on_web, "activate");
+    lx_add(menu, p_gtk_menu_item_new_with_label("QR code: sign in on your phone"), lx_on_qr, "activate");
     lx_addr_item = lx_add(menu, p_gtk_menu_item_new_with_label("Copy the join address"), lx_on_copy, "activate");
     p_gtk_menu_shell_append(menu, p_gtk_separator_menu_item_new());
     auto_item = p_gtk_check_menu_item_new_with_label("Start at login");
@@ -608,6 +984,39 @@ static int lx_tray_load(char *why, size_t whyn)
     LX_SYM(RTLD_DEFAULT, gdk_atom_intern); LX_SYM(RTLD_DEFAULT, g_signal_connect_data); LX_SYM(RTLD_DEFAULT, g_timeout_add);
     LX_SYM(ind, app_indicator_new); LX_SYM(ind, app_indicator_set_status); LX_SYM(ind, app_indicator_set_menu);
     LX_SYM(ind, app_indicator_set_title); LX_SYM(ind, app_indicator_set_icon_theme_path);
+    {   /* the windows' functions */
+        static const struct { void **p; const char *n; } w[] = {
+#define W_(f) { (void **)&p_##f, #f }
+            W_(gtk_window_new), W_(gtk_window_set_position), W_(gtk_window_set_resizable), W_(gtk_window_present),
+            W_(gtk_box_new), W_(gtk_box_pack_start), W_(gtk_container_add), W_(gtk_container_set_border_width),
+            W_(gtk_label_new), W_(gtk_label_set_text), W_(gtk_label_set_line_wrap), W_(gtk_label_set_max_width_chars),
+            W_(gtk_label_set_xalign), W_(gtk_label_set_justify), W_(gtk_entry_new), W_(gtk_entry_set_visibility),
+            W_(gtk_entry_get_text), W_(gtk_entry_set_text), W_(gtk_button_new_with_label), W_(gtk_widget_set_halign),
+            W_(gtk_widget_set_visible), W_(gtk_widget_grab_focus), W_(gtk_widget_set_can_focus), W_(gtk_image_new), W_(gtk_image_set_from_pixbuf),
+            W_(gtk_widget_get_style_context), W_(gtk_style_context_add_class), W_(gtk_css_provider_new),
+            W_(gtk_css_provider_load_from_data), W_(gtk_style_context_add_provider_for_screen), W_(gdk_screen_get_default),
+            W_(gdk_pixbuf_new_from_data), W_(g_object_unref),
+#undef W_
+        };
+        size_t k;
+        for (k = 0; k < sizeof w / sizeof w[0]; k++)
+            if (!(*w[k].p = dlsym(RTLD_DEFAULT, w[k].n))) { snprintf(why, whyn, "GTK lacks %s", w[k].n); return 0; }
+    }
+    {   /* the desktop's light or dark: without these, light */
+        static const struct { void **p; const char *n; } o[] = {
+#define O_(f) { (void **)&p_##f, #f }
+            O_(g_settings_schema_source_get_default), O_(g_settings_schema_source_lookup), O_(g_settings_schema_has_key),
+            O_(g_settings_schema_unref), O_(g_settings_new), O_(g_settings_get_string), O_(g_free),
+            O_(gtk_settings_get_default), O_(g_object_get),
+#undef O_
+        };
+        size_t k;
+        for (k = 0; k < sizeof o / sizeof o[0]; k++) *o[k].p = dlsym(RTLD_DEFAULT, o[k].n);
+        if (!p_g_settings_schema_source_get_default || !p_g_settings_schema_source_lookup || !p_g_settings_schema_has_key ||
+            !p_g_settings_schema_unref || !p_g_settings_new || !p_g_settings_get_string || !p_g_free)
+            p_g_settings_schema_source_get_default = NULL;
+        if (!p_g_free) p_gtk_settings_get_default = NULL;
+    }
     if (!p_gtk_init_check || !p_gtk_menu_new || !p_gtk_menu_item_new_with_label || !p_gtk_check_menu_item_new_with_label ||
         !p_gtk_check_menu_item_set_active || !p_gtk_check_menu_item_get_active || !p_gtk_separator_menu_item_new ||
         !p_gtk_menu_shell_append || !p_gtk_widget_show_all || !p_gtk_widget_set_sensitive || !p_gtk_menu_item_set_label ||
@@ -646,7 +1055,7 @@ static int lx_start(int argc, char **argv)
     int cli = lx_has_arg(argc, argv, "-cli") || lx_has_arg(argc, argv, "--cli");
     char why[160];
     if (!cli && ((x && *x) || (w && *w))) {
-        if (lx_tray_load(why, sizeof why)) lx_tray_mode = 1;
+        if (lx_tray_load(why, sizeof why)) lx_tray_mode = g_web_tray = 1;   /* the first password: the tray's */
         else fprintf(stderr, "no tray icon (%s): the server runs in this terminal\n", why);
     }
     {

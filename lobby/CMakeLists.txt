@@ -18,10 +18,12 @@ if(WIN32)
     # (lobby_tray.c; -cli for a console window), and mvc2_server_cli.exe, the same server in the terminal it is started
     # from. mvc2_lobby.exe is the plain build the scripts and tests use. Built beside the game when this folder is
     # added from the game's CMakeLists.txt.
-    add_executable(mvc2_server WIN32 mvc2_lobby.c lobby_tray.c server.rc ${WEBUI_H})
+    # the tray's windows in the game's look: src/mvc2_ui.c, as config.exe and the F1 menu
+    add_executable(mvc2_server WIN32 mvc2_lobby.c lobby_tray.c lobby_qr.c ${CMAKE_CURRENT_SOURCE_DIR}/../src/mvc2_ui.c server.rc ${WEBUI_H})
     target_compile_definitions(mvc2_server PRIVATE MVC2_TRAY)
     add_executable(mvc2_server_cli mvc2_lobby.c server.rc ${WEBUI_H})
-    set_source_files_properties(lobby_tray.c PROPERTIES HEADER_FILE_ONLY TRUE)   # included by mvc2_lobby.c
+    set_source_files_properties(lobby_tray.c lobby_qr.c PROPERTIES HEADER_FILE_ONLY TRUE)   # included by mvc2_lobby.c
+    target_include_directories(mvc2_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     foreach(t mvc2_lobby mvc2_server mvc2_server_cli)
         target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
         target_link_libraries(${t} PRIVATE ws2_32 bcrypt advapi32 iphlpapi)
@@ -42,7 +44,7 @@ else()
     target_link_libraries(mvc2_lobby PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
     target_compile_definitions(mvc2_lobby PRIVATE _GNU_SOURCE)                            # pipe2, accept4
     target_compile_options(mvc2_lobby PRIVATE -Wall -Wextra -O2 $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)   # truncating copies into fixed fields are intended (GCC)
-    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c)
+    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c;${CMAKE_CURRENT_SOURCE_DIR}/lobby_qr.c")
     # the tray's icon, beside the program
     configure_file(packaging/mvc2-server.png ${CMAKE_BINARY_DIR}/mvc2-server.png COPYONLY)
 endif()
