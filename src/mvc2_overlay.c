@@ -1056,7 +1056,8 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcA(h, m, w, l);
 }
 
-static void open_overlay(int settings)
+/* The overlay's window, over the game's: the F1 menu, the quit prompt, netplay's waiting card. */
+static int overlay_window(void)
 {
     if (!s_win) {
         WNDCLASSA wc;
@@ -1068,9 +1069,14 @@ static void open_overlay(int settings)
         RegisterClassA(&wc);
         s_win = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, "",
                                 WS_POPUP, 0, 0, 1, 1, xbox_fb_window(), NULL, wc.hInstance, NULL);
-        if (!s_win)
-            return;
     }
+    return s_win != NULL;
+}
+
+static void open_overlay(int settings)
+{
+    if (!overlay_window())
+        return;
     xbox_InputKeysClear();                          /* nothing the game saw as held stays held */
     xbox_input_block = 1;
     s_unblock_wait = 0; s_pad_valid = 0;
@@ -1154,6 +1160,7 @@ static void net_restart(int mode)
     wcsncat(cmd, extra, 2048 - wcslen(cmd) - 1);
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
+    { extern void mvc2_net_env_reset(void); mvc2_net_env_reset(); }   /* not this game's --host/--join, nor its save */
     fprintf(stderr, "[NET] restarting %s: %ls\n", mode ? "for netplay" : "to end the netplay session", cmd);
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         fprintf(stderr, "[NET] could not start the game again (error %lu)\n", GetLastError());
@@ -1622,6 +1629,91 @@ static void tex_job_watch(void)
     }
 }
 
+/* Netplay's waiting card: a direct session waits for the other player before the game's first frame, so there is
+ * nothing on screen but this (main.c opens the game's window early for it). The whole window is covered. */
+#define WAIT_BASE_W 640
+#define WAIT_CONTENT_W 470
+#define WAIT_BASE_H 300
+static int s_wait_on;
+
+static void draw_wait(int mode, const char *status)
+{
+    Canvas c;
+    UiFonts f;
+    RECT dr, band, t;
+    int dw, dh, dx, dy;
+    float s;
+
+    if (!canvas_begin(&c))
+        return;
+    s = fit_scale(&c, WAIT_BASE_W, WAIT_BASE_H) * 0.8f;
+    if (s * WAIT_BASE_W < 300) s = fit_scale(&c, WAIT_BASE_W, WAIT_BASE_H);
+    ui_fonts_make(&f, s);
+    dw = ui_px(&f, WAIT_BASE_W); dh = ui_px(&f, WAIT_BASE_H);
+    dx = (c.cw - dw) / 2; dy = (c.ch - dh) / 2;
+    SetRect(&dr, dx, dy, dx + dw, dy + dh);
+    IntersectClipRect(c.mdc, dr.left, dr.top, dr.right, dr.bottom);
+    ui_background(c.mdc, &dr);
+    SetRect(&band, dx + ui_px(&f, 26), dy + ui_px(&f, 12), dx + ui_px(&f, WAIT_CONTENT_W) - ui_px(&f, 18), dy + ui_px(&f, 86));
+    ui_header(c.mdc, &f, &band, "DIRECT PLAY", mode == 1 ? "HOSTING" : "JOINING", NULL, 0, 0, -1, NULL);
+    SetRect(&t, dx + ui_px(&f, 28), dy + ui_px(&f, 96), dx + ui_px(&f, WAIT_CONTENT_W) - ui_px(&f, 20), dy + ui_px(&f, 156));
+    ui_text(c.mdc, f.body, UI_YELLOW, &t, status, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    SetRect(&t, dx + ui_px(&f, 28), dy + ui_px(&f, 160), dx + ui_px(&f, WAIT_CONTENT_W) - ui_px(&f, 20), dy + dh - ui_px(&f, 20));
+    ui_note_box(c.mdc, &f, &t, mode == 1
+        ? "The match starts when the other player joins this PC's address. To stop waiting: F1, then End the session "
+          "on the DIRECT tab."
+        : "The match starts when the host answers. To stop trying: F1, then End the session on the DIRECT tab.");
+    art_column(&c, &f, dx + ui_px(&f, WAIT_CONTENT_W - 14), dy, dx + dw, dy + dh, 0);
+    {
+        HPEN pen = CreatePen(PS_SOLID, ui_px(&f, 4), UI_WHITE);
+        HGDIOBJ op = SelectObject(c.mdc, pen), ob = SelectObject(c.mdc, GetStockObject(NULL_BRUSH));
+        Rectangle(c.mdc, dr.left + 1, dr.top + 1, dr.right - 1, dr.bottom - 1);
+        SelectObject(c.mdc, op); SelectObject(c.mdc, ob);
+        DeleteObject(pen);
+    }
+    SelectClipRgn(c.mdc, NULL);
+    ui_fonts_free(&f);
+    canvas_end(&c, 0, 0, c.cw, c.ch);               /* all of it opaque: the game has drawn nothing yet */
+}
+
+/* The waiting card on while a direct session waits (not in a room: the room's window shows its own state), off once
+ * the match runs. The F1 menu and the quit prompt draw over it in the same window. */
+static void wait_tick(void)
+{
+    extern int mvc2_net_waiting(void);
+    extern void mvc2_net_status(char *out, size_t n);
+    static char last[200];
+    static DWORD t;
+    int mode = mvc2_room_active() ? 0 : mvc2_net_waiting();
+    HWND game = xbox_fb_window();
+    char st[128], key[200];
+    RECT cr;
+    POINT o = { 0, 0 };
+
+    if (!mode || !game || IsIconic(game)) {
+        if (s_wait_on) {
+            s_wait_on = 0;
+            last[0] = 0;
+            if (s_win && !s_active) ShowWindow(s_win, SW_HIDE);
+        }
+        return;
+    }
+    if (GetTickCount() - t < 200) return;
+    t = GetTickCount();
+    if (!overlay_window()) return;
+    mvc2_net_status(st, sizeof st);
+    if (st[0] >= 'a' && st[0] <= 'z') st[0] = (char)(st[0] - 'a' + 'A');
+    GetClientRect(game, &cr);
+    ClientToScreen(game, &o);
+    snprintf(key, sizeof key, "%d|%s|%ld|%ld|%ld|%ld", mode, st, o.x, o.y, cr.right, cr.bottom);
+    if (!s_wait_on || strcmp(key, last) || !IsWindowVisible(s_win)) {
+        snprintf(last, sizeof last, "%s", key);
+        s_wait_on = 1;
+        draw_wait(mode, st);
+        ShowWindow(s_win, SW_SHOWNOACTIVATE);
+    }
+}
+
 static void tick(void)
 {
     extern void mvc2_fighters_tick(void);
@@ -1671,6 +1763,7 @@ static void tick(void)
             draw();
         return;
     }
+    wait_tick();
     if (s_unblock_wait) {                           /* the press that closed it is not also a press in the game */
         XINPUT_STATE st;
         if (xbox_InputHostState(0, &st) != ERROR_SUCCESS

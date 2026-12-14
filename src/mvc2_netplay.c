@@ -700,6 +700,8 @@ void mvc2_net_title(const char *s) { note("%s", s); }
 /* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
 int mvc2_net_session(void) { return s_mode == M_NET; }
 int mvc2_net_offline(void) { return s_mode == M_OFF; }
+/* A session still waiting for the other player (the game does not advance meanwhile): 1 hosting, 2 joining, else 0. */
+int mvc2_net_waiting(void) { return s_mode == M_NET && !s_connected ? (s_is_host ? 1 : 2) : 0; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
 
@@ -1716,6 +1718,10 @@ void mvc2_net_run_frame(void)
 
 /* Command line, for players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback. Each sets the
  * MVC2_NET* variable it stands for (an explicit variable wins). */
+static int  s_env_args;                         /* 1: MVC2_NET came from --host/--join, 2: MVC2_NET_DELAY from --delay */
+static char s_save_env[MAX_PATH];               /* RECOMP_SAVE_DIR as this game started ("-" for none): fresh_save moves it */
+static int  s_save_env_kept;
+
 static void net_args(void)
 {
     int i;
@@ -1725,18 +1731,28 @@ static void net_args(void)
         if (!_stricmp(a, "--host")) {
             snprintf(buf, sizeof buf, "host:%s", n && isdigit((unsigned char)n[0]) ? n : "7000");
             if (n && isdigit((unsigned char)n[0])) i++;
-            if (!getenv("MVC2_NET")) _putenv_s("MVC2_NET", buf);
+            if (!getenv("MVC2_NET")) { _putenv_s("MVC2_NET", buf); s_env_args |= 1; }
         } else if (!_stricmp(a, "--join") && n) {
             snprintf(buf, sizeof buf, "join:%s%s", n, strchr(n, ':') ? "" : ":7000");
             i++;
-            if (!getenv("MVC2_NET")) _putenv_s("MVC2_NET", buf);
+            if (!getenv("MVC2_NET")) { _putenv_s("MVC2_NET", buf); s_env_args |= 1; }
         } else if (!_stricmp(a, "--delay") && n) {
             i++;
-            if (!getenv("MVC2_NET_DELAY")) _putenv_s("MVC2_NET_DELAY", n);
+            if (!getenv("MVC2_NET_DELAY")) { _putenv_s("MVC2_NET_DELAY", n); s_env_args |= 2; }
         } else if (!_stricmp(a, "--menu-rollback")) {
             if (!getenv("MVC2_NET_MENURB")) _putenv_s("MVC2_NET_MENURB", "1");
         }
     }
+}
+
+/* Before this game starts another (the F1 menu's DIRECT): what this one set for itself from its own switches must not
+ * reach the next one. MVC2_NET would win over the new game's switches, and RECOMP_SAVE_DIR would keep it on the session's
+ * empty save instead of the player's own. */
+void mvc2_net_env_reset(void)
+{
+    if (s_env_args & 1) SetEnvironmentVariableA("MVC2_NET", NULL);
+    if (s_env_args & 2) SetEnvironmentVariableA("MVC2_NET_DELAY", NULL);
+    if (s_save_env_kept) SetEnvironmentVariableA("RECOMP_SAVE_DIR", strcmp(s_save_env, "-") ? s_save_env : NULL);
 }
 
 /* Every PC of a session, spectators too, starts from the same, empty save: options and progress come from the save, and a
@@ -1746,6 +1762,11 @@ static void fresh_save(void)
     extern const char *mvc2_data_dir(void);
     char sd[MAX_PATH + 2];
     SHFILEOPSTRUCTA op;
+    if (!s_save_env_kept) {
+        const char *v = getenv("RECOMP_SAVE_DIR");
+        snprintf(s_save_env, sizeof s_save_env, "%s", v ? v : "-");
+        s_save_env_kept = 1;
+    }
     memset(sd, 0, sizeof sd);
     snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
     memset(&op, 0, sizeof op);

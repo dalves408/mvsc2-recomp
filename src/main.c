@@ -502,6 +502,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     { extern void mvc2_overlay_init(void); mvc2_overlay_init(); }
     { extern void mvc2_panel_init(void); mvc2_panel_init(); }       /* the room panel beside the game, in a lobby room (mvc2_panel.c) */
     { extern void mvc2_border_init(void); mvc2_border_init(); }     /* the picture beside the 4:3 game (mvc2_borders.c) */   /* ESC quit prompt, F1 settings */
+    {   /* A direct netplay session waits for the other player before the game's first frame, and the toolkit opens the
+         * window only on that frame: with no window there was nothing to see or close. Open it now, for the waiting
+         * card (mvc2_overlay.c). Not in a room: its game is a child of the room's window, which is already up. */
+        extern int mvc2_net_waiting(void);
+        extern void xbox_FramebufferWindowStart(void);
+        if (mvc2_net_waiting() && !getenv("RECOMP_FB_PARENT")) xbox_FramebufferWindowStart();
+    }
     { extern void xbox_set_vblank_hz(unsigned hz); const char *hz = getenv("RECOMP_VBLANK_HZ"); if (hz) xbox_set_vblank_hz((unsigned)atoi(hz)); }
     { const char *sdv = getenv("RECOMP_STALL_DUMP");
       if (sdv && atoi(sdv) > 0) mvc2_diag_start((unsigned)atoi(sdv), 1);
