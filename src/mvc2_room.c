@@ -637,11 +637,16 @@ static void match_frame(void)
     }
     {
         char t[300];
-        int me = s_side_arg - 1, opp = 1 - me, left = 0;
+        int me = s_side_arg - 1, opp = 1 - me, left = 0, life[2];
         for (m = 0; m < 3; m++) if (mvc2_fighter_read(MVC2_FIGHTER_SLOT(me, m), &f) && f.health > 0) left++;
-        snprintf(t, sizeof t, "match=%u\nwinner=%d\nchars=%02x,%02x,%02x\ndmg=%d\nleft=%d\nperfect=%d\nfight=%u", s_match_arg, w,
-                 chars[me][0] & 0xFF, chars[me][1] & 0xFF, chars[me][2] & 0xFF, 3 * MVC2_HEALTH_MAX - hp[opp], left,
-                 w == s_side_arg && hp[me] == 3 * MVC2_HEALTH_MAX, s_res_frame - s_vs_start);
+        for (p = 0; p < 2; p++) {   /* the team's life left, of a full team: a sliver is 1%, not 0 */
+            life[p] = (hp[p] * 100 + 3 * MVC2_HEALTH_MAX / 2) / (3 * MVC2_HEALTH_MAX);
+            if (hp[p] > 0 && !life[p]) life[p] = 1;
+        }
+        snprintf(t, sizeof t, "match=%u\nwinner=%d\nchars=%02x,%02x,%02x\ndmg=%d\nleft=%d\nperfect=%d\nfight=%u\nhow=%s\nlife1=%d\nlife2=%d",
+                 s_match_arg, w, chars[me][0] & 0xFF, chars[me][1] & 0xFF, chars[me][2] & 0xFF, 3 * MVC2_HEALTH_MAX - hp[opp], left,
+                 w == s_side_arg && hp[me] == 3 * MVC2_HEALTH_MAX, s_res_frame - s_vs_start, alive[2 - w] ? "time" : "ko",
+                 life[0], life[1]);
         send_text('M', t);
         s_result_sent = 1;
         logf_("match %u: player %d wins (health %d to %d) at frame %u", s_match_arg, w, hp[0], hp[1], s_res_frame);
@@ -692,12 +697,13 @@ void mvc2_room_upload(uint32_t first, const uint32_t *in01, uint32_t count)
  * most 20 s, then starts again for the next match. */
 static char  s_pending[700];
 static DWORD s_pending_t;
-/* A game shows the game's own finish before it starts again: the KO, the win pose and the tally, until the game leaves
- * the fight (about 9 s after the result), 16 s at most. */
+/* A game shows the game's own finish before it starts again: the K.O. or the time over, 3 s after the result (which
+ * held half a second); then the room's winner screen says who won and how. */
+#define FINISH_MS 3000
 static int finish_shown(void)
 {
     if (!s_result_sent) return !s_match_arg;   /* a spectator's game that missed the result: when it has played what it has */
-    return !mvc2_match_on() || GetTickCount() - s_res_t >= 16000;
+    return !mvc2_match_on() || GetTickCount() - s_res_t >= FINISH_MS;
 }
 static void restart_soon(const char *extra, int is_play)
 {
@@ -735,7 +741,7 @@ typedef struct {
 } Board;
 static Board s_board;
 /* The match just over ('X'): the winner's screen, then the board, until the next game is ready ('r'). */
-static struct { int have, winner, forfeit; uint32_t match; char name[2][40]; DWORD t; } s_win;
+static struct { int have, winner, forfeit, ko, life[2]; uint32_t match; char name[2][40]; DWORD t; } s_win;   /* ko: 1 K.O., 0 time over, -1 not known */
 static int   s_cover;                     /* the room's window covers the game's (a restart, a boot) */
 static DWORD s_cover_from, s_cover_t;     /* from when, and since when (a game that never says it is ready) */
 static uint32_t s_catch_f, s_catch_have;  /* a spectator's game catching up ('c'): its frame, the frames it has */
@@ -972,6 +978,9 @@ static void on_message(Msg *m)
             s_win.forfeit = strcmp(r, "ok") != 0;
             kv_get(t, "p1", s_win.name[0], sizeof s_win.name[0]);
             kv_get(t, "p2", s_win.name[1], sizeof s_win.name[1]);
+            s_win.ko = kv_get(t, "how", v, sizeof v) ? !strcmp(v, "ko") : -1;
+            s_win.life[0] = kv_get(t, "life1", v, sizeof v) ? atoi(v) : -1;
+            s_win.life[1] = kv_get(t, "life2", v, sizeof v) ? atoi(v) : -1;
             s_win.t = GetTickCount();
             s_win.have = 1;
             s_win_pending = 1;   /* the game calls the winner first; the room's screen when it is done (win_cover) */
@@ -1839,6 +1848,21 @@ static void board_fighter(HDC dc, const UiFonts *f, const BoardP *p, int x0, int
 
 /* The winner's screen: rays turning behind the winner's name, the winner's three characters (the select screen's
  * portraits) beside the loser's (smaller, darker), and the winner's record after this match. */
+/* How the fight was won, under the names: "K.O." and the winner's life left, or "TIME OVER" and both teams' life. */
+static void win_how(HDC dc, const UiFonts *f, int x0, int y0, int x1, int w)
+{
+    RECT r;
+    char t[80];
+    if (s_win.ko < 0) return;                                  /* a server or game from before this */
+    SetRect(&r, x0, y0, x1, y0 + ui_px(f, 40));
+    ui_comic_text(dc, f->art, UI_RED_HOT, &r, s_win.ko ? "K.O." : "TIME OVER", DT_CENTER, ui_px(f, 2));
+    if (s_win.life[0] < 0 || s_win.life[1] < 0) return;
+    if (s_win.ko) snprintf(t, sizeof t, "with %d%% life left", s_win.life[w]);
+    else snprintf(t, sizeof t, "life %d%% to %d%%", s_win.life[w], s_win.life[!w]);
+    SetRect(&r, x0, y0 + ui_px(f, 40), x1, y0 + ui_px(f, 64));
+    ui_text(dc, f->key, UI_WHITE, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView *v, int dx, int dy, DWORD now)
 {
     int w = s_win.winner - 1, i, cx = dx + ui_px(f, 450), cy = dy + ui_px(f, 300), you, art = 0;
@@ -1890,13 +1914,14 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
             if (s_win.forfeit) {
                 SetRect(&r, WX(340), WY(352), WX(594), WY(372));
                 ui_text(dc, f->fine, UI_DIM, &r, "(the other player left)", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
+            } else win_how(dc, f, WX(340), WY(366), WX(594), w);
         }
     }
     if (!art) {   /* no portraits (no game files, or no teams): the words */
         SetRect(&r, WX(0), WY(200), WX(900), WY(240));
         snprintf(t, sizeof t, s_win.forfeit ? "beats %s  (the other player left)" : "beats %s", s_win.name[!w]);
         ui_text(dc, f->head, UI_TEXT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (!s_win.forfeit) win_how(dc, f, WX(300), WY(250), WX(600), w);
     }
     if (rec) {   /* the winner's team by name, and the fight's length */
         char cl[120];

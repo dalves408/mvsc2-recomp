@@ -42,7 +42,8 @@
  *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers), unlock, stage: a match starts; its inputs
  *                  follow
  *   'I' inputs     as sent by the host
- *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2
+ *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2, then for ok how=ko|time, life1, life2
+ *                  (each team's life left, % of a full team)
  *   'D' delete     id=<chat message id>: a moderator removed that message
  *   'O' closing    the server is stopping (a restart, an update): the game connects again until it is back
  */
@@ -668,6 +669,12 @@ static void match_end(int winner_side, const char *result)
     g_fin_host = g_m.num[0];
     g_fin_until = now_ms() + 30000;
     snprintf(t, sizeof t, "match=%u\nwinner=%d\nresult=%s\np1=%s\np2=%s", g_m.id, winner_side + 1, result, g_m.name[0], g_m.name[1]);
+    if (!strcmp(result, "ok")) {   /* how it was won (the players' games say the same): ko or time, each team's life % */
+        const char *rp = g_m.report[0] ? g_m.report[0] : g_m.report[1];
+        char how[8], l1[8], l2[8];
+        if (rp && kv_get(rp, "how", how, sizeof how) && kv_get(rp, "life1", l1, sizeof l1) && kv_get(rp, "life2", l2, sizeof l2))
+            snprintf(t + strlen(t), sizeof t - strlen(t), "\nhow=%s\nlife1=%d\nlife2=%d", how, atoi(l1), atoi(l2));
+    }
     send_all('X', t, strlen(t), -1);
     logf_("match %u ends: %s, winner %s", g_m.id, result, winner_side >= 0 ? g_m.name[winner_side] : "none");
     if (g_m.relayed[0] || g_m.relayed[1])
