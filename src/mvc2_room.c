@@ -429,10 +429,19 @@ static int spawn_again(const char *extra)
     return 1;
 }
 
+static DWORD    s_res_t;                 /* when the result had held (GetTickCount): match_frame */
 static void restart(const char *extra)
 {
     extern void mvc2_diag_flush(void);
     if (s_role == ROLE_GAME) {                           /* the lobby starts the next game once this one is gone */
+        static uint32_t px[4 + 400 * 300];                  /* 'f': the frame the result was decided on, for the winner's screen */
+        int gw, gh;
+        extern int mvc2_frame_grab_get(uint32_t *out, int *w, int *h);
+        if (s_res_t && mvc2_frame_grab_get(px + 2, &gw, &gh) && gw * gh <= 400 * 300) {
+            px[0] = s_match_arg ? s_match_arg : s_watch_arg;
+            px[1] = (uint32_t)gw | (uint32_t)gh << 16;
+            send_msg('f', px, (size_t)(2 + gw * gh) * 4);
+        }
         logf_("next: %s", extra);
         send_msg('z', extra, strlen(extra));
         fflush(stderr);
@@ -562,7 +571,6 @@ void mvc2_room_chat(const char *text) { if (s_on && text[0]) send_text('C', text
 static int      s_running_sent, s_result_sent, s_res_winner, s_res_hold;
 static uint32_t s_res_frame;            /* the frame the result had held 30 frames at */
 static uint32_t s_vs_start;             /* the frame the Versus match began on (the same on both players' games) */
-static DWORD    s_res_t;
 static void upload_flush(void);
 static uint32_t s_vs_frames;
 static int      s_max_hp[2];
@@ -621,6 +629,11 @@ static void match_frame(void)
         s_res_hold += (int)adv;
         if (s_res_hold < 30) return;
         s_res_frame = fn; s_res_t = GetTickCount();
+        {   /* the picture for the winner's screen: now, half a second after the K.O. or the time over (the bars
+             * settled), before the game's win banner covers the fighters; the game sends it when it hands over */
+            extern void mvc2_frame_grab_request(void);
+            mvc2_frame_grab_request();
+        }
     }
     /* A player reports once both players' inputs up to there are final, and the host first sends spectators those
      * frames: they see the same finish before the match-end message (a peer gone: report after 3 s anyway). */
@@ -742,6 +755,7 @@ typedef struct {
 static Board s_board;
 /* The match just over ('X'): the winner's screen, then the board, until the next game is ready ('r'). */
 static struct { int have, winner, forfeit, ko, life[2]; uint32_t match; char name[2][40]; DWORD t; } s_win;   /* ko: 1 K.O., 0 time over, -1 not known */
+static struct { uint32_t match, *px; int w, h; } s_last;   /* the frame the fight was decided on, from the game ('f'); under s_view_cs */
 static int   s_cover;                     /* the room's window covers the game's (a restart, a boot) */
 static DWORD s_cover_from, s_cover_t;     /* from when, and since when (a game that never says it is ready) */
 static uint32_t s_catch_f, s_catch_have;  /* a spectator's game catching up ('c'): its frame, the frames it has */
@@ -1373,6 +1387,22 @@ static void lobby_from_game(Msg *m)
     switch (m->type) {
     case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; win_cover(); break;
     case 'r': s_cover = 0; break;                          /* the game is ready to be seen */
+    case 'f': {                                             /* the frame the fight was decided on: match, w | h << 16, pixels */
+        uint32_t hd[2], w, h;
+        if (m->n < 8) break;
+        memcpy(hd, m->d, 8);
+        w = hd[1] & 0xFFFF; h = hd[1] >> 16;
+        if (!w || !h || w > 800 || h > 600 || m->n != 8 + w * h * 4) break;
+        EnterCriticalSection(&s_view_cs);
+        free(s_last.px);
+        if ((s_last.px = (uint32_t *)malloc(w * h * 4)) != NULL) {
+            memcpy(s_last.px, m->d + 8, w * h * 4);
+            s_last.match = hd[0]; s_last.w = (int)w; s_last.h = (int)h;
+        }
+        LeaveCriticalSection(&s_view_cs);
+        logf_("the deciding frame of match %u: %ux%u", hd[0], w, h);
+        break;
+    }
     case 'c': {                                             /* a spectator's game catching up: "<frame> <have>" */
         unsigned f = 0, have = 0;
         if (sscanf((const char *)m->d, "%u %u", &f, &have) == 2) {
@@ -1871,6 +1901,7 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
     char t[240];
     RECT r;
     DWORD age = now - s_win.t - WIN_DELAY;
+    int shot = s_last.px && s_last.match == s_win.match && s_last.w > 0 && s_last.h > 0;
 #define WX(v_) (dx + ui_px(f, (v_)))
 #define WY(v_) (dy + ui_px(f, (v_)))
     if (w < 0 || w > 1) w = 0;
@@ -1904,9 +1935,26 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
     if (rec) {   /* the lineups: the winner's slide in from the left, the loser's from the right */
         const char *wc = rec->chars[rec->winner == 2 ? 1 : 0], *lc = rec->chars[rec->winner == 2 ? 0 : 1];
         int slide = age < 400 ? (int)(400 - age) / 2 : 0;
-        art = board_lineup(dc, f, wc, WX(62 - slide), WY(176), ui_px(f, 80), ui_px(f, 256), ui_px(f, 10), 0, UI_YELLOW);
-        board_lineup(dc, f, lc, WX(600 + slide), WY(214), ui_px(f, 60), ui_px(f, 190), ui_px(f, 8), 150, UI_BOX_EDGE);
-        if (art) {
+        if (shot) {   /* the frame in the middle (300-600): the teams 24 from it, the winner's left, the loser's right */
+            art = board_lineup(dc, f, wc, WX(32 - slide), WY(176), ui_px(f, 76), ui_px(f, 226), ui_px(f, 8), 0, UI_YELLOW);
+            board_lineup(dc, f, lc, WX(624 + slide), WY(200), ui_px(f, 60), ui_px(f, 180), ui_px(f, 8), 150, UI_BOX_EDGE);
+        } else {
+            art = board_lineup(dc, f, wc, WX(62 - slide), WY(176), ui_px(f, 80), ui_px(f, 256), ui_px(f, 10), 0, UI_YELLOW);
+            board_lineup(dc, f, lc, WX(600 + slide), WY(214), ui_px(f, 60), ui_px(f, 190), ui_px(f, 8), 150, UI_BOX_EDGE);
+        }
+        if (art && shot) {   /* under them: "BEATS <name>", then how */
+            SetRect(&r, WX(0), WY(424), WX(900), WY(462));
+            snprintf(t, sizeof t, "BEATS  %s", s_win.name[!w]);
+            ui_comic_text(dc, f->art, UI_WHITE, &r, t, DT_CENTER, ui_px(f, 2));
+            SetRect(&r, WX(0), WY(462), WX(900), WY(486));
+            if (s_win.forfeit) ui_text(dc, f->fine, UI_DIM, &r, "(the other player left)", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            else if (s_win.ko >= 0) {
+                if (s_win.life[0] < 0 || s_win.life[1] < 0) snprintf(t, sizeof t, "%s", s_win.ko ? "K.O." : "TIME OVER");
+                else if (s_win.ko) snprintf(t, sizeof t, "K.O.   -   with %d%% life left", s_win.life[w]);
+                else snprintf(t, sizeof t, "TIME OVER   -   life %d%% to %d%%", s_win.life[w], s_win.life[!w]);
+                ui_text(dc, f->head, UI_RED_HOT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        } else if (art) {
             SetRect(&r, WX(340), WY(250), WX(594), WY(310));
             ui_comic_text(dc, f->title, UI_WHITE, &r, "BEATS", DT_CENTER, ui_px(f, 3));
             SetRect(&r, WX(340), WY(312), WX(594), WY(350));
@@ -1923,13 +1971,30 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
         ui_text(dc, f->head, UI_TEXT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (!s_win.forfeit) win_how(dc, f, WX(300), WY(250), WX(600), w);
     }
-    if (rec) {   /* the winner's team by name, and the fight's length */
+    if (shot) {   /* the frame the fight was decided on, as the game showed it: the proof */
+        int fx0 = WX(300), fy0 = WY(178), fw = ui_px(f, 300), fh = fw * s_last.h / s_last.w, bw = ui_px(f, 2) ? ui_px(f, 2) : 1;
+        BITMAPINFO bi;
+        RECT fr;
+        memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = s_last.w; bi.bmiHeader.biHeight = -s_last.h;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        SetRect(&fr, fx0 - bw * 2, fy0 - bw * 2, fx0 + fw + bw * 2, fy0 + fh + bw * 2);
+        ui_round(dc, &fr, ui_px(f, 4), UI_BOX, UI_YELLOW, bw);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, NULL);
+        EnterCriticalSection(&s_view_cs);
+        if (s_last.px) StretchDIBits(dc, fx0, fy0, fw, fh, 0, 0, s_last.w, s_last.h, s_last.px, &bi, DIB_RGB_COLORS, SRCCOPY);
+        LeaveCriticalSection(&s_view_cs);
+        SetRect(&r, fx0, fy0 + fh + bw * 2, fx0 + fw, fy0 + fh + bw * 2 + ui_px(f, 18));
+        ui_text(dc, f->fine, UI_DIM, &r, "HOW THE FIGHT ENDED", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (rec) {   /* the winner's team by name, and the fight's length (with the frame shown: the loser's team too) */
         char cl[120];
         board_char_list(rec->chars[rec->winner == 2 ? 1 : 0], cl, sizeof cl);
         if (rec->length > 0) snprintf(t, sizeof t, "%s   -   %d:%02d", cl, rec->length / 60, rec->length % 60);
         else snprintf(t, sizeof t, "%s", cl);
-        SetRect(&r, WX(0), WY(440), WX(900), WY(466));
-        ui_text(dc, f->head, UI_WHITE, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (shot) SetRect(&r, WX(0), WY(486), WX(900), WY(508)); else SetRect(&r, WX(0), WY(440), WX(900), WY(466));
+        ui_text(dc, shot ? f->key : f->head, UI_WHITE, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     if (p) {   /* the record: four tiles, one after another */
         char val[4][32];
@@ -1943,11 +2008,11 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
         for (i = 0; i < 4; i++, x += tw + gap) {
             RECT tr;
             if (age < 600u + (DWORD)i * 250u) break;
-            SetRect(&tr, WX(x), WY(478), WX(x + tw), WY(552));
+            if (shot) SetRect(&tr, WX(x), WY(512), WX(x + tw), WY(572)); else SetRect(&tr, WX(x), WY(478), WX(x + tw), WY(552));
             ui_round(dc, &tr, ui_px(f, 10), UI_BOX, i == 0 ? UI_YELLOW : UI_BOX_EDGE, ui_px(f, 2) ? ui_px(f, 2) : 1);
-            SetRect(&r, tr.left, tr.top + ui_px(f, 6), tr.right, tr.top + ui_px(f, 46));
+            SetRect(&r, tr.left, tr.top + ui_px(f, shot ? 2 : 6), tr.right, tr.top + ui_px(f, shot ? 40 : 46));
             ui_comic_text(dc, f->art, i == 3 && p->streak > 1 ? UI_RED_HOT : UI_WHITE, &r, val[i], DT_CENTER, ui_px(f, 2));
-            SetRect(&r, tr.left, tr.bottom - ui_px(f, 24), tr.right, tr.bottom - ui_px(f, 6));
+            SetRect(&r, tr.left, tr.bottom - ui_px(f, shot ? 20 : 24), tr.right, tr.bottom - ui_px(f, shot ? 3 : 6));
             ui_text(dc, f->fine, UI_DIM, &r, lab[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -1956,7 +2021,7 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
         o += snprintf(t + o, sizeof t - (size_t)o, "TOP OF THE ROOM:  ");
         for (i = 0; i < b->ntop && i < 3 && o < (int)sizeof t - 60; i++)
             o += snprintf(t + o, sizeof t - (size_t)o, "%s%d. %s  %d", i ? "     " : "", b->top[i].rank, b->top[i].name, b->top[i].rating);
-        SetRect(&r, WX(0), WY(566), WX(900), WY(592));
+        if (shot) SetRect(&r, WX(0), WY(576), WX(900), WY(598)); else SetRect(&r, WX(0), WY(566), WX(900), WY(592));
         ui_text(dc, f->key, UI_TEXT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SetRect(&r, WX(0), WY(604), WX(900), WY(628));
