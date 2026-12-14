@@ -12,22 +12,23 @@
  * Choices are saved at once in data\settings.ini beside the game (mvc2_paths.c), [display]. Render scale and hi-res textures
  * apply when the game resumes; the others at once.
  *
- * Four tabs (Tab, Page Up/Down, LB/RB, or a click):
- *  - GAME: the display and game settings.
+ * Five tabs (Tab, Page Up/Down, LB/RB, or a click), each grouped under headings (is_section_row):
+ *  - GAME: Sound (music, effects) and Gameplay (strong rumble, unlock everything).
+ *  - VIDEO: Screen (fullscreen, stretch, border, VSync) and Picture (render scale, upscaling, sprite filters, hi-res).
  *  - CONTROLS: your Button Config, the game's OPTION > BUTTON CONFIG, the other way round: a line per move (Light Punch,
  *    ... Taunt) showing its button. A, Enter or a click waits for the button to give it: press it on controller 1, or
  *    its key on the keyboard (config.exe's keys); Start, Back or Esc cancels. Left/Right step through the buttons too.
  *    The button's old move goes to the move's old button (a swap), so nothing is lost. Then COMMAND, and Default settings
  *    (a button). Kept for you (mvc2_buttons.c): playing alone it is player 1's at once; in a room the server keeps it and
  *    it is yours from your next match, in whichever seat you play.
- *  - ROOM, a lobby server's room (mvc2_room.c): your name, the server's address, the servers found (Left/Right: the
+ *  - ONLINE, a lobby server's room (mvc2_room.c): your name, the server's address, the servers found (Left/Right: the
  *    others; one fills the address in) and the input delay; under them the buttons: Search for servers (mvc2_find.c:
  *    this PC's networks and VPNs), Join, and Leave when in a room. Joining starts the game again in the
  *    room's window (mvc2_room_switch). [lobby] name and server, saved as typed.
  *  - DIRECT, netplay straight to another PC (mvc2_netplay.c): host or join, the host's address, and Start, which starts
  *    the game again as host or joined ([netplay] role, address, port). During a session it shows the session's state and
  *    Start ends it.
- * ROOM and DIRECT both have the input delay ([netplay] delay): Auto (the default: from the ping, adjusted during a
+ * ONLINE and DIRECT both have the input delay ([netplay] delay): Auto (the default: from the ping, adjusted during a
  * match) or 0-8 frames; during a session it applies at once (mvc2_net_set_delay, mvc2_net_set_delay_auto). In a netplay
  * session the menus do not pause the game, which the other PC could not follow; this PC's player stands still.
  *
@@ -167,8 +168,10 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
        IT_NAME, IT_ADDR, IT_SEARCH, IT_FIND, IT_JOIN, IT_LEAVE,   /* ROOM (IT_SEARCH: the servers found; IT_FIND: the button) */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
        IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_BDEF,       /* CONTROLS: the 12 moves, COMMAND, the defaults */
-       IT_DELAY, IT_CLOSE, IT_QUIT, SET_ITEMS };
-enum { TAB_GAME, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
+       IT_DELAY,
+       IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
+       IT_CLOSE, IT_QUIT, SET_ITEMS };
+enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
 #define LAYOUT_ROWS 14                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
@@ -177,8 +180,11 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "Netplay", "Host's address", "Start",
     "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
     "HP + HK", "Partner A + B", "Taunt", "Command", "DEFAULT SETTINGS",
-    "Input delay", "Close menu", "Quit game" };
-static const char *const TABS[NTABS] = { "GAME", "CONTROLS", "ROOM", "DIRECT" };
+    "Input delay",
+    "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
+    "Close menu", "Quit game" };
+static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
+static int is_section_row(int i) { return i >= IT_SEC_SOUND && i <= IT_SEC_SERVER; }
 
 /* CONTROLS: a config is what each pad button does (X, Y, A, B, White, Black, L, R: the game's menu order), the move's
  * number being its line here (IT_ACT0 + move); then COMMAND. */
@@ -238,21 +244,29 @@ static int key_button(unsigned vk)
 static int tab_rows(int *out)
 {
     int n = 0, i;
-    if (s_tab == TAB_GAME) for (i = IT_RES; i <= IT_SFX; i++) out[n++] = i;
-    else if (s_tab == TAB_CONTROLS) for (i = IT_ACT0; i <= IT_BDEF; i++) out[n++] = i;
+    if (s_tab == TAB_GAME) {
+        static const int r[] = { IT_SEC_SOUND, IT_MUSIC, IT_SFX, IT_SEC_GAME, IT_RUMBLE, IT_UNLOCK };
+        for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
+    } else if (s_tab == TAB_VIDEO) {
+        static const int r[] = { IT_SEC_SCREEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC,
+                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES };
+        for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
+    } else if (s_tab == TAB_CONTROLS) for (i = IT_ACT0; i <= IT_BDEF; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
+        out[n++] = IT_SEC_YOU;
         out[n++] = IT_NAME;
+        out[n++] = IT_DELAY;
+        out[n++] = IT_SEC_SERVER;
         out[n++] = IT_ADDR;
         out[n++] = IT_SEARCH;
-        out[n++] = IT_DELAY;
         out[n++] = IT_FIND;                         /* the buttons, under the settings */
         out[n++] = IT_JOIN;
         if (mvc2_room_active()) out[n++] = IT_LEAVE;
     } else {
         out[n++] = IT_NMODE;
         out[n++] = IT_NADDR;
-        out[n++] = IT_NSTART;
         out[n++] = IT_DELAY;
+        out[n++] = IT_NSTART;                       /* a button */
     }
     out[n++] = IT_CLOSE;
     out[n++] = IT_QUIT;
@@ -261,7 +275,7 @@ static int tab_rows(int *out)
 
 static int is_text_row(int i) { return i == IT_NAME || i == IT_ADDR || i == IT_NADDR; }
 /* Lines drawn as buttons, apart from the settings above them (two to a line). */
-static int is_button_row(int i) { return i == IT_FIND || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF; }
+static int is_button_row(int i) { return i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF; }
 
 /* A text line's text and its size. */
 static char *text_of(int i, size_t *cap)
@@ -628,6 +642,7 @@ static float fit_scale(const Canvas *c, int bw, int bh)
 static int row_disabled(int i)
 {
     char a[64];
+    if (is_section_row(i)) return 1;                /* a heading: never chosen */
     switch (i) {
     case IT_SMOOTH: case IT_SHARPEN: return !s_sprite;
     case IT_BORDER: return s_stretch;
@@ -746,7 +761,7 @@ static void settings_hint(char *msg, size_t n)
         return;
     case IT_NMODE: case IT_NADDR: case IT_NSTART:
         if (mvc2_room_active())
-            snprintf(msg, n, "%sA room plays its matches through its server. Leave it (Room tab) to play a direct session.", who);
+            snprintf(msg, n, "%sA room plays its matches through its server. Leave it (Online tab) to play a direct session.", who);
         else if (mvc2_net_session())
             snprintf(msg, n, "Netplay: the game keeps running while this menu is open, and your player stands still. Start "
                      "pressed twice ends the session: the game starts again.");
@@ -763,7 +778,7 @@ static void settings_hint(char *msg, size_t n)
                  "closes.");
     else
         snprintf(msg, n, "Up/Down choose, Left/Right change, Enter or A confirms; the mouse works too. Saved at once. Render "
-                 "scale, sprite filters and hi-res textures apply when you close this. Tab or LB/RB: Room, Direct. F1, Esc or "
+                 "scale, sprite filters and hi-res textures apply when you close this. Tab or LB/RB: the other tabs. F1, Esc or "
                  "B closes.");
 }
 
@@ -833,8 +848,16 @@ static void draw_settings(void)
         int rows[SET_ITEMS], n = tab_rows(rows), k, y = ry0, nbtn = 0, lines = 0;
         for (k = 0; k < n - 2; k++) nbtn += is_button_row(rows[k]);
         for (k = 0; k < n - 2; k++) {              /* the last two are the buttons */
-            Hit *h = &s_hit[s_nhit++];
+            Hit *h;
             int it = rows[k];
+            if (is_section_row(it)) {               /* a heading over the settings under it */
+                if (k > 0) y += rp / 4;
+                SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
+                ui_section(c.mdc, &f, &row, SET_LABEL[it]);
+                y += rp; lines++;
+                continue;
+            }
+            h = &s_hit[s_nhit++];
             if (is_button_row(it)) {                /* buttons, not settings: two to a line, the first set apart */
                 int bi = 0, j, gap = ui_px(&f, 12), half = (x1 - x0 - gap) / 2, top = y + ui_px(&f, 2), bot;
                 char lab[96];

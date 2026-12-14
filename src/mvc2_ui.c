@@ -382,7 +382,7 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
                const char *const *tabs, int ntabs, int active, int hover, RECT *tab_rects)
 {
     RECT strip, t;
-    int x, i, sh = ui_px(f, 24), ex = ui_px(f, 3), tab_pad;
+    int x, i, sh = ui_px(f, 24), ex = ui_px(f, 3), tab_pad, gap = ui_px(f, 8);
     /* the white strip, its type in red at the right */
     SetRect(&strip, band->left - ui_px(f, 44), band->top, band->right + ui_px(f, 44), band->top + sh);
     fill(dc, &strip, UI_STRIP);
@@ -408,12 +408,19 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
     if (!tabs)
         return;
     x = t.left + ui_text_w(dc, f->title, title) + ui_px(f, 40);
-    {   /* too many tabs for the band: less room around and between the letters */
+    {   /* too many tabs for the band: less room around and between the letters; then nearer the title, closer together */
         int pad = ui_px(f, 34), total = 0;
         for (i = 0; i < ntabs; i++) total += spaced_w(dc, f->head, tabs[i], ex) + pad + ui_px(f, 8);
         if (x + total > band->right) {
             ex = ui_px(f, 1);
             pad = ui_px(f, 18);
+            for (total = 0, i = 0; i < ntabs; i++) total += spaced_w(dc, f->head, tabs[i], ex) + pad + ui_px(f, 8);
+            if (x + total > band->right) {
+                ex = 0;
+                pad = ui_px(f, 12);
+                gap = ui_px(f, 4);
+                x = t.left + ui_text_w(dc, f->title, title) + ui_px(f, 14);
+            }
         }
         tab_pad = pad;
     }
@@ -428,7 +435,7 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
         spaced(dc, f->head, i == active ? UI_YELLOW : (i == hover ? UI_WHITE : UI_DIM), &tr, tabs[i],
                DT_CENTER | DT_VCENTER | DT_SINGLELINE, ex);
         if (tab_rects) tab_rects[i] = tr;
-        x += w + ui_px(f, 8);
+        x += w + gap;
     }
 }
 
