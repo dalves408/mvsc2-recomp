@@ -1052,7 +1052,7 @@ static int lx_has_arg(int argc, char **argv, const char *a)
 static int lx_start(int argc, char **argv)
 {
     const char *x = getenv("DISPLAY"), *w = getenv("WAYLAND_DISPLAY");
-    int cli = lx_has_arg(argc, argv, "-cli") || lx_has_arg(argc, argv, "--cli");
+    int cli = lx_has_arg(argc, argv, "-cli") || lx_has_arg(argc, argv, "--cli") || lx_has_arg(argc, argv, "--headless");
     char why[160];
     if (!cli && ((x && *x) || (w && *w))) {
         if (lx_tray_load(why, sizeof why)) lx_tray_mode = g_web_tray = 1;   /* the first password: the tray's */
@@ -1134,4 +1134,294 @@ static void lx_end(int rc)
             p_gtk_widget_destroy(d);
         }
     }
+}
+
+/* ---- headless: the server as a system service (systemd or SysVinit) ------------------------------------------------
+ *
+ *   sudo mvc2_lobby --install-service [--data <folder>] [--port <n>] [--web-access <who>] [--init systemd|sysv]
+ *   sudo mvc2_lobby --uninstall-service
+ *
+ * The program goes to /usr/local/bin/mvc2_lobby (from the AppImage too: the program inside it, which needs no desktop
+ * libraries), runs as the system user mvc2-lobby with its data in /var/lib/mvc2-lobby, and starts now and at boot.
+ * systemd when it is the running init (/run/systemd/system), otherwise SysVinit (/etc/init.d); --init picks one.
+ * With no desktop on the server, its web page is opened from another computer: on a first run it answers the local
+ * network and VPNs (lan+vpn, as the Docker image), unless --web-access says local, lan, vpn or lan+vpn. */
+
+#define LX_SVC_BIN   "/usr/local/bin/mvc2_lobby"
+#define LX_SVC_USER  "mvc2-lobby"
+#define LX_SVC_UNIT  "/etc/systemd/system/mvc2-lobby.service"
+#define LX_SVC_LOG   "/var/log/mvc2-lobby.log"
+
+static int lx_svc_run(const char *cmd)     /* a shell command; its exit code */
+{
+    int rc = system(cmd);
+    return rc == -1 ? -1 : (WIFEXITED(rc) ? WEXITSTATUS(rc) : -1);
+}
+
+static int lx_svc_have(const char *prog)
+{
+    char c[160];
+    snprintf(c, sizeof c, "command -v %s >/dev/null 2>&1", prog);
+    return lx_svc_run(c) == 0;
+}
+
+static const char *lx_svc_initd(void)      /* where the init scripts go, or NULL */
+{
+    struct stat st;
+    if (stat("/etc/init.d", &st) == 0 && S_ISDIR(st.st_mode)) return "/etc/init.d";
+    if (stat("/etc/rc.d/init.d", &st) == 0 && S_ISDIR(st.st_mode)) return "/etc/rc.d/init.d";
+    return NULL;
+}
+
+static int lx_svc_copy(const char *from, const char *to, mode_t mode)
+{
+    char tmp[300], buf[65536];
+    int in, out, ok = 1;
+    ssize_t n;
+    if ((in = open(from, O_RDONLY | O_CLOEXEC)) < 0) return 0;
+    snprintf(tmp, sizeof tmp, "%s.new", to);
+    if ((out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)) < 0) { close(in); return 0; }
+    while ((n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, (size_t)n) != n) { ok = 0; break; }
+    if (n < 0) ok = 0;
+    close(in);
+    if (close(out) != 0) ok = 0;
+    if (ok && (chmod(tmp, mode) != 0 || rename(tmp, to) != 0)) ok = 0;   /* rename: a running copy keeps its file */
+    if (!ok) unlink(tmp);
+    return ok;
+}
+
+static int lx_svc_write(const char *path, const char *text, mode_t mode)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+    fputs(text, f);
+    if (fclose(f) != 0) return 0;
+    return chmod(path, mode) == 0;
+}
+
+/* 'quoted' for sh: the data folder may hold spaces */
+static void lx_svc_quote(char *out, size_t cap, const char *s)
+{
+    size_t o = 0;
+    if (cap < 3) { if (cap) *out = 0; return; }
+    out[o++] = '\'';
+    for (; *s && o + 5 < cap; s++) {
+        if (*s == '\'') { memcpy(out + o, "'\\''", 4); o += 4; }
+        else out[o++] = *s;
+    }
+    out[o++] = '\''; out[o] = 0;
+}
+
+static int lx_svc_init_kind(int argc, char **argv, const char **why)   /* 1 systemd, 2 SysVinit, 0 neither */
+{
+    struct stat st;
+    int i;
+    for (i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--init")) {
+            if (!strcmp(argv[i + 1], "systemd")) return 1;
+            if (!strcmp(argv[i + 1], "sysv") || !strcmp(argv[i + 1], "sysvinit")) return 2;
+            *why = "--init takes systemd or sysv";
+            return 0;
+        }
+    if (stat("/run/systemd/system", &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    if (lx_svc_initd()) return 2;
+    *why = "neither systemd nor SysVinit was found (--init systemd|sysv picks one)";
+    return 0;
+}
+
+static int lx_service_install(int argc, char **argv)
+{
+    const char *why = NULL, *initd;
+    const char *web = "lan+vpn";
+    char data[512] = "/var/lib/mvc2-lobby", qd[1100], args[1200], self[512], cmd[1600], path[300];
+    char *text;
+    int i, port = 0, kind;
+    ssize_t n;
+    struct passwd *pw;
+    for (i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--data")) {
+            if (argv[i + 1][0] != '/') { fprintf(stderr, "--data: give the whole path, from /\n"); return 2; }
+            snprintf(data, sizeof data, "%s", argv[i + 1]);
+        }
+        if (!strcmp(argv[i], "--port")) port = atoi(argv[i + 1]);
+        if (!strcmp(argv[i], "--web-access")) web = argv[i + 1];
+    }
+    if (strcmp(web, "local") && strcmp(web, "lan") && strcmp(web, "vpn") && strcmp(web, "lan+vpn")) {
+        fprintf(stderr, "--web-access: local, lan, vpn or lan+vpn\n");
+        return 2;
+    }
+    if (geteuid() != 0) { fprintf(stderr, "installing the service needs root: sudo %s --install-service\n", argv[0]); return 1; }
+    if (!(kind = lx_svc_init_kind(argc, argv, &why))) { fprintf(stderr, "%s\n", why); return 1; }
+
+    /* the program */
+    n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) { fprintf(stderr, "this program's own path could not be read\n"); return 1; }
+    self[n] = 0;
+    if (strcmp(self, LX_SVC_BIN)) {
+        if (!lx_svc_copy(self, LX_SVC_BIN, 0755)) { fprintf(stderr, "could not copy the program to %s: %s\n", LX_SVC_BIN, strerror(errno)); return 1; }
+        printf("program: %s\n", LX_SVC_BIN);
+    }
+
+    /* its user and data folder */
+    if (!getpwnam(LX_SVC_USER)) {
+        const char *nologin = access("/usr/sbin/nologin", X_OK) == 0 ? "/usr/sbin/nologin" : "/sbin/nologin";
+        if (lx_svc_have("useradd"))
+            snprintf(cmd, sizeof cmd, "useradd --system --no-create-home --home-dir / --shell %s " LX_SVC_USER, nologin);
+        else snprintf(cmd, sizeof cmd, "adduser -S -D -H -h / -s %s " LX_SVC_USER, nologin);   /* BusyBox */
+        if (lx_svc_run(cmd) != 0 || !getpwnam(LX_SVC_USER)) { fprintf(stderr, "could not make the user " LX_SVC_USER "\n"); return 1; }
+        printf("user: " LX_SVC_USER "\n");
+    }
+    pw = getpwnam(LX_SVC_USER);
+    lx_svc_quote(qd, sizeof qd, data);
+    snprintf(cmd, sizeof cmd, "mkdir -p %s && chown -R %u:%u %s && chmod 750 %s", qd, (unsigned)pw->pw_uid, (unsigned)pw->pw_gid, qd, qd);
+    if (lx_svc_run(cmd) != 0) { fprintf(stderr, "could not make the data folder %s\n", data); return 1; }
+    printf("data: %s\n", data);
+
+    snprintf(args, sizeof args, "--data %s", qd);
+    if (port > 0) snprintf(args + strlen(args), sizeof args - strlen(args), " --port %d", port);
+    text = malloc(8192);
+    if (!text) return 1;
+
+    if (kind == 1) {
+        snprintf(text, 8192,
+            "# The MvC2 room server, headless (mvc2_lobby --install-service; --uninstall-service removes it).\n"
+            "#   journalctl -u mvc2-lobby            its log (the web page's first password is in it)\n"
+            "#   sudo mvc2_lobby console --data %s   its console\n"
+            "[Unit]\n"
+            "Description=MvC2 room server\n"
+            "After=network-online.target\n"
+            "Wants=network-online.target\n\n"
+            "[Service]\n"
+            "User=" LX_SVC_USER "\n"
+            "# who may open the web page, on the first run only (then in its settings)\n"
+            "Environment=MVC2_LOBBY_WEB_ACCESS=%s\n"
+            "ExecStart=" LX_SVC_BIN " -cli %s\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n"
+            "StandardInput=null\n"
+            "NoNewPrivileges=yes\n"
+            "ProtectSystem=strict\n"
+            "ProtectHome=yes\n"
+            "PrivateTmp=yes\n"
+            "ReadWritePaths=%s\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n",
+            qd, web, args, qd);
+        if (!lx_svc_write(LX_SVC_UNIT, text, 0644)) { fprintf(stderr, "could not write %s\n", LX_SVC_UNIT); free(text); return 1; }
+        free(text);
+        if (lx_svc_run("systemctl daemon-reload && systemctl enable mvc2-lobby >/dev/null 2>&1 && systemctl restart mvc2-lobby") != 0) {
+            fprintf(stderr, "systemd could not start mvc2-lobby: systemctl status mvc2-lobby says why\n");
+            return 1;
+        }
+        printf("service: %s, started and enabled at boot\n"
+               "log: journalctl -u mvc2-lobby (the web page's first password is in it)\n", LX_SVC_UNIT);
+    } else {
+        initd = lx_svc_initd();
+        if (!initd) { fprintf(stderr, "there is no /etc/init.d\n"); free(text); return 1; }
+        snprintf(text, 8192,
+            "#!/bin/sh\n"
+            "# The MvC2 room server, headless (mvc2_lobby --install-service; --uninstall-service removes it).\n"
+            "### BEGIN INIT INFO\n"
+            "# Provides:          mvc2-lobby\n"
+            "# Required-Start:    $network $remote_fs $syslog\n"
+            "# Required-Stop:     $network $remote_fs $syslog\n"
+            "# Default-Start:     2 3 4 5\n"
+            "# Default-Stop:      0 1 6\n"
+            "# Short-Description: MvC2 room server\n"
+            "### END INIT INFO\n"
+            "# chkconfig: 2345 90 10\n"
+            "# description: MvC2 room server\n\n"
+            "BIN=" LX_SVC_BIN "\n"
+            "USER=" LX_SVC_USER "\n"
+            "DATA=%s\n"
+            "ARGS=\"-cli %s\"\n"
+            "LOG=" LX_SVC_LOG "\n"
+            "PIDFILE=\"$DATA/server.pid\"\n"
+            "# who may open the web page, on the first run only (then in its settings)\n"
+            "export MVC2_LOBBY_WEB_ACCESS=%s\n\n"
+            "running() { [ -s \"$PIDFILE\" ] && kill -0 \"$(cat \"$PIDFILE\")\" 2>/dev/null; }\n\n"
+            "start() {\n"
+            "    if running; then echo \"mvc2-lobby is already running\"; return 0; fi\n"
+            "    touch \"$LOG\" && chown \"$USER\" \"$LOG\"\n"
+            "    printf 'Starting mvc2-lobby: '\n"
+            "    # the server writes its own pid file, so either way of starting it stops the same way\n"
+            "    # in its own session, nothing of this terminal kept open: it outlives the shell that started it\n"
+            "    SETSID=; command -v setsid >/dev/null 2>&1 && SETSID=setsid\n"
+            "    $SETSID su -s /bin/sh \"$USER\" -c \"echo \\$\\$ > '$PIDFILE'; exec $BIN $ARGS >> '$LOG' 2>&1\" < /dev/null > /dev/null 2>&1 &\n"
+            "    i=0; while [ $i -lt 20 ] && ! running; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done\n"
+            "    if running; then echo ok; else echo \"failed (see $LOG)\"; return 1; fi\n"
+            "}\n\n"
+            "stop() {\n"
+            "    printf 'Stopping mvc2-lobby: '\n"
+            "    if ! running; then echo \"not running\"; rm -f \"$PIDFILE\"; return 0; fi\n"
+            "    pid=$(cat \"$PIDFILE\"); kill -TERM \"$pid\"\n"
+            "    i=0; while [ $i -lt 50 ] && kill -0 \"$pid\" 2>/dev/null; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done\n"
+            "    kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\"\n"
+            "    rm -f \"$PIDFILE\"; echo ok\n"
+            "}\n\n"
+            "case \"$1\" in\n"
+            "    start) start ;;\n"
+            "    stop) stop ;;\n"
+            "    restart|force-reload) stop; start ;;\n"
+            "    status) if running; then echo \"mvc2-lobby is running (pid $(cat \"$PIDFILE\"))\"; else echo \"mvc2-lobby is not running\"; exit 3; fi ;;\n"
+            "    *) echo \"usage: $0 start|stop|restart|status\"; exit 2 ;;\n"
+            "esac\n",
+            qd, args, web);
+        snprintf(path, sizeof path, "%s/mvc2-lobby", initd);
+        if (!lx_svc_write(path, text, 0755)) { fprintf(stderr, "could not write %s\n", path); free(text); return 1; }
+        free(text);
+        /* at boot: the distribution's own tool, otherwise the rc?.d links by hand */
+        if (lx_svc_have("update-rc.d")) lx_svc_run("update-rc.d mvc2-lobby defaults >/dev/null 2>&1");
+        else if (lx_svc_have("chkconfig")) lx_svc_run("chkconfig --add mvc2-lobby >/dev/null 2>&1");
+        else if (lx_svc_have("insserv")) lx_svc_run("insserv mvc2-lobby >/dev/null 2>&1");
+        else {
+            const char *rc = !strcmp(initd, "/etc/init.d") ? "/etc" : "/etc/rc.d";
+            snprintf(cmd, sizeof cmd,
+                     "for r in 2 3 4 5; do [ -d %s/rc$r.d ] && ln -sf %s %s/rc$r.d/S90mvc2-lobby; done; "
+                     "for r in 0 1 6; do [ -d %s/rc$r.d ] && ln -sf %s %s/rc$r.d/K10mvc2-lobby; done; true",
+                     rc, path, rc, rc, path, rc);
+            lx_svc_run(cmd);
+        }
+        snprintf(cmd, sizeof cmd, "%s restart", path);
+        if (lx_svc_run(cmd) != 0) { fprintf(stderr, "the service did not start: see %s\n", LX_SVC_LOG); return 1; }
+        printf("service: %s, started and run at boot\n"
+               "log: %s (the web page's first password is in it)\n", path, LX_SVC_LOG);
+    }
+    printf("web page: http://<this server's address>:7401/ from the %s (the first password is in the log)\n"
+           "console: sudo mvc2_lobby console --data %s\n",
+           !strcmp(web, "local") ? "server itself" : !strcmp(web, "lan") ? "local network" : !strcmp(web, "vpn") ? "VPN" : "local network or a VPN", qd);
+    return 0;
+}
+
+static int lx_service_uninstall(void)
+{
+    struct stat st;
+    const char *initd = lx_svc_initd();
+    char path[300], cmd[400];
+    int found = 0;
+    if (geteuid() != 0) { fprintf(stderr, "removing the service needs root: sudo mvc2_lobby --uninstall-service\n"); return 1; }
+    if (stat(LX_SVC_UNIT, &st) == 0) {
+        lx_svc_run("systemctl disable --now mvc2-lobby >/dev/null 2>&1");
+        unlink(LX_SVC_UNIT);
+        lx_svc_run("systemctl daemon-reload");
+        printf("removed: %s\n", LX_SVC_UNIT);
+        found = 1;
+    }
+    if (initd) {
+        snprintf(path, sizeof path, "%s/mvc2-lobby", initd);
+        if (stat(path, &st) == 0) {
+            snprintf(cmd, sizeof cmd, "%s stop", path);
+            lx_svc_run(cmd);
+            if (lx_svc_have("update-rc.d")) lx_svc_run("update-rc.d -f mvc2-lobby remove >/dev/null 2>&1");
+            else if (lx_svc_have("chkconfig")) lx_svc_run("chkconfig --del mvc2-lobby >/dev/null 2>&1");
+            else if (lx_svc_have("insserv")) lx_svc_run("insserv -r mvc2-lobby >/dev/null 2>&1");
+            lx_svc_run("rm -f /etc/rc[0-6].d/[SK][0-9][0-9]mvc2-lobby /etc/rc.d/rc[0-6].d/[SK][0-9][0-9]mvc2-lobby");
+            unlink(path);
+            printf("removed: %s\n", path);
+            found = 1;
+        }
+    }
+    if (!found) { printf("no mvc2-lobby service is installed\n"); return 0; }
+    printf("kept: the data folder, the user " LX_SVC_USER ", " LX_SVC_BIN "%s\n", stat(LX_SVC_LOG, &st) == 0 ? " and " LX_SVC_LOG : "");
+    return 0;
 }

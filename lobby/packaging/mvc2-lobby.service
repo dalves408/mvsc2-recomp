@@ -1,4 +1,5 @@
-# systemd unit for the MvC2 lobby server (Linux).
+# systemd unit for the MvC2 lobby server (Linux), to install by hand. `sudo mvc2_lobby --install-service` does it
+# for you, under systemd or SysVinit (packaging/README.md).
 #   sudo cp mvc2_lobby /usr/local/bin/
 #   sudo cp mvc2-lobby.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now mvc2-lobby
@@ -12,7 +13,7 @@ Wants=network-online.target
 [Service]
 DynamicUser=yes
 StateDirectory=mvc2-lobby
-ExecStart=/usr/local/bin/mvc2_lobby --data /var/lib/mvc2-lobby
+ExecStart=/usr/local/bin/mvc2_lobby -cli --data /var/lib/mvc2-lobby
 Restart=on-failure
 RestartSec=5
 # stdin is not a console here: use the web UI
