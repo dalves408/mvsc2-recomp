@@ -562,6 +562,93 @@ static void read_toc(const WCHAR *afs)
 
 /* The name of the track playing now (the music archive's last read), with " (YOURS)" for a player's song, in buf;
  * NULL when not known (nothing played yet, or the archive is read from the drive). For the F1 menu. */
+/* The music level, 0-100 (F1 > GAME > Music volume; [sound] music in settings.ini, default 100; MVC2_MUSIC_VOLUME for
+ * tests), as 0.1 dB added to the game's own volume of each track (recomp_manual.c, music_setvol). A level is heard as
+ * the square of its fraction (half way: -12 dB), the way volume sliders are; 0 is silence. */
+static volatile LONG s_music_pct = -1;
+static void music_ini(char *out, size_t n) { snprintf(out, n, "%s\\settings.ini", mvc2_data_dir()); }
+int mvc2_music_volume(void)
+{
+    if (s_music_pct < 0) {
+        char ini[MAX_PATH];
+        const char *e = getenv("MVC2_MUSIC_VOLUME");
+        int v;
+        music_ini(ini, sizeof ini);
+        v = e ? atoi(e) : (int)GetPrivateProfileIntA("sound", "music", 100, ini);
+        InterlockedExchange(&s_music_pct, v < 0 ? 0 : v > 100 ? 100 : v);
+    }
+    return (int)s_music_pct;
+}
+int mvc2_music_atten(void)
+{
+    int p = mvc2_music_volume();
+    if (p >= 100) return 0;
+    if (p <= 0) return -999;
+    return (int)floor(400.0 * log10(p / 100.0) + 0.5);
+}
+void mvc2_music_volume_set(int pct)
+{
+    extern void mvc2_music_resend(void);
+    char ini[MAX_PATH], v[16];
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    InterlockedExchange(&s_music_pct, pct);
+    music_ini(ini, sizeof ini);
+    snprintf(v, sizeof v, "%d", pct);
+    WritePrivateProfileStringA("sound", "music", v, ini);
+    mvc2_music_resend();
+}
+/* The sound effects level, 0-100 (F1 > GAME > Effects volume; [sound] effects in settings.ini, default 100;
+ * MVC2_SFX_VOLUME for tests): every voice of the sound chip but the music's is scaled by it (the toolkit's
+ * apu_set_sfx_gain), heard as the square of its fraction like the music's. */
+static volatile LONG s_sfx_pct = -1, s_sfx_sent = -1;
+int mvc2_sfx_volume(void)
+{
+    if (s_sfx_pct < 0) {
+        char ini[MAX_PATH];
+        const char *e = getenv("MVC2_SFX_VOLUME");
+        int v;
+        music_ini(ini, sizeof ini);
+        v = e ? atoi(e) : (int)GetPrivateProfileIntA("sound", "effects", 100, ini);
+        InterlockedExchange(&s_sfx_pct, v < 0 ? 0 : v > 100 ? 100 : v);
+    }
+    return (int)s_sfx_pct;
+}
+void mvc2_sfx_volume_set(int pct)
+{
+    char ini[MAX_PATH], v[16];
+    pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    InterlockedExchange(&s_sfx_pct, pct);
+    music_ini(ini, sizeof ini);
+    snprintf(v, sizeof v, "%d", pct);
+    WritePrivateProfileStringA("sound", "effects", v, ini);
+}
+/* Once a frame (mvc2_net_run_frame): the effects level to the sound chip when it changes, and the music's volume sent
+ * again, 4 times a second and when a voice the music played on went off: the sound chip marks a voice as the music's
+ * when the music's volume reaches it, and the console's DirectSound only passes a volume on to a buffer that plays
+ * (a track's first volume comes before it plays). */
+void mvc2_music_frame(void)
+{
+    extern void apu_set_sfx_gain(float g);
+    extern long apu_music_voice_offs(void);
+    extern void mvc2_music_resend(void);
+    static long offs;
+    static int n;
+    int p = mvc2_sfx_volume();
+    long o = apu_music_voice_offs();
+    if (p != s_sfx_sent) { apu_set_sfx_gain((float)(p / 100.0) * (float)(p / 100.0)); InterlockedExchange(&s_sfx_sent, p); }
+    if (o != offs || ++n >= 15) { offs = o; n = 0; mvc2_music_resend(); }
+}
+/* TEST (MVC2_MUSIC_STEPTEST=seconds,level): the level changes that long after the start, as the F1 slider changes it. */
+static DWORD WINAPI music_step_test(LPVOID unused)
+{
+    const char *e = getenv("MVC2_MUSIC_STEPTEST");
+    (void)unused;
+    Sleep((DWORD)(atof(e) * 1000));
+    fprintf(stderr, "[MUSIC] test: the level goes to %d\n", atoi(strchr(e, ',') ? strchr(e, ',') + 1 : "0"));
+    mvc2_music_volume_set(atoi(strchr(e, ',') ? strchr(e, ',') + 1 : "0"));
+    return 0;
+}
+
 const char *mvc2_music_now(char *buf, size_t n)
 {
     extern long long xbox_FileLastRead(const char *path);
@@ -580,6 +667,7 @@ const char *mvc2_music_now(char *buf, size_t n)
  * xbox_FilePreload). game_dir: the game folder. */
 void mvc2_music_init(const char *game_dir)
 {
+    if (getenv("MVC2_MUSIC_STEPTEST")) CloseHandle(CreateThread(NULL, 0, music_step_test, NULL, 0, NULL));
     char afs_a[MAX_PATH];
     WCHAR afs[MAX_PATH], pat[MAX_PATH];
     WIN32_FIND_DATAW fd;

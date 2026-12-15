@@ -12,7 +12,7 @@
   <Privileged>false</Privileged>
   <Support/>
   <Project/>
-  <Overview>The lobby room for the MvC2 recomp: players get in line and the winner stays, everyone else watches and chats. A web UI on port 7401 (local network and Tailscale only) runs the room: kick and ban, the line, moderators, stats and match history. Settings from the variables below apply on the first run only; after that, change them in the web UI. The operator's first password is in the container's log unless you set one here.</Overview>
+  <Overview>The lobby room for the MvC2 recomp: players get in line and the winner stays, everyone else watches and chats. A web UI on port 7401 (local network and VPNs only) runs the room: kick and ban, the line, moderators, stats and match history. Settings from the variables below apply on the first run only; after that, change them in the web UI. The operator's first password is in the container's log unless you set one here.</Overview>
   <Category>GameServers:</Category>
   <WebUI>http://[IP]:[PORT:7401]/</WebUI>
   <TemplateURL/>
@@ -28,8 +28,8 @@
   <Config Name="Room name" Target="MVC2_LOBBY_NAME" Default="MvC2 room" Mode="" Description="Shown to everyone in the room (first run)." Type="Variable" Display="always" Required="false" Mask="false">MvC2 room</Config>
   <Config Name="Room size" Target="MVC2_LOBBY_MAX" Default="8" Mode="" Description="2 to 16 people (first run)." Type="Variable" Display="always" Required="false" Mask="false">8</Config>
   <Config Name="Game port" Target="MVC2_LOBBY_PORT" Default="7400" Mode="" Description="TCP and UDP, the one players connect to (first run)." Type="Variable" Display="always" Required="false" Mask="false">7400</Config>
-  <Config Name="Web UI port" Target="MVC2_LOBBY_WEB_PORT" Default="7401" Mode="" Description="TCP; reachable from the local network and Tailscale only (first run)." Type="Variable" Display="always" Required="false" Mask="false">7401</Config>
-  <Config Name="Web UI access" Target="MVC2_LOBBY_WEB_ACCESS" Default="lan+tailscale" Mode="" Description="Who may open the web UI besides the server itself: local, lan, tailscale or lan+tailscale (first run). Never reachable from the internet." Type="Variable" Display="advanced" Required="false" Mask="false">lan+tailscale</Config>
+  <Config Name="Web UI port" Target="MVC2_LOBBY_WEB_PORT" Default="7401" Mode="" Description="TCP; reachable from the local network and VPNs only (first run)." Type="Variable" Display="always" Required="false" Mask="false">7401</Config>
+  <Config Name="Web UI access" Target="MVC2_LOBBY_WEB_ACCESS" Default="lan+tailscale" Mode="" Description="Who may open the web UI besides the server itself: local, lan, vpn or lan+vpn (first run; vpn: Tailscale, NetBird, Hamachi, Radmin). Never reachable from the internet." Type="Variable" Display="advanced" Required="false" Mask="false">lan+tailscale</Config>
   <Config Name="Operator password" Target="MVC2_LOBBY_ADMIN_PASSWORD" Default="" Mode="" Description="The web UI's first password for the account operator (first run). Empty: a random one, printed in the log." Type="Variable" Display="always" Required="false" Mask="true"/>
   <Config Name="Time zone" Target="TZ" Default="" Mode="" Description="Time zone of the log and match history times, e.g. America/Los_Angeles or Europe/Berlin. Empty: the Unraid server's own time zone (Host time zone below)." Type="Variable" Display="always" Required="false" Mask="false"/>
   <Config Name="Host time zone" Target="/etc/localtime" Default="/etc/localtime" Mode="ro" Description="The Unraid server's time zone file, used when Time zone is empty. Leave as is." Type="Path" Display="advanced" Required="false" Mask="false">/etc/localtime</Config>

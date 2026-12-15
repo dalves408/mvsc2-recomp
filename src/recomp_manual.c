@@ -48,7 +48,7 @@ typedef void (*recomp_func_t)(void);
 
 /* ?????? Register state (defined in xbox_memory_layout.c) ???????????????????????? */
 
-extern __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp;
+extern __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp, g_esi;
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ?????? Manual function overrides ????????????????????????????????????????????????????????????????????????????????????????????? */
@@ -110,6 +110,7 @@ static void idle_thread_nospin(void)
 extern void sub_00286960(void);
 extern void xbox_Nv2aAckBusyBits(void);
 extern void *g_nv2a_kick_event;
+extern void *g_nv2a_flush_event;   /* set as the pushbuffer thread clears the PFB flush bit */
 #define KM32(a) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(a) + g_xbox_mem_offset))
 static void kickoff_fast(void)
 {
@@ -179,12 +180,20 @@ void mvc2_kick_flush_wait(uint32_t regs)
     unsigned n = 0;
     LARGE_INTEGER a, b;
     static int spin = -1;
+    static int yield = -1;
     if (spin < 0) spin = getenv("RECOMP_KICK_SPIN") != NULL;   /* the old bare loop, to compare */
+    if (yield < 0) yield = getenv("MVC2_KICK_YIELD") != NULL;  /* the yielding loop before 1.1.0, to compare */
     if (spin || !(*fl & 0x10000u)) return;
     QueryPerformanceCounter(&a);
     while (*fl & 0x10000u) {
         if (++n < 64u) YieldProcessor();
-        else if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); }
+        else if (yield || !g_nv2a_flush_event) { if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); } }
+        /* Blocked, not yielding: SwitchToThread gave this core to any ready thread, another program's at any
+         * priority included, for a whole time slice. All the title's threads share this one core, so a busy
+         * background program cost 1-2 frames each time (60 fps down to 43 with one at 50% on the core). The
+         * pushbuffer thread sets the event as it clears the bit, and the wake takes the core straight back.
+         * The 1 ms timeout is only a backstop: the bit is read again either way. */
+        else WaitForSingleObject((HANDLE)g_nv2a_flush_event, 1);
     }
     QueryPerformanceCounter(&b);
     g_kick_wait_ticks += (unsigned long long)(b.QuadPart - a.QuadPart);
@@ -494,6 +503,45 @@ static void jt_0007651E(void)
     jt_seen(0x0007651Eu, t); jt_tail(t);
 }
 
+/* ---- the music volume (F1 > GAME > Music volume, mvc2_music.c) ----------------------------------------------------
+ * The music is CRI ADX streams. A stream's tick (sub_00203C90) sends the volume wanted (stream +0x9C, from
+ * ADXT_SetOutVol, sub_00203E40: 0 to -999 in 0.1 dB; the game gives each track its own, -71 for the title) to its sound
+ * port when it differs from the volume sent (+0xA0), through the port's table: sub_00207770(port, volume), which sets
+ * the DirectSound buffer's volume. Here the player's level is added on the way, and a change of level marks each stream
+ * seen as not sent, so its next tick sends it again. The streams and the sound driver are outside netplay's state
+ * (mvc2_netplay.c), so a level of one's own changes nothing the other PC sees. */
+extern void sub_00207770(void);
+extern int mvc2_music_atten(void);
+extern void apu_music_begin(void), apu_music_end(void);   /* xboxrecomp apu_vp.c: not a sound effect (the effects level) */
+extern size_t xbox_GetMappedSize(void);
+static volatile uint32_t s_mus_obj[8];
+static int mus_obj_ok(uint32_t o) { return o >= 0x10000u && o + 0x100u < xbox_GetMappedSize(); }
+static void music_setvol(void)
+{
+    uint32_t port = KM32(g_esp + 4), obj = g_esi;
+    int vol = (int)KM32(g_esp + 8), i;
+    if (mus_obj_ok(obj) && KM32(obj + 0x38u) == port) {       /* the stream calling: remembered for a change of level */
+        for (i = 0; i < 8 && s_mus_obj[i] && s_mus_obj[i] != obj; i++) {}
+        if (i < 8 && !s_mus_obj[i]) {
+            s_mus_obj[i] = obj;
+            fprintf(stderr, "[MUSIC] stream %08X (port %08X), the game's volume %d\n", obj, port, vol);
+        }
+    }
+    vol += mvc2_music_atten();
+    KM32(g_esp + 8) = (uint32_t)(vol < -999 ? -999 : vol > 0 ? 0 : vol);
+    apu_music_begin();                                        /* the voice whose volume this sets is the music's */
+    sub_00207770();
+    apu_music_end();
+}
+void mvc2_music_resend(void)
+{
+    int i;
+    for (i = 0; i < 8; i++) {
+        uint32_t o = s_mus_obj[i];
+        if (o && mus_obj_ok(o)) KM32(o + 0xA0u) = KM32(o + 0x9Cu) + 1u;
+    }
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*
@@ -508,6 +556,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     /* The idle thread (sub_001FFFF0) spins on a flag; on one pinned core that
      * spin steals ~half the core from the real guest threads. Sleep instead. */
     if (xbox_va == 0x001FFFF0u && !getenv("RECOMP_IDLE_SPIN")) return idle_thread_nospin;
+    if (xbox_va == 0x00207770u) return music_setvol;
     { static int no_jt = -1; if (no_jt < 0) no_jt = getenv("RECOMP_NO_JT") != NULL; if (no_jt) return (recomp_func_t)0; }
     switch (xbox_va) {
     case 0x000281A0u: return jt_000281A0;

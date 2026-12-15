@@ -150,6 +150,13 @@ Edit-Sub 'sub_001FEBE0' 'mvc2_net_read_poll' {
   param($c)
   return (Sub1 $c '(void sub_001FEBE0\(void\)\r?\n\{\r?\n(?:[^\r\n]*\r?\n){3,6}?    \(void\)_fa; \(void\)_fb; \(void\)_fas; \(void\)_fbs;\r?\n)' ('$1    { extern void mvc2_net_read_poll(uint32_t); mvc2_net_read_poll(MEM32(esp + 4)); }' + "`n") 'read poll')
 }
+# The clock (src/mvc2_netplay.c, mvc2_net_local_time): the Clock tower stages set their clock's hands from the local time
+# (sub_001EC420, the game's one GetLocalTime). In a netplay session two PCs' clocks differ by a second or so, and the
+# hands then differ in the state the two compare; there the time comes from the frame being run.
+Edit-Sub 'sub_001EC420' 'mvc2_net_local_time' {
+  param($c)
+  return (Sub1 $c '    PUSH32\(esp, 0x001EC42Du\); RECOMP_ABI_CALL\(0x0020D465u, sub_0020D465\);[^\r\n]*' '    { extern void mvc2_net_local_time(void); mvc2_net_local_time(); } /* mvc2: GetLocalTime, from the frame in netplay */' 'local time')
+}
 if ($DpcGuard) {   # opt-in: P0 alone gave 0 crashes / 80 loaded launches; P1 can touch a stale ED, so it is not default
 Edit-Sub 'sub_002C6908' 'mvc2_cancel_notfound' {
   param($c)

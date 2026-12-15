@@ -378,8 +378,15 @@ function teamTab(m) {
   $('addMod').onsubmit = e => { e.preventDefault(); act({ a:'acct_add', name:$('mn').value, password:$('mp').value, stats:$('ms').checked ? 1 : 0 }, 'Moderator added').then(() => { formDirty = false; render(); }); };
 }
 
+// The stages by the game's numbers (0-16, the server's stages setting), named for what each one shows.
+const STAGES = ['Airship deck', 'Desert canyon at sunset', 'Factory', 'Carnival rooftops at night', 'Misty valley with water wheel',
+  'Undersea cave', 'Clock tower', 'Snowfield under the aurora', 'Palace stairs', 'Ship engine room', 'Desert village',
+  'Training grid', 'Carnival funhouse', 'Pink pillar garden', 'Lava cave', 'Clock tower in the snow', 'River raft'];
+
 function settingsTab(m) {
   const r = S.room;
+  const stPicked = String(r.stages || '').split(',').filter(x => x !== '').map(Number);
+  const stMode = !stPicked.length ? 'all' : stPicked.length === 1 ? 'one' : 'list';
   const f = (k, label, type, extra) => `<div><label>${label}</label><input data-k="${k}" type="${type || 'text'}" value="${esc(r[k])}" ${extra || ''}></div>`;
   m.innerHTML = `<div class="card"><h2>Room</h2><div class="grid2">
     ${f('name', 'Room name', 'text', 'maxlength="63"')}${f('max_players', 'Room size (2-16)', 'number', 'min="2" max="16"')}
@@ -390,13 +397,35 @@ function settingsTab(m) {
     <div><label>Matches run with everything unlocked (from the next match)</label><select data-k="unlock_all"><option value="1" ${r.unlock_all ? 'selected' : ''}>On</option><option value="0" ${r.unlock_all ? '' : 'selected'}>Off</option></select></div>
     <div><label>Games go to the character select by themselves (from the next match)</label><select data-k="auto_versus"><option value="1" ${r.auto_versus ? 'selected' : ''}>On</option><option value="0" ${r.auto_versus ? '' : 'selected'}>Off</option></select></div>
     <div><label>Message of the day</label><input data-k="motd" value="${esc(r.motd)}" maxlength="255"></div></div>
+    <h2 style="margin-top:16px">Stages</h2><div class="grid2">
+    <div><label>The stages matches are played on (from the next match)</label><select id="stMode">
+      <option value="all" ${stMode === 'all' ? 'selected' : ''}>Random: any stage (the game picks)</option>
+      <option value="one" ${stMode === 'one' ? 'selected' : ''}>Always one stage</option>
+      <option value="list" ${stMode === 'list' ? 'selected' : ''}>Random from the stages ticked</option></select></div>
+    <div id="stOneBox" ${stMode === 'one' ? '' : 'hidden'}><label>The stage</label><select id="stOne">${STAGES.map((n, i) =>
+      `<option value="${i}" ${stPicked.length && stPicked[0] === i ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></div></div>
+    <div id="stListBox" ${stMode === 'list' ? '' : 'hidden'}><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:2px 12px;margin-top:8px">
+      ${STAGES.map((n, i) => `<label style="display:flex;align-items:center;gap:6px;color:var(--fg,inherit);margin:4px 0"><input type="checkbox" data-st="${i}" ${stMode !== 'list' || stPicked.includes(i) ? 'checked' : ''}>${esc(n)}</label>`).join('')}</div>
+      <div class="btns" style="margin-top:6px"><button class="small" id="stAll" type="button">Tick all</button><button class="small" id="stNone" type="button">Untick all</button></div></div>
+    <input type="hidden" data-k="stages" id="stVal" value="${esc(r.stages)}">
     <h2 style="margin-top:16px">Web UI</h2><div class="grid2">
     <div><label>Reachable from (this PC always)</label><select data-k="web_access">${[['local','This PC only'],['lan','The local network'],['tailscale','Tailscale'],['lan+tailscale','Local network and Tailscale']]
       .map(o => `<option value="${o[0]}" ${o[0] === r.web_access ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
     ${f('web_port', 'Web UI port (applies at the next start)', 'number', 'min="1" max="65535"')}${f('port', 'Lobby port (applies at the next start)', 'number', 'min="1" max="65535"')}</div>
     <div class="btns" style="margin-top:14px"><button class="primary" id="saveSet">Save</button></div>
     <div class="sub" style="margin-top:10px">Game build in use: ${esc(r.build || '(set by the first person to join)')}</div></div>`;
+  const stSync = () => {                 // the chooser into the stages setting: "", "3" or "1,4,7"
+    const mode = $('stMode').value;
+    $('stOneBox').hidden = mode !== 'one'; $('stListBox').hidden = mode !== 'list';
+    $('stVal').value = mode === 'all' ? '' : mode === 'one' ? $('stOne').value
+      : [...m.querySelectorAll('[data-st]')].filter(c => c.checked).map(c => c.dataset.st).join(',');
+    formDirty = true;
+  };
+  m.querySelectorAll('#stMode, #stOne, [data-st]').forEach(el => el.onchange = stSync);
+  $('stAll').onclick = () => { m.querySelectorAll('[data-st]').forEach(c => c.checked = true); stSync(); };
+  $('stNone').onclick = () => { m.querySelectorAll('[data-st]').forEach(c => c.checked = false); stSync(); };
   $('saveSet').onclick = async () => {
+    if ($('stMode').value === 'list' && !$('stVal').value) { toast('Tick at least one stage'); return; }
     const changed = [...m.querySelectorAll('[data-k]')].filter(el => String(el.value) !== String(r[el.dataset.k]));
     if (changed.find(el => el.dataset.k === 'web_access') && !confirm('Change where the web UI can be reached from?')) return;
     for (const el of changed) { try { await post('/api/action', { a:'set', key:el.dataset.k, value:el.value }); } catch (e) { toast(el.dataset.k + ': ' + e.message); return; } }

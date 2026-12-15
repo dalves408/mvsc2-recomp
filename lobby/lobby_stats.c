@@ -495,6 +495,432 @@ static int by_rating(const void *a, const void *b)
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
+/* The board ('B'): what a room's games show while the next game loads -- the standings, the latest results and the
+ * match about to start, with each player's record. Worked out again from the history in use after each match (or a
+ * change in the web UI), and sent to a player when they join and to everyone when a match starts or ends. One line a
+ * row, fields split by tabs (names never hold one: clean_text drops control characters):
+ *   room=, now= (the server's clock, for "5 min ago"), matches=, players=
+ *   L=rank  name  rating  wins  losses  streak  best  provisional  chars       (the top 30)
+ *   R=time  name1  name2  winner  result  seconds  chars1  chars2              (the last 12, newest first)
+ *   M=id  state ; P=side  name  rating  wins  losses  streak  rank  provisional  chars ; H=p1's wins  p2's wins
+ *   Q=..., q=...: the stat panels (board_panels)
+ * chars: the character IDs in hex, comma-separated (a player's: their three most played). */
+#define BOARD_TOP    30
+#define BOARD_RECENT 12
+typedef struct { long long time; int length, winner; char result[32], name[2][NAME_LEN + 1], chars[2][16]; } BRec;
+static PStat *g_bps;
+static int g_bnp, g_bn, g_border[MAXP], g_nbrec;
+static BRec g_brec[BOARD_RECENT];
+static int g_pick[64], g_pick_w[64];      /* by character ID: how often picked, and won with */
+
+static int by_rating_ix(const void *a, const void *b) { return by_rating(&g_bps[*(const int *)a], &g_bps[*(const int *)b]); }
+
+static void board_panels(const MRec *v, int n, const PStat *ps, int np);
+
+static void board_refresh(void)
+{
+    MRec *v = NULL;
+    int n, i, k;
+    g_board_dirty = 0;
+    if (!g_bps && !(g_bps = (PStat *)calloc(MAXP, sizeof(PStat)))) return;
+    n = hist_load(S.history, &v);
+    g_bnp = stats_compute(v, n, g_bps);
+    for (i = 0; i < g_bnp; i++) g_border[i] = i;
+    qsort(g_border, (size_t)g_bnp, sizeof(int), by_rating_ix);
+    g_bn = g_nbrec = 0;
+    memset(g_pick, 0, sizeof g_pick); memset(g_pick_w, 0, sizeof g_pick_w);
+    for (i = 0; i < n; i++) {
+        if (v[i].voided) continue;
+        g_bn++;
+        for (k = 0; k < 2; k++) {
+            char ch[32], *t, *e;
+            if (!v[i].rep[k] || !kv_get(v[i].rep[k], "chars", ch, sizeof ch)) continue;
+            for (t = ch; *t; t = *e ? e + 1 : e) {
+                long id = strtol(t, &e, 16);
+                if (e == t) break;
+                if (id >= 0 && id < 64) { g_pick[id]++; g_pick_w[id] += v[i].winner == k + 1; }
+            }
+        }
+    }
+    for (i = n - 1; i >= 0 && g_nbrec < BOARD_RECENT; i--) {
+        BRec *r = &g_brec[g_nbrec];
+        if (v[i].voided) continue;
+        memset(r, 0, sizeof *r);
+        r->time = v[i].time;
+        r->length = v[i].length;
+        r->winner = v[i].winner;
+        snprintf(r->result, sizeof r->result, "%s", v[i].result);
+        for (k = 0; k < 2; k++) {
+            snprintf(r->name[k], sizeof r->name[k], "%s", v[i].pname[k]);
+            if (v[i].rep[k]) kv_get(v[i].rep[k], "chars", r->chars[k], sizeof r->chars[k]);
+        }
+        g_nbrec++;
+    }
+    board_panels(v, n, g_bps, g_bnp);
+    hist_free(v, n);
+}
+
+/* The stat panels ('Q' and 'q' lines of the board): the room's games show one at a time, a random one every few
+ * seconds, while the next game loads. Each comes ready to draw:
+ *   Q=art  title          q=character  line1  line2  line3        (up to 5 portraits; line1 empty: the name)
+ *   Q=teams  title        q=chars  line1  line2                     (up to 3 lineups)
+ *   Q=main  title  sub    q=character  line1  line2                 (one player's three most played)
+ *   Q=table  title  h1  h2  h3  h4    q=c1  c2  c3  c4             (up to 8 rows; "tablef": the featured one,
+ *                                                                     shown every other time)
+ * A panel with no rows is left out. */
+static Buf g_bpanels;
+
+static void bp(Buf *b, const char *fmt, ...)
+{
+    char t[600];
+    va_list ap;
+    int n;
+    va_start(ap, fmt);
+    n = vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    if (n > 0) buf_add(b, t, (size_t)(n < (int)sizeof t ? n : (int)sizeof t - 1));
+}
+
+static int pct(int w, int n) { return n ? (100 * w + n / 2) / n : 0; }
+static void mmss(int s, char *o, size_t n) { snprintf(o, n, "%d:%02d", s / 60, s % 60); }
+
+/* The n best of cnt items by key (higher first; ties by index), skipping keys <= 0: their indexes in out. */
+static int top_by(const double *key, int cnt, int n, int *out)
+{
+    int k, i, got = 0;
+    char *used = (char *)calloc((size_t)(cnt ? cnt : 1), 1);
+    if (!used) return 0;
+    for (k = 0; k < n; k++) {
+        int best = -1;
+        for (i = 0; i < cnt; i++) if (!used[i] && key[i] > 0 && (best < 0 || key[i] > key[best])) best = i;
+        if (best < 0) break;
+        used[best] = 1;
+        out[got++] = best;
+    }
+    free(used);
+    return got;
+}
+
+static int ids_of(const char *rep, int *ids)
+{
+    char ch[32], *t, *e;
+    int n = 0;
+    if (!rep || !kv_get(rep, "chars", ch, sizeof ch)) return 0;
+    for (t = ch; *t && n < 3; t = *e ? e + 1 : e) {
+        long id = strtol(t, &e, 16);
+        if (e == t) break;
+        ids[n++] = (int)id;
+    }
+    return n;
+}
+
+static void board_panels(const MRec *v, int n, const PStat *ps, int np)
+{
+    Buf *b = &g_bpanels;
+    long long now = (long long)time(NULL), today;
+    int pick7[64] = {0}, anc[64] = {0}, anc_w[64] = {0}, i, k, j, out[8], cnt;
+    double key[MAXP > 256 ? MAXP : 256];
+    int *comeback = (int *)calloc((size_t)(np ? np : 1), sizeof(int)), *today_n = (int *)calloc((size_t)(np ? np : 1), sizeof(int));
+    int hours[24] = {0};
+    struct { char t[16]; int n, w; } *team = calloc(256, sizeof *team);
+    int nteam = 0;
+    char t1[64], t2[64];
+    {
+        time_t tt = (time_t)now;
+        struct tm lt = *localtime(&tt);
+        lt.tm_hour = lt.tm_min = lt.tm_sec = 0;
+        today = (long long)mktime(&lt);
+    }
+    b->n = 0;
+    if (!comeback || !today_n || !team) goto done;
+    for (i = 0; i < n; i++) {
+        const MRec *m = &v[i];
+        if (m->voided) continue;
+        {
+            time_t tt = (time_t)m->time;
+            struct tm *lt = localtime(&tt);
+            if (lt) hours[lt->tm_hour]++;
+        }
+        for (k = 0; k < 2; k++) {
+            int ids[3], c = ids_of(m->rep[k], ids), won = m->winner == k + 1, x;
+            char ts[16];
+            if (m->time >= now - 7 * 86400) for (x = 0; x < c; x++) if (ids[x] >= 0 && ids[x] < 64) pick7[ids[x]]++;
+            if (c == 3 && ids[2] >= 0 && ids[2] < 64) { anc[ids[2]]++; anc_w[ids[2]] += won; }
+            if (c == 3) {
+                snprintf(ts, sizeof ts, "%02x,%02x,%02x", ids[0] & 255, ids[1] & 255, ids[2] & 255);
+                for (x = 0; x < nteam; x++) if (!strcmp(team[x].t, ts)) break;
+                if (x == nteam && nteam < 256) { snprintf(team[x].t, sizeof team[x].t, "%s", ts); team[x].n = team[x].w = 0; nteam++; }
+                if (x < nteam) { team[x].n++; team[x].w += won; }
+            }
+            for (x = 0; x < np; x++) if (!strcmp(ps[x].id, resolve_id(m->pid[k]))) break;
+            if (x < np) {
+                if (won && rep_num(m->rep[k], "left") == 1) comeback[x]++;
+                if (m->time >= today) today_n[x]++;
+            }
+        }
+    }
+
+    /* the room's wins and losses: the featured panel (every other one shown) */
+    for (i = 0; i < np; i++) key[i] = ps[i].matches ? ps[i].wins * 10000.0 + (10000 - ps[i].losses) : 0;
+    if ((cnt = top_by(key, np, 8, out)) > 0) {
+        bp(b, "Q=tablef\tWINS / LOSSES\tPLAYER\tWINS\tLOSSES\tWIN %%\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%s\t%d\t%d\t%d%%\n", ps[out[i]].name, ps[out[i]].wins, ps[out[i]].losses, pct(ps[out[i]].wins, ps[out[i]].matches));
+    }
+    /* best win rate: picked 10 times or more */
+    for (i = 0; i < 64; i++) key[i] = g_pick[i] >= 10 ? pct(g_pick_w[i], g_pick[i]) * 1000.0 + g_pick[i] : 0;
+    if ((cnt = top_by(key, 64, 5, out)) > 0) {
+        bp(b, "Q=art\tBEST WIN RATE\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%02x\t\t%d%% wins\t%d picks\n", out[i], pct(g_pick_w[out[i]], g_pick[out[i]]), g_pick[out[i]]);
+    }
+    /* rising: the most picked this week, against their place in all */
+    for (i = 0; i < 64; i++) key[i] = pick7[i];
+    if ((cnt = top_by(key, 64, 5, out)) > 0) {
+        int allrank[64], ord[64], m2;
+        double k2[64];
+        for (i = 0; i < 64; i++) { k2[i] = g_pick[i]; allrank[i] = 0; }
+        m2 = top_by(k2, 64, 64, ord);
+        for (i = 0; i < m2; i++) allrank[ord[i]] = i + 1;
+        bp(b, "Q=art\tHOT THIS WEEK\n");
+        for (i = 0; i < cnt; i++) {
+            int now_r = i + 1, was = allrank[out[i]];
+            bp(b, "q=%02x\t\t%d picks\t%s\n", out[i], pick7[out[i]],
+               !was ? "new" : was > now_r ? "rising" : was < now_r ? "cooling" : "steady");
+        }
+    }
+    /* underdogs: seldom picked, winning more than half */
+    {
+        int tot = 0, used = 0;
+        for (i = 0; i < 64; i++) if (g_pick[i]) { tot += g_pick[i]; used++; }
+        for (i = 0; i < 64; i++)   /* picked less than the average character, winning more than half */
+            key[i] = g_pick[i] >= 3 && used && g_pick[i] * used < tot && pct(g_pick_w[i], g_pick[i]) > 50 ? 100000.0 - g_pick[i] : 0;
+    }
+    if ((cnt = top_by(key, 64, 5, out)) > 0) {
+        bp(b, "Q=art\tUNDERDOGS\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%02x\t\t%d picks\t%d%% wins\n", out[i], g_pick[out[i]], pct(g_pick_w[out[i]], g_pick[out[i]]));
+    }
+    /* anchors: the third character, by wins there */
+    for (i = 0; i < 64; i++) key[i] = anc[i] >= 3 ? anc_w[i] * 1000.0 + pct(anc_w[i], anc[i]) : 0;
+    if ((cnt = top_by(key, 64, 5, out)) > 0) {
+        bp(b, "Q=art\tBEST ANCHORS\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%02x\t\t%d wins\t%d%% of %d\n", out[i], anc_w[out[i]], pct(anc_w[out[i]], anc[out[i]]), anc[out[i]]);
+    }
+    /* the most played teams */
+    for (i = 0; i < nteam; i++) key[i] = team[i].n * 1000.0 + team[i].w;
+    if ((cnt = top_by(key, nteam, 3, out)) > 0) {
+        bp(b, "Q=teams\tTOP TEAMS\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%s\t%d games\t%d%% wins\n", team[out[i]].t, team[out[i]].n, pct(team[out[i]].w, team[out[i]].n));
+    }
+    /* hot streaks */
+    for (i = 0; i < np; i++) key[i] = ps[i].streak >= 2 ? ps[i].streak * 1000.0 + ps[i].best : 0;
+    if ((cnt = top_by(key, np, 8, out)) > 0) {
+        bp(b, "Q=table\tHOT STREAKS\tPLAYER\tNOW\tBEST\tRECORD\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%s\t%d\t%d\t%d-%d\n", ps[out[i]].name, ps[out[i]].streak, ps[out[i]].best, ps[out[i]].wins, ps[out[i]].losses);
+    } else {
+        for (i = 0; i < np; i++) key[i] = ps[i].best >= 2 ? ps[i].best : 0;
+        if ((cnt = top_by(key, np, 8, out)) > 0) {
+            bp(b, "Q=table\tLONGEST WIN STREAKS\tPLAYER\tBEST\tWINS\tMATCHES\n");
+            for (i = 0; i < cnt; i++) bp(b, "q=%s\t%d\t%d\t%d\n", ps[out[i]].name, ps[out[i]].best, ps[out[i]].wins, ps[out[i]].matches);
+        }
+    }
+    /* rivalries: the pairs with the most matches */
+    {
+        int pa[64], pb[64], np2 = 0;
+        double pk[64];
+        for (i = 0; i < np; i++)
+            for (j = 0; j < ps[i].nh2h; j++) {
+                int o = ps[i].h2h[j].other, tot = ps[i].h2h[j].w + ps[i].h2h[j].l, x, worst = 0;
+                if (o <= i || tot < 2) continue;
+                if (np2 < 64) { pa[np2] = i; pb[np2] = j; pk[np2] = tot; np2++; continue; }
+                for (x = 1; x < 64; x++) if (pk[x] < pk[worst]) worst = x;
+                if (tot > pk[worst]) { pa[worst] = i; pb[worst] = j; pk[worst] = tot; }
+            }
+        if ((cnt = top_by(pk, np2, 6, out)) > 0) {
+            bp(b, "Q=table\tRIVALRIES\tPLAYERS\tMATCHES\tSCORE\tLAST WIN\n");
+            for (i = 0; i < cnt; i++) {
+                const PStat *a = &ps[pa[out[i]]];
+                const H2H *h = &a->h2h[pb[out[i]]];
+                const PStat *o = &ps[h->other];
+                const char *last = "";
+                for (k = n - 1; k >= 0; k--) {
+                    const char *i0 = resolve_id(v[k].pid[0]), *i1 = resolve_id(v[k].pid[1]);
+                    if (v[k].voided || !((!strcmp(i0, a->id) && !strcmp(i1, o->id)) || (!strcmp(i0, o->id) && !strcmp(i1, a->id)))) continue;
+                    last = v[k].pname[v[k].winner == 2 ? 1 : 0];
+                    break;
+                }
+                bp(b, "q=%s vs %s\t%d\t%d-%d\t%s\n", a->name, o->name, h->w + h->l, h->w, h->l, last);
+            }
+        }
+    }
+    /* damage */
+    for (i = 0; i < np; i++) key[i] = ps[i].matches >= 3 && ps[i].dmg > 0 ? (double)ps[i].dmg / ps[i].matches : 0;
+    if ((cnt = top_by(key, np, 8, out)) > 0) {
+        long long bestd = 0;
+        const char *bestn = "";
+        for (i = 0; i < n; i++) for (k = 0; k < 2; k++) if (!v[i].voided && rep_num(v[i].rep[k], "dmg") > bestd) { bestd = rep_num(v[i].rep[k], "dmg"); bestn = v[i].pname[k]; }
+        bp(b, "Q=table\tDAMAGE DEALERS\tPLAYER\tAVERAGE\tTOTAL\tMATCHES\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%s\t%d\t%lld\t%d\n", ps[out[i]].name, (int)(key[out[i]] + 0.5), ps[out[i]].dmg, ps[out[i]].matches);
+        if (bestd) bp(b, "q=Most in one match: %s\t\t%lld\t\n", bestn, bestd);
+    }
+    /* perfects and comebacks */
+    for (i = 0; i < np; i++) key[i] = (ps[i].perfects + comeback[i]) * 1000.0 + ps[i].wins;
+    for (i = 0; i < np; i++) if (!ps[i].perfects && !comeback[i]) key[i] = 0;
+    if ((cnt = top_by(key, np, 8, out)) > 0) {
+        bp(b, "Q=table\tPERFECTS AND COMEBACKS\tPLAYER\tPERFECT\tCOMEBACK\tWINS\n");
+        for (i = 0; i < cnt; i++) bp(b, "q=%s\t%lld\t%d\t%d\n", ps[out[i]].name, ps[out[i]].perfects, comeback[out[i]], ps[out[i]].wins);
+    }
+    /* fastest wins */
+    {
+        int fi[5], fn = 0, x;
+        for (i = 0; i < n; i++) {
+            if (v[i].voided || strcmp(v[i].result, "ok") || v[i].length <= 10) continue;
+            if (fn < 5) fi[fn++] = i;
+            else { int worst = 0; for (x = 1; x < 5; x++) if (v[fi[x]].length > v[fi[worst]].length) worst = x; if (v[i].length < v[fi[worst]].length) fi[worst] = i; }
+        }
+        if (fn) {
+            for (x = 0; x < fn; x++) for (j = x + 1; j < fn; j++) if (v[fi[j]].length < v[fi[x]].length) { int tmp = fi[x]; fi[x] = fi[j]; fi[j] = tmp; }
+            bp(b, "Q=table\tFASTEST WINS\tWINNER\tTIME\tBEAT\tTEAM\n");
+            for (x = 0; x < fn; x++) {
+                const MRec *m = &v[fi[x]];
+                int w = m->winner == 2 ? 1 : 0, ids[3], c = ids_of(m->rep[w], ids);
+                char team_s[80] = "";
+                if (c == 3) snprintf(team_s, sizeof team_s, "%02x,%02x,%02x", ids[0] & 255, ids[1] & 255, ids[2] & 255);
+                mmss(m->length, t1, sizeof t1);
+                bp(b, "q=%s\t%s\t%s\t#%s\n", m->pname[w], t1, m->pname[!w], team_s);
+            }
+        }
+    }
+    /* room records */
+    if (np) {
+        int longest = -1, most = 0, act = 0, hr = 0;
+        for (i = 0; i < n; i++) if (!v[i].voided && (longest < 0 || v[i].length > v[longest].length)) longest = i;
+        for (i = 1; i < np; i++) { if (ps[i].matches > ps[most].matches) most = i; if (today_n[i] > today_n[act]) act = i; }
+        for (i = 1; i < 24; i++) if (hours[i] > hours[hr]) hr = i;
+        bp(b, "Q=table\tROOM RECORDS\tRECORD\t\n");
+        if (longest >= 0) {
+            mmss(v[longest].length, t1, sizeof t1);
+            bp(b, "q=Longest match\t%s  (%s vs %s)\n", t1, v[longest].pname[0], v[longest].pname[1]);
+        }
+        bp(b, "q=Most matches played\t%s  (%d)\n", ps[most].name, ps[most].matches);
+        if (today_n[act]) bp(b, "q=Most active today\t%s  (%d matches)\n", ps[act].name, today_n[act]);
+        snprintf(t2, sizeof t2, "%d:00 - %d:00", hr, (hr + 1) % 24);
+        bp(b, "q=Busiest hour\t%s  (%d matches)\n", t2, hours[hr]);
+        bp(b, "q=Matches in this room\t%d\n", g_bn);
+        if (g_bnp) bp(b, "q=Players ranked\t%d\n", g_bnp);
+    }
+done:
+    free(comeback); free(today_n); free(team);
+}
+
+/* One player's three most played: a ranked player at random, new each time the board goes out. */
+static void board_main_panel(Buf *b)
+{
+    int cand[BOARD_TOP], nc = 0, i, k, r;
+    for (i = 0; g_bps && i < g_bnp && i < BOARD_TOP; i++) if (g_bps[g_border[i]].nchars) cand[nc++] = i;
+    if (!nc) return;
+    r = cand[rand() % nc];
+    {
+        const PStat *p = &g_bps[g_border[r]];
+        int used[64] = {0};
+        bp(b, "Q=main\tPLAYER SPOTLIGHT\t%s\t#%d  -  rating %d  -  %d-%d\n", p->name, r + 1, (int)(p->rating + 0.5), p->wins, p->losses);
+        for (k = 0; k < 3; k++) {
+            int best = -1;
+            for (i = 0; i < p->nchars; i++) if (!used[i] && (best < 0 || p->chars[i].n > p->chars[best].n)) best = i;
+            if (best < 0) break;
+            used[best] = 1;
+            bp(b, "q=%02x\t%d games\t%d%% wins\n", p->chars[best].ch & 255, p->chars[best].n, pct(p->chars[best].w, p->chars[best].n));
+        }
+    }
+}
+
+static void board_chars(const PStat *p, char *out, size_t n)   /* the three most played */
+{
+    int used[64] = {0}, k, i, o = 0;
+    out[0] = 0;
+    for (k = 0; k < 3; k++) {
+        int best = -1;
+        for (i = 0; i < p->nchars; i++) if (!used[i] && (best < 0 || p->chars[i].n > p->chars[best].n)) best = i;
+        if (best < 0) break;
+        used[best] = 1;
+        o += snprintf(out + o, n - (size_t)o, "%s%02x", k ? "," : "", p->chars[best].ch & 0xFF);
+        if ((size_t)o >= n) break;
+    }
+}
+
+static void board_build(Buf *b)
+{
+    char t[400], ch[16];
+    int i, k;
+    if (g_board_dirty || !g_bps) board_refresh();
+    snprintf(t, sizeof t, "room=%s\nnow=%lld\nmatches=%d\nplayers=%d\n", S.name, (long long)time(NULL), g_bn, g_bnp);
+    buf_add(b, t, strlen(t));
+    for (i = 0; g_bps && i < g_bnp && i < BOARD_TOP; i++) {
+        const PStat *p = &g_bps[g_border[i]];
+        board_chars(p, ch, sizeof ch);
+        snprintf(t, sizeof t, "L=%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", i + 1, p->name, (int)(p->rating + 0.5), p->wins, p->losses,
+                 p->streak, p->best, p->matches < PROVISIONAL, ch);
+        buf_add(b, t, strlen(t));
+    }
+    for (i = 0; i < g_nbrec; i++) {
+        const BRec *r = &g_brec[i];
+        snprintf(t, sizeof t, "R=%lld\t%s\t%s\t%d\t%s\t%d\t%s\t%s\n", r->time, r->name[0], r->name[1], r->winner, r->result, r->length,
+                 r->chars[0], r->chars[1]);
+        buf_add(b, t, strlen(t));
+    }
+    {   /* the panels: the most picked, the worked-out ones, a player in the spotlight */
+        int used[64] = {0}, r, any = 0;
+        for (r = 0; r < 5; r++) {
+            int best = -1;
+            for (i = 0; i < 64; i++) if (!used[i] && g_pick[i] && (best < 0 || g_pick[i] > g_pick[best])) best = i;
+            if (best < 0) break;
+            used[best] = 1;
+            if (!any++) buf_add(b, "Q=art\tMOST PICKED\n", strlen("Q=art\tMOST PICKED\n"));
+            snprintf(t, sizeof t, "q=%02x\t\t%d picks\t%d%% wins\n", best, g_pick[best], pct(g_pick_w[best], g_pick[best]));
+            buf_add(b, t, strlen(t));
+        }
+        if (g_bpanels.n) buf_add(b, g_bpanels.p, g_bpanels.n);
+        board_main_panel(b);
+    }
+    if (g_m.state != MS_NONE) {
+        int ix[2] = { -1, -1 };
+        snprintf(t, sizeof t, "M=%u\t%s\n", g_m.id, g_m.state == MS_RUNNING ? "running" : "starting");
+        buf_add(b, t, strlen(t));
+        for (k = 0; k < 2; k++) {
+            const char *id = resolve_id(g_m.install[k]);
+            int rank = 0;
+            for (i = 0; g_bps && i < g_bnp; i++) if (!strcmp(g_bps[g_border[i]].id, id)) { ix[k] = g_border[i]; rank = i + 1; break; }
+            if (ix[k] >= 0) {
+                const PStat *p = &g_bps[ix[k]];
+                board_chars(p, ch, sizeof ch);
+                snprintf(t, sizeof t, "P=%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", k + 1, g_m.name[k], (int)(p->rating + 0.5), p->wins, p->losses,
+                         p->streak, rank, p->matches < PROVISIONAL, ch);
+            } else snprintf(t, sizeof t, "P=%d\t%s\t%d\t0\t0\t0\t0\t1\t\n", k + 1, g_m.name[k], (int)ELO_START);
+            buf_add(b, t, strlen(t));
+        }
+        if (ix[0] >= 0 && ix[1] >= 0) {
+            const PStat *p = &g_bps[ix[0]];
+            int w = 0, l = 0;
+            for (i = 0; i < p->nh2h; i++) if (p->h2h[i].other == ix[1]) { w = p->h2h[i].w; l = p->h2h[i].l; }
+            snprintf(t, sizeof t, "H=%d\t%d\n", w, l);
+            buf_add(b, t, strlen(t));
+        }
+    }
+}
+
+static void board_send(Client *c)
+{
+    Buf b = { 0 };
+    board_build(&b);
+    if (b.n) {
+        if (c) send_msg(c, 'B', b.p, b.n);
+        else {
+            int i;
+            for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && g_c[i].num && !g_c[i].closing && !g_c[i].away) send_msg(&g_c[i], 'B', b.p, b.n);
+        }
+    }
+    buf_free(&b);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
 /* for the web UI */
 
 static void history_state_json(Buf *b, const Account *a)
@@ -636,6 +1062,7 @@ static const char *history_action(const Account *a, const char *act, const char 
     char name[64], v2[128], v3[128];
     HistInfo *h;
     (void)w;
+    g_board_dirty = 1;                       /* a switch, merge or void changes the standings */
     form_get(body, "name", name, sizeof name);
     if (!hist_name_ok(name)) return "a history name is letters, digits, - and _";
     h = hist_find(name);

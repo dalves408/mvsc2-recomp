@@ -63,6 +63,7 @@ void mvc2_vibrate_after_load(void)
             G8(VIB_LIVE + 16u * p) = (uint8_t)((m >> p) & 1);
     }
     /* What the game will actually use (its default or save, or the setting above): a report of no rumble starts here. */
+    { extern void mvc2_buttons_after_load(void); mvc2_buttons_after_load(); }   /* your Button Config (mvc2_buttons.c) */
     live = (G8(VIB_LIVE) ? 1 : 0) | (G8(VIB_LIVE + 16u) ? 2 : 0);
     if (live != s_logged) {
         s_logged = live;
@@ -77,6 +78,7 @@ void mvc2_vibrate_packed(void)
     char path[MAX_PATH], v[4];
     if (!g_xbox_mem_offset)
         return;
+    { extern void mvc2_buttons_packed(void); mvc2_buttons_packed(); }           /* your Button Config (mvc2_buttons.c) */
     m = G8(VIB_MASK) & 3;
     if (m == saved_mask())
         return;

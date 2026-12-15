@@ -416,6 +416,7 @@ void mvc2_net_pad_hook(void)
     extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
     extern void mvc2_bot_team_hook(void);           /* MVC2_BOT_TEAM: the teams, set while a match loads */
     mvc2_bot_team_hook();
+    { extern void mvc2_buttons_frame(void); mvc2_buttons_frame(); }   /* a room's match: each seat's Button Config */
     {   /* typing into the room's chat (mvc2_panel.c), on the keyboard or the pad's letter dial: the pads do nothing
          * in the game meanwhile */
         extern int mvc2_panel_typing(void);
@@ -471,10 +472,9 @@ static uint8_t  s_loaded[RING];                /* a file was opened or read (any
 static uint32_t s_last_load = 0;               /* last frame that loaded (boot counts as loading) */
 static uint32_t s_loads_seen;
 #define LOAD_QUIET 30                          /* frames without loading before rollback is allowed again */
-#define GAME_MODE 0x005E9184u                  /* the game's main mode: 7 an Arcade match, 128 a Versus match */
-#define MODE_MATCH 7u
-#define MODE_VERSUS 128u
-static int match_mode(uint32_t m) { return m == MODE_MATCH || m == MODE_VERSUS; }
+#define GAME_MODE 0x005E9184u                  /* the music track: 0 menus and character select (mvc2_fighters.h) */
+#define FIGHT_ON 0x005FA260u                   /* u8: 1 while a fight is on, any stage */
+static int match_mode(void) { return GP(FIGHT_ON)[0] != 0; }
 static uint8_t  s_safe[RING];                  /* the frame may be predicted and rolled back over */
 
 /* Rollback is limited to matches. Menus, character select and loading run in lockstep: there the game hands work
@@ -485,7 +485,7 @@ static int safe_now(uint32_t f)
 {
     uint32_t m = G32(GAME_MODE);
     if (f - s_last_load < LOAD_QUIET) return 0;
-    return match_mode(m) || (s_menu_rb && m != 0);
+    return match_mode() || (s_menu_rb && m != 0);
 }
 static int all_safe(uint32_t a, uint32_t b)    /* every frame in [a, b) */
 {
@@ -622,14 +622,30 @@ typedef struct {
     int32_t  adv;                            /* sender's frame minus the last frame it heard from us */
     uint32_t flags;                          /* game settings both PCs must share (FLAG_*) */
     uint32_t ts, ts_echo, echo_hold;         /* sender's clock, the peer's last clock it got and how long it held it (ms) */
+    uint32_t match;                          /* the room's match the sender was started for (0: none) */
     uint32_t in[64];
 } Pkt;
 
 #define FLAG_UNLOCKS 1u                      /* "Unlock everything" (mvc2_unlocks.c) */
+#define FLAG_MUST    0xFFu                   /* the settings that must be the same, or the host refuses */
+/* Bits 8-15: the match's stage + 1 (0: none), the room's --stage (mvc2_bot.c holds it). The two games settle on one:
+ * the host's, or the joiner's when the host has none. A game started without the stage (it happened once, on a room
+ * that rejoined while a match was on) then still fights where the other does, instead of a desync from the start. */
 static uint32_t game_flags(void)
 {
     extern int mvc2_unlocks_active(void);
-    return mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u;
+    extern int mvc2_stage_get(void);
+    int st = mvc2_stage_get();
+    return (mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u) | ((uint32_t)(st >= 0 && st < 255 ? st + 1 : 0) << 8);
+}
+static void stage_take(uint32_t flags, int always)   /* the peer's stage, if it has one (and this game has none) */
+{
+    extern int mvc2_stage_get(void);
+    extern void mvc2_stage_set(int st);
+    int theirs = (int)((flags >> 8) & 0xFFu) - 1, mine = mvc2_stage_get();
+    if (theirs < 0 || theirs == mine || (!always && mine >= 0)) return;
+    logf_("the stage: %d, the other game's (this game had %d)", theirs, mine);
+    mvc2_stage_set(theirs);
 }
 
 /* Which build this is: from the exe's own header (link time, image size, checksum), which a copy to another PC keeps.
@@ -683,8 +699,39 @@ void mvc2_net_title(const char *s) { note("%s", s); }
 
 /* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
 int mvc2_net_session(void) { return s_mode == M_NET; }
+int mvc2_net_offline(void) { return s_mode == M_OFF; }
+/* A session still waiting for the other player (the game does not advance meanwhile): 1 hosting, 2 joining, else 0. */
+int mvc2_net_waiting(void) { return s_mode == M_NET && !s_connected ? (s_is_host ? 1 : 2) : 0; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
+
+/* The game's GetLocalTime (sub_001EC420 calls it in place of sub_0020D465, scripts/patch_gen.ps1): the Clock tower
+ * stages set their clock's hands from it. Two PCs' clocks differ by a second or so, and the hands then differed in the
+ * state the two compare (a desync on those stages only). In a session, and for its spectators, the time is 10:10 at
+ * the session's first frame plus the frames run since, the same on every PC and when a rollback runs a frame again.
+ * The argument is on the stack (stdcall, no return address pushed). */
+void mvc2_net_local_time(void)
+{
+    extern void sub_0020D465(void);
+    uint32_t st = G32(g_esp);
+    if (s_mode == M_NET || s_mode == M_WATCH || s_mode == M_SYNCTEST) {
+        uint32_t t = (10u * 60u + 10u) * 60u + s_run_frame / 60u;
+        uint16_t v[8] = { 2000, 1, 6, 1, 0, 0, 0, 0 };          /* Saturday 1 January 2000 */
+        int i;
+        static int said;
+        if (!said++) logf_("the clock: %02u:%02u:%02u from frame %u (the same on both PCs)", t / 3600u % 24u, t / 60u % 60u, t % 60u, s_run_frame);
+        v[4] = (uint16_t)(t / 3600u % 24u);
+        v[5] = (uint16_t)(t / 60u % 60u);
+        v[6] = (uint16_t)(t % 60u);
+        v[7] = (uint16_t)(s_run_frame % 60u * 1000u / 60u);
+        for (i = 0; i < 8; i++) *(volatile uint16_t *)GP(st + 2u * (uint32_t)i) = v[i];
+        g_esp += 4;
+        return;
+    }
+    g_esp -= 4;
+    G32(g_esp) = 0x001EC42Du;
+    sub_0020D465();
+}
 uint32_t mvc2_net_confirmed(void)
 {
     uint32_t c = s_frame < s_remote_confirmed ? s_frame : s_remote_confirmed;
@@ -807,7 +854,7 @@ static void net_send(int type)
     Pkt k;
     uint32_t last = s_local_next, f;
     memset(&k, 0, sizeof k);
-    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_delay; k.flags = game_flags();
+    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_delay; k.flags = game_flags(); k.match = s_lob_match;
     memcpy(k.tmpl, s_tmpl, 4);
     k.frame = s_frame; k.ack = s_remote_confirmed;
     k.first = s_remote_acked;
@@ -865,21 +912,35 @@ static void net_poll(void)
                 if (!told++) { logf_("peer has a different build of the game: refused"); note("Netplay: the other player has a different version of the game"); }
                 continue;
             }
-            if (k.flags != game_flags()) {
+            /* A game for another match: the room's last game, still waiting for the peer of a match that ended (a
+             * forfeit), on the same address. Taken, it played this match's first frames; then the right game came, from
+             * frame 0, and the two waited for each other until the match was void. */
+            if (k.match != s_lob_match) {
+                static int told;
+                if (!told++) logf_("a game for match %u (this is %u): refused", k.match, s_lob_match);
+                continue;
+            }
+            if ((k.flags & FLAG_MUST) != (game_flags() & FLAG_MUST)) {
                 static int told;
                 if (!told++) {
-                    logf_("peer has other game settings (flags %X here, %X there): refused", game_flags(), k.flags);
+                    logf_("peer has other game settings (flags %X here, %X there): refused", game_flags() & FLAG_MUST, k.flags & FLAG_MUST);
                     note("Netplay: \"Unlock everything\" must be the same on both PCs");
                 }
                 continue;
             }
             s_peer = from; s_have_peer = 1;
+            stage_take(k.flags, 0);                       /* before the welcome, which carries the stage settled on */
             if (!s_connected) { logf_("peer %s joined", inet_ntoa(from.sin_addr)); note("Netplay: player 1, connected (input delay %d)", s_delay); }
             s_connected = 1;
             net_send(P_WELCOME);
             continue;
         }
         if (k.type == P_WELCOME && !s_is_host) {
+            if (k.match != s_lob_match) {                 /* a host for another match (as above) */
+                static int told;
+                if (!told++) logf_("a host for match %u (this is %u): not this one", k.match, s_lob_match);
+                continue;
+            }
             if (!s_connected) {
                 uint32_t g;
                 if (!same_addr(&from, &s_peer))
@@ -897,6 +958,7 @@ static void net_poll(void)
                 }
                 memcpy(s_tmpl, k.tmpl, 4);
                 s_have_tmpl = 1;
+                stage_take(k.flags, 1);                   /* the host's stage wins */
             }
             s_connected = 1;
             continue;
@@ -945,7 +1007,7 @@ static uint32_t  s_fuzz, s_fuzz_in, s_fuzz_until;
 static uint32_t test_input(uint32_t f, uint32_t p0)
 {
     if (s_feed && (f < s_feed_n || !s_bot_net)) p0 = f < s_feed_n ? s_feed[f] : 0;   /* with the bot: it, after the feed */
-    if (s_fuzz && match_mode(G32(GAME_MODE))) {
+    if (s_fuzz && match_mode()) {
         if (f >= s_fuzz_until) {
             static const uint32_t pick[] = { 0x1, 0x2, 0x4, 0x8, 0x5, 0x9, 0x6, 0xA, 0 };
             s_fuzz = s_fuzz * 1103515245u + 12345u;
@@ -1103,7 +1165,7 @@ void mvc2_net_hash_check(uint32_t f, uint64_t h, int remote)
             }
         } else if (f > s_hash_checked) {
             s_hash_checked = f;
-            if (f % 600 == 0) logf_("state before frame %u matches the peer", f);
+            if (f % 600 == 0) logf_("state before frame %u matches the peer (%016llX)", f, (unsigned long long)h);
         }
     }
 }
@@ -1463,7 +1525,7 @@ static void probe_frame(void)
             memcpy(GP(s_probe_poke[i].addr), s_probe_poke[i].b, s_probe_poke[i].n);
             logf_("probe: poke %08X (%u bytes) at frame %u", s_probe_poke[i].addr, s_probe_poke[i].n, s_frame);
         }
-    match_frames = (G32(0x005E9184u) == 7 || G32(0x005E9184u) == 128) ? match_frames + 1 : 0;   /* Arcade, Versus */
+    match_frames = GP(FIGHT_ON)[0] ? match_frames + 1 : 0;   /* a fight is on */
     if (s_probe_atmatch >= 0 && match_frames == (uint32_t)s_probe_atmatch + 1) s_probe_at = s_frame;
     if (s_frame % 10 == 0) note("Replay frame %u, mode %u", s_frame, G32(0x005E9184u));
 }
@@ -1544,18 +1606,29 @@ static void watch_frame(void)
     {
         static uint32_t tick;
         tick++;
-        if (behind > 600) runs = 8;                                          /* far behind: catch up */
+        static uint32_t most;
+        if (!most) { const char *v = getenv("MVC2_NET_WATCH_MAX"); most = v && atoi(v) > 1 ? (uint32_t)atoi(v) : 8; }   /* tests: a slow PC */
+        /* Faster than real time only in a fight, away from loading, where the players' games re-run frames too: the
+         * menus and loading wait on things that run in real time (the loader, the sound driver), so a spectator that
+         * caught up through them at 8 frames a tick came out of the menus differently (another team, or stuck at the
+         * title) and played the inputs into a different game. */
+        int fast_ok = match_mode() && s_frame - s_last_load >= LOAD_QUIET;
+        if (behind > 600) runs = fast_ok ? most : 1;                         /* far behind: catch up */
         else if (behind < WATCH_BUFFER / 4) runs = tick % 4 ? 1 : 0;         /* running low: 75% speed */
         else if (behind < WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 0;        /* 90% */
+        else if (!fast_ok) runs = 1;
         else if (behind > 3 * WATCH_BUFFER) runs = tick % 4 ? 1 : 2;         /* too much: 125% */
         else if (behind > 3 * WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 2;    /* 110% */
         else runs = 1;
     }
     if (!runs) { wait_vblank(); return; }
     for (r = 0; r < runs && s_frame < s_watch_n; r++) {
+        if (s_frame % s_dump_every == 0 && s_frame)                        /* the players log the same at their checks */
+            logf_("watch: state before frame %u %016llX", s_frame, (unsigned long long)(hash_live_np() | 1));
         s_cur_in[0] = s_watch[(size_t)s_frame * 2];
         s_cur_in[1] = s_watch[(size_t)s_frame * 2 + 1];
         run_one(r + 1 < runs, s_frame);                                    /* the extra ones: not drawn */
+        dump_state(s_frame);                                               /* MVC2_NET_DUMP: compare two spectators */
         s_frame++;
     }
     if (s_frame % 600 == 0) logf_("watch frame %u, %u received", s_frame, s_watch_n);
@@ -1590,7 +1663,9 @@ void mvc2_net_run_frame(void)
 {
     {   /* the lobby (mvc2_room.c): messages, the match's start and result; once per real frame */
         extern void mvc2_room_frame(void);
+        extern void mvc2_music_frame(void);
         mvc2_room_frame();
+        mvc2_music_frame();                                 /* the effects level; the music's voice (mvc2_music.c) */
     }
     switch (s_mode) {
     case M_OFF:
@@ -1643,6 +1718,10 @@ void mvc2_net_run_frame(void)
 
 /* Command line, for players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback. Each sets the
  * MVC2_NET* variable it stands for (an explicit variable wins). */
+static int  s_env_args;                         /* 1: MVC2_NET came from --host/--join, 2: MVC2_NET_DELAY from --delay */
+static char s_save_env[MAX_PATH];               /* RECOMP_SAVE_DIR as this game started ("-" for none): fresh_save moves it */
+static int  s_save_env_kept;
+
 static void net_args(void)
 {
     int i;
@@ -1652,18 +1731,28 @@ static void net_args(void)
         if (!_stricmp(a, "--host")) {
             snprintf(buf, sizeof buf, "host:%s", n && isdigit((unsigned char)n[0]) ? n : "7000");
             if (n && isdigit((unsigned char)n[0])) i++;
-            if (!getenv("MVC2_NET")) _putenv_s("MVC2_NET", buf);
+            if (!getenv("MVC2_NET")) { _putenv_s("MVC2_NET", buf); s_env_args |= 1; }
         } else if (!_stricmp(a, "--join") && n) {
             snprintf(buf, sizeof buf, "join:%s%s", n, strchr(n, ':') ? "" : ":7000");
             i++;
-            if (!getenv("MVC2_NET")) _putenv_s("MVC2_NET", buf);
+            if (!getenv("MVC2_NET")) { _putenv_s("MVC2_NET", buf); s_env_args |= 1; }
         } else if (!_stricmp(a, "--delay") && n) {
             i++;
-            if (!getenv("MVC2_NET_DELAY")) _putenv_s("MVC2_NET_DELAY", n);
+            if (!getenv("MVC2_NET_DELAY")) { _putenv_s("MVC2_NET_DELAY", n); s_env_args |= 2; }
         } else if (!_stricmp(a, "--menu-rollback")) {
             if (!getenv("MVC2_NET_MENURB")) _putenv_s("MVC2_NET_MENURB", "1");
         }
     }
+}
+
+/* Before this game starts another (the F1 menu's DIRECT): what this one set for itself from its own switches must not
+ * reach the next one. MVC2_NET would win over the new game's switches, and RECOMP_SAVE_DIR would keep it on the session's
+ * empty save instead of the player's own. */
+void mvc2_net_env_reset(void)
+{
+    if (s_env_args & 1) SetEnvironmentVariableA("MVC2_NET", NULL);
+    if (s_env_args & 2) SetEnvironmentVariableA("MVC2_NET_DELAY", NULL);
+    if (s_save_env_kept) SetEnvironmentVariableA("RECOMP_SAVE_DIR", strcmp(s_save_env, "-") ? s_save_env : NULL);
 }
 
 /* Every PC of a session, spectators too, starts from the same, empty save: options and progress come from the save, and a
@@ -1673,6 +1762,11 @@ static void fresh_save(void)
     extern const char *mvc2_data_dir(void);
     char sd[MAX_PATH + 2];
     SHFILEOPSTRUCTA op;
+    if (!s_save_env_kept) {
+        const char *v = getenv("RECOMP_SAVE_DIR");
+        snprintf(s_save_env, sizeof s_save_env, "%s", v ? v : "-");
+        s_save_env_kept = 1;
+    }
     memset(sd, 0, sizeof sd);
     snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
     memset(&op, 0, sizeof op);

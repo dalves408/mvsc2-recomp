@@ -10,16 +10,20 @@
  * with --lobby-child <pipe in>,<pipe out>,<window> (its window a child of the lobby's: RECOMP_FB_PARENT, toolkit patch
  * 0041). The game talks to the server through the lobby: what it sends on the pipe (the same framing as the server's)
  * the lobby passes on, apart from the lobby's own types ('z' start this next, 'k' a key for the panel, 'p' the pads for
- * the letter dial, 'L' join another room or leave: the F1 menu's Network tab); to the game the lobby passes 'G', 'V'
- * and 'I', and 'y' (the pads are the panel's).
+ * the letter dial, 'L' join another room or leave: the F1 menu's Network tab, 'r' ready to be seen, 'c' a spectator's
+ * game catching up: its frame and the frames it has); to the game the lobby passes 'G', 'V'
+ * and 'I', 'y' (the pads are the panel's) and 'u' (the room's window covers the game: it is silent then).
  *
  * Every match starts a fresh game: when the server says a match starts ('G' to its two players, 'V' to everyone else),
- * the lobby passes it to the game, which first shows its finish (a spectator plays what it has, a player the KO and
- * the win pose), then says it is done ('z') and ends; the lobby starts the next one once the old one is gone (it
- * holds the game's partition files until then). A game that does not answer within 12 s is ended and the lobby starts
- * the next one itself. The connection to the server stays: the room never sees the player leave. The command line the
+ * the lobby passes it to the game, which first shows the game's own finish (the K.O. or the time over, 3 s; a spectator the same, a few seconds behind: the server passes on the
+ * host's inputs of the match just over), then says it is done ('z') and ends; then the room covers it with the
+ * winner's screen and the board. The lobby starts the next one once the old one is gone (it holds the game's
+ * partition files until then). A game that does not answer within 25 s is ended and the lobby starts the next one
+ * itself. While the game shows, a banner over its top names player 1 and player 2 (banner_tick). The connection to the server stays: the room never sees the player leave. The command line the
  * game is started with adds:
  *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 [--lobby-auto 0|1]
+ *   [--stage 0-16: the match's stage, the server's stages setting] [--buttons <p1>,<p2>: the two seats' Button Configs,
+ *   mvc2_buttons.c]
  *   (a match: the menus walked to Versus' character select), --lobby-after <pid of the game before>, and --host <port>
  *   or --join <address:port> for the players.
  *
@@ -43,8 +47,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "mvc2_fighters.h"
 #include "mvc2_room.h"
+#include "mvc2_ui.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -71,6 +77,7 @@ static char s_token[40];                   /* from the welcome; carried across r
 static uint32_t s_match_arg, s_watch_arg;  /* the match this game was started for, as a player or a spectator */
 static int  s_side_arg;                    /* 1 or 2: this game's side in s_match_arg */
 static int  s_unlock = -1;
+static int  s_stage_arg = -1;                /* the match's stage from the server (--stage), -1: the game's own pick */
 static int  s_auto_arg;                    /* --lobby-auto 1: walk the menus to the character select (mvc2_netplay.c) */
 static volatile DWORD s_main_tick;         /* when the game's thread last ran a frame (the watchdog) */
 static char s_id[40], s_name[40];
@@ -278,8 +285,13 @@ static DWORD WINAPI room_thread(LPVOID unused)
         s_out_n = 0;
         s_connected = 1;
         LeaveCriticalSection(&s_lock);
-        snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
-                 s_token[0] ? "\nresume=" : "", s_token);
+        {
+            extern void mvc2_buttons_hello(char *out, size_t n);   /* your Button Config (mvc2_buttons.c) */
+            char btn[64];
+            mvc2_buttons_hello(btn, sizeof btn);
+            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
+                     s_token[0] ? "\nresume=" : "", s_token, btn);
+        }
         send_text('H', hello);
         logf_("connected to %s", s_server);
         while (!s_stop) {
@@ -346,7 +358,8 @@ static void build_cmd(const char *extra, wchar_t *exe, wchar_t *cmd)
     int argc = 0, i;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const wchar_t *with_value[] = { L"--join", L"--delay", L"--lobby", L"--lobby-token", L"--lobby-match", L"--lobby-watch",
-                                           L"--lobby-side", L"--unlock", L"--lobby-after", L"--lobby-auto", L"--lobby-child" };
+                                           L"--lobby-side", L"--unlock", L"--stage", L"--lobby-after", L"--lobby-auto", L"--lobby-child",
+                                           L"--buttons" };
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     _snwprintf(cmd, 4096, L"\"%ls\"", exe);
     for (i = 1; argv && i < argc; i++) {                  /* the command line, without the netplay and room switches */
@@ -422,10 +435,19 @@ static int spawn_again(const char *extra)
     return 1;
 }
 
+static DWORD    s_res_t;                 /* when the result had held (GetTickCount): match_frame */
 static void restart(const char *extra)
 {
     extern void mvc2_diag_flush(void);
     if (s_role == ROLE_GAME) {                           /* the lobby starts the next game once this one is gone */
+        static uint32_t px[4 + 400 * 300];                  /* 'f': the frame the result was decided on, for the winner's screen */
+        int gw, gh;
+        extern int mvc2_frame_grab_get(uint32_t *out, int *w, int *h);
+        if (s_res_t && mvc2_frame_grab_get(px + 2, &gw, &gh) && gw * gh <= 400 * 300) {
+            px[0] = s_match_arg ? s_match_arg : s_watch_arg;
+            px[1] = (uint32_t)gw | (uint32_t)gh << 16;
+            send_msg('f', px, (size_t)(2 + gw * gh) * 4);
+        }
         logf_("next: %s", extra);
         send_msg('z', extra, strlen(extra));
         fflush(stderr);
@@ -555,7 +577,6 @@ void mvc2_room_chat(const char *text) { if (s_on && text[0]) send_text('C', text
 static int      s_running_sent, s_result_sent, s_res_winner, s_res_hold;
 static uint32_t s_res_frame;            /* the frame the result had held 30 frames at */
 static uint32_t s_vs_start;             /* the frame the Versus match began on (the same on both players' games) */
-static DWORD    s_res_t;
 static void upload_flush(void);
 static uint32_t s_vs_frames;
 static int      s_max_hp[2];
@@ -574,7 +595,7 @@ static void match_frame(void)
     fn = mvc2_net_frame_now();
     adv = fn - seen;
     seen = fn;
-    if (G32(MVC2_GAME_MODE) != MVC2_MODE_VERSUS) { s_res_hold = 0; return; }
+    if (!mvc2_match_on()) { s_res_hold = 0; return; }
     if (!adv && s_res_hold < 30) return;
     if (!s_running_sent && !watching) {
         char t[64];
@@ -614,6 +635,11 @@ static void match_frame(void)
         s_res_hold += (int)adv;
         if (s_res_hold < 30) return;
         s_res_frame = fn; s_res_t = GetTickCount();
+        {   /* the picture for the winner's screen: now, half a second after the K.O. or the time over (the bars
+             * settled), before the game's win banner covers the fighters; the game sends it when it hands over */
+            extern void mvc2_frame_grab_request(void);
+            mvc2_frame_grab_request();
+        }
     }
     /* A player reports once both players' inputs up to there are final, and the host first sends spectators those
      * frames: they see the same finish before the match-end message (a peer gone: report after 3 s anyway). */
@@ -630,11 +656,16 @@ static void match_frame(void)
     }
     {
         char t[300];
-        int me = s_side_arg - 1, opp = 1 - me, left = 0;
+        int me = s_side_arg - 1, opp = 1 - me, left = 0, life[2];
         for (m = 0; m < 3; m++) if (mvc2_fighter_read(MVC2_FIGHTER_SLOT(me, m), &f) && f.health > 0) left++;
-        snprintf(t, sizeof t, "match=%u\nwinner=%d\nchars=%02x,%02x,%02x\ndmg=%d\nleft=%d\nperfect=%d\nfight=%u", s_match_arg, w,
-                 chars[me][0] & 0xFF, chars[me][1] & 0xFF, chars[me][2] & 0xFF, 3 * MVC2_HEALTH_MAX - hp[opp], left,
-                 w == s_side_arg && hp[me] == 3 * MVC2_HEALTH_MAX, s_res_frame - s_vs_start);
+        for (p = 0; p < 2; p++) {   /* the team's life left, of a full team: a sliver is 1%, not 0 */
+            life[p] = (hp[p] * 100 + 3 * MVC2_HEALTH_MAX / 2) / (3 * MVC2_HEALTH_MAX);
+            if (hp[p] > 0 && !life[p]) life[p] = 1;
+        }
+        snprintf(t, sizeof t, "match=%u\nwinner=%d\nchars=%02x,%02x,%02x\ndmg=%d\nleft=%d\nperfect=%d\nfight=%u\nhow=%s\nlife1=%d\nlife2=%d",
+                 s_match_arg, w, chars[me][0] & 0xFF, chars[me][1] & 0xFF, chars[me][2] & 0xFF, 3 * MVC2_HEALTH_MAX - hp[opp], left,
+                 w == s_side_arg && hp[me] == 3 * MVC2_HEALTH_MAX, s_res_frame - s_vs_start, alive[2 - w] ? "time" : "ko",
+                 life[0], life[1]);
         send_text('M', t);
         s_result_sent = 1;
         logf_("match %u: player %d wins (health %d to %d) at frame %u", s_match_arg, w, hp[0], hp[1], s_res_frame);
@@ -682,12 +713,17 @@ void mvc2_room_upload(uint32_t first, const uint32_t *in01, uint32_t count)
 
 /* ---- the main thread, once a frame ------------------------------------------------------------------------------- */
 /* A spectator plays a few seconds behind: when the next match starts, it first plays what it has (the finish), for at
- * most 8 s, then starts again for the next match. */
+ * most 20 s, then starts again for the next match. */
 static char  s_pending[700];
 static DWORD s_pending_t;
-/* A player's game shows its finish too: the KO and the win pose play for 6 s after the result before it starts again
- * (it used to quit half a second after the KO, so a winner never saw the win). */
-static int finish_shown(void) { return !(s_match_arg && s_result_sent) || GetTickCount() - s_res_t >= 6000; }
+/* A game shows the game's own finish before it starts again: the K.O. or the time over, 3 s after the result (which
+ * held half a second); then the room's winner screen says who won and how. */
+#define FINISH_MS 3000
+static int finish_shown(void)
+{
+    if (!s_result_sent) return !s_match_arg;   /* a spectator's game that missed the result: when it has played what it has */
+    return !mvc2_match_on() || GetTickCount() - s_res_t >= FINISH_MS;
+}
 static void restart_soon(const char *extra, int is_play)
 {
     uint32_t f = 0, have = 0;
@@ -704,11 +740,196 @@ static void pending_check(void)
     extern void mvc2_net_watch_info(uint32_t *frame, uint32_t *have);
     if (!s_pending[0]) return;
     if (s_watch_arg && mvc2_net_watching()) mvc2_net_watch_info(&f, &have);
-    if ((f >= have && finish_shown()) || GetTickCount() - s_pending_t > 8000) restart(s_pending);
+    if ((f >= have && finish_shown()) || GetTickCount() - s_pending_t > 20000) restart(s_pending);
+}
+
+/* The server's board ('B', lobby/lobby_stats.c): the standings, the latest results and the match about to start, shown
+ * in the room's window while a game loads (draw_board). Under s_view_cs. */
+typedef struct { int rank, rating, w, l, streak, best, prov; char name[40], chars[16]; } BoardP;
+typedef struct { long long time; int winner, length; char name[2][40], result[32], chars[2][16]; } BoardR;
+typedef struct { char kind, featured; char title[48], sub[48], sub2[80], hdr[4][24]; int nrow; char row[8][4][64]; } BoardPanel;
+typedef struct {
+    int have, matches, players, ntop, nrec, ncard, have_h2h, h2h[2];
+    long long now;                 /* the server's clock when it was sent */
+    DWORD got_t;                   /* GetTickCount then */
+    uint32_t match;
+    BoardP top[30], card[2];
+    BoardR rec[12];
+    int npan;                      /* the stat panels (lobby_stats.c, board_panels), shown one at a time */
+    BoardPanel pan[20];
+} Board;
+static Board s_board;
+/* The match just over ('X'): the winner's screen, then the board, until the next game is ready ('r'). */
+static struct { int have, winner, forfeit, ko, life[2]; uint32_t match; char name[2][40]; DWORD t; } s_win;   /* ko: 1 K.O., 0 time over, -1 not known */
+static struct { uint32_t match, *px; int w, h; } s_last;   /* the frame the fight was decided on, from the game ('f'); under s_view_cs */
+static int   s_cover;                     /* the room's window covers the game's (a restart, a boot) */
+static DWORD s_cover_from, s_cover_t;     /* from when, and since when (a game that never says it is ready) */
+static uint32_t s_catch_f, s_catch_have;  /* a spectator's game catching up ('c'): its frame, the frames it has */
+static DWORD s_catch_t;                   /* when it last said so */
+static uint32_t s_game_match;             /* the match the room's game plays or watches (0: none) */
+static int   s_win_pending;               /* a result whose finish the game is still showing */
+/* The game has shown its finish (it says so with 'z', or it ended): the room covers it with the winner's screen. A
+ * result more than 30 s old (a game that went on, nothing next) is not shown any more. */
+static void win_cover(void)
+{
+    DWORD now = GetTickCount();
+    if (!s_win_pending) return;
+    s_win_pending = 0;
+    if (now - s_win.t > 30000) { s_win.have = 0; return; }
+    s_win.t = now;
+    s_cover = 1;
+    s_cover_from = s_cover_t = now;
+}
+/* The room's game is silent while the room's window covers it (its boot, the walk to the character select): */
+static int   s_mute_sent = -1;            /* the room: what it last told the game ('u') */
+static int   s_mute_want = -1, s_mute_done = -1;   /* the game: what the room wants, what it has set */
+extern void  xa2_set_muted(int muted);
+extern int   xa2_is_active(void);
+#define WIN_DELAY 0                       /* (the game shows its own finish first; then win_cover) */
+#define WIN_SHOW  12000                   /* the winner's screen; then the board */
+static volatile LONG s_board_seq;
+static DWORD s_board_drawn_t;
+static int board_up(void);            /* the loading screen's last frame */
+
+static int split_tabs_(char *s, char **f, int max)
+{
+    int n = 0;
+    while (n < max) { f[n++] = s; if ((s = strchr(s, '\t')) == NULL) break; *s++ = 0; }
+    return n;
+}
+
+static void board_player(BoardP *p, char **f, int n, int at)   /* name rating wins losses streak <x> prov chars */
+{
+    memset(p, 0, sizeof *p);
+    if (n < at + 8) return;
+    snprintf(p->name, sizeof p->name, "%s", f[at]);
+    p->rating = atoi(f[at + 1]); p->w = atoi(f[at + 2]); p->l = atoi(f[at + 3]); p->streak = atoi(f[at + 4]);
+    p->prov = atoi(f[at + 6]);
+    snprintf(p->chars, sizeof p->chars, "%s", f[at + 7]);
+}
+
+static void on_board(const char *d, uint32_t n)
+{
+    char *t = (char *)malloc((size_t)n + 1), *line, *nx;
+    Board b;
+    if (!t) return;
+    memcpy(t, d, n); t[n] = 0;
+    memset(&b, 0, sizeof b);
+    for (line = t; line && *line; line = nx) {
+        char *f[10];
+        int k;
+        if ((nx = strchr(line, '\n')) != NULL) *nx++ = 0;
+        if (!strncmp(line, "now=", 4)) b.now = _atoi64(line + 4);
+        else if (!strncmp(line, "matches=", 8)) b.matches = atoi(line + 8);
+        else if (!strncmp(line, "players=", 8)) b.players = atoi(line + 8);
+        else if (!strncmp(line, "L=", 2) && b.ntop < 30) {
+            k = split_tabs_(line + 2, f, 9);
+            if (k < 9) continue;
+            board_player(&b.top[b.ntop], f, k, 1);
+            b.top[b.ntop].rank = atoi(f[0]);
+            b.top[b.ntop].best = atoi(f[6]);
+            b.ntop++;
+        } else if (!strncmp(line, "R=", 2) && b.nrec < 12) {
+            BoardR *r = &b.rec[b.nrec];
+            k = split_tabs_(line + 2, f, 8);
+            if (k < 8) continue;
+            r->time = _atoi64(f[0]);
+            snprintf(r->name[0], sizeof r->name[0], "%s", f[1]);
+            snprintf(r->name[1], sizeof r->name[1], "%s", f[2]);
+            r->winner = atoi(f[3]);
+            snprintf(r->result, sizeof r->result, "%s", f[4]);
+            r->length = atoi(f[5]);
+            snprintf(r->chars[0], sizeof r->chars[0], "%s", f[6]);
+            snprintf(r->chars[1], sizeof r->chars[1], "%s", f[7]);
+            b.nrec++;
+        } else if (!strncmp(line, "Q=", 2) && b.npan < 20) {
+            int x;
+            k = split_tabs_(line + 2, f, 6);
+            if (k < 2) continue;
+            memset(&b.pan[b.npan], 0, sizeof b.pan[0]);
+            b.pan[b.npan].kind = !strcmp(f[0], "art") ? 'a' : !strcmp(f[0], "teams") ? 't' : !strcmp(f[0], "main") ? 'm' :
+                                 !strcmp(f[0], "table") || !strcmp(f[0], "tablef") ? 'T' : 0;
+            b.pan[b.npan].featured = !strcmp(f[0], "tablef");
+            if (!b.pan[b.npan].kind) continue;
+            snprintf(b.pan[b.npan].title, sizeof b.pan[0].title, "%s", f[1]);
+            if (b.pan[b.npan].kind == 'm') {
+                if (k > 2) snprintf(b.pan[b.npan].sub, sizeof b.pan[0].sub, "%s", f[2]);
+                if (k > 3) snprintf(b.pan[b.npan].sub2, sizeof b.pan[0].sub2, "%s", f[3]);
+            } else for (x = 2; x < k && x < 6; x++) snprintf(b.pan[b.npan].hdr[x - 2], sizeof b.pan[0].hdr[0], "%s", f[x]);
+            b.npan++;
+        } else if (!strncmp(line, "q=", 2) && b.npan) {
+            int x, pi = b.npan - 1;
+            if (b.pan[pi].nrow >= 8) continue;
+            k = split_tabs_(line + 2, f, 4);
+            for (x = 0; x < k && x < 4; x++) snprintf(b.pan[pi].row[b.pan[pi].nrow][x], 64, "%s", f[x]);
+            b.pan[pi].nrow++;
+        } else if (!strncmp(line, "M=", 2)) b.match = (uint32_t)strtoul(line + 2, NULL, 10);
+        else if (!strncmp(line, "P=", 2)) {
+            int side;
+            k = split_tabs_(line + 2, f, 9);
+            side = atoi(f[0]);
+            if (k < 9 || side < 1 || side > 2) continue;
+            board_player(&b.card[side - 1], f, k, 1);
+            b.card[side - 1].rank = atoi(f[6]);
+            if (side > b.ncard) b.ncard = side;
+        } else if (!strncmp(line, "H=", 2)) {
+            k = split_tabs_(line + 2, f, 2);
+            if (k == 2) { b.h2h[0] = atoi(f[0]); b.h2h[1] = atoi(f[1]); b.have_h2h = 1; }
+        }
+    }
+    free(t);
+    b.have = 1;
+    b.got_t = GetTickCount();
+    s_board = b;
+    InterlockedIncrement(&s_board_seq);
 }
 
 static void lobby_next(const Msg *m, const char *extra, int is_play);
+/* The room keeps the inputs of the match on ('I', as the server sends them) and gives them again to a game it starts
+ * for that match: the ones that came while the game was not up yet (a spectator who joins late gets the match so far
+ * at once, while the room's old game still runs) would be lost, and a watching game cannot fill a gap. */
+static uint8_t *s_ib;
+static size_t   s_ib_n, s_ib_cap;
+static uint32_t s_ib_match;
+static void inputs_keep(const uint8_t *d, size_t n)
+{
+    uint32_t id, len = (uint32_t)n;
+    if (n < 12) return;
+    memcpy(&id, d, 4);
+    if (id != s_ib_match) { s_ib_match = id; s_ib_n = 0; }
+    if (s_ib_n + 4 + n > ((size_t)16 << 20)) return;
+    if (s_ib_n + 4 + n > s_ib_cap) {
+        size_t cap = s_ib_cap ? s_ib_cap : 65536;
+        uint8_t *b;
+        while (cap < s_ib_n + 4 + n) cap *= 2;
+        if (!(b = (uint8_t *)realloc(s_ib, cap))) return;
+        s_ib = b; s_ib_cap = cap;
+    }
+    memcpy(s_ib + s_ib_n, &len, 4);
+    memcpy(s_ib + s_ib_n + 4, d, n);
+    s_ib_n += 4 + n;
+}
 static void lobby_to_game(char type, const void *d, size_t n);
+/* A match's 'G' or 'V': the two seats' Button Configs (b1, b2) as the game's --buttons, or nothing (an older server). */
+static void buttons_arg(const char *t, char *out, size_t n)
+{
+    char b1[16], b2[16];
+    uint8_t c[9];
+    extern int mvc2_buttons_parse(const char *s, uint8_t out[9]);
+    out[0] = 0;
+    if (kv_get(t, "b1", b1, sizeof b1) && kv_get(t, "b2", b2, sizeof b2) && mvc2_buttons_parse(b1, c) && mvc2_buttons_parse(b2, c))
+        snprintf(out, n, " --buttons %s,%s", b1, b2);
+}
+
+/* Yours changed (mvc2_buttons.c): the server keeps it for your next match. */
+void mvc2_room_buttons_changed(const char *hex, long long t)
+{
+    char m[64];
+    if (!s_on) return;
+    snprintf(m, sizeof m, "buttons=%s\nbuttons_t=%lld", hex, t);
+    send_text('T', m);
+}
+
 static void on_message(Msg *m)
 {
     const char *t = (const char *)m->d;
@@ -723,6 +944,13 @@ static void on_message(Msg *m)
         logf_("in the room \"%s\" as %s (%d)", s_view.room, s_view.you_name, s_view.you);
         break;
     case 'L': on_room(t); break;
+    case 'B': on_board((const char *)m->d, m->n); break;
+    case 'T': {                                             /* your Button Config, newer on the server (another PC) */
+        extern void mvc2_buttons_from_server(const char *hex, long long t);
+        char b[16];
+        if (kv_get(t, "buttons", b, sizeof b)) mvc2_buttons_from_server(b, kv_get(t, "buttons_t", v, sizeof v) ? _atoi64(v) : 0);
+        break;
+    }
     case 'C': {
         char name[40], text[400];
         uint32_t id = kv_get(t, "id", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
@@ -740,7 +968,7 @@ static void on_message(Msg *m)
         break;
     }
     case 'G': {                                             /* this game plays the next match */
-        char role[8], peer[128], extra[600], unlock[8], autovs[8];
+        char role[8], peer[128], extra[700], unlock[8], autovs[8], stage[8], btn[40];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         int side = kv_get(t, "side", v, sizeof v) ? atoi(v) : 0;
         if (!id || id == s_match_arg) break;               /* the match this game was started for */
@@ -748,12 +976,15 @@ static void on_message(Msg *m)
         kv_get(t, "peer", peer, sizeof peer);
         if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
         if (!kv_get(t, "auto", autovs, sizeof autovs)) snprintf(autovs, sizeof autovs, "0");
+        if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
         if (!strcmp(role, "host"))
-            snprintf(extra, sizeof extra, "--host %d --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s",
-                     s_port, s_server, s_token, id, side, unlock, autovs);
+            snprintf(extra, sizeof extra, "--host %d --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
+                     s_port, s_server, s_token, id, side, unlock, autovs, atoi(stage));
         else
-            snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s",
-                     peer, s_server, s_token, id, side, unlock, autovs);
+            snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
+                     peer, s_server, s_token, id, side, unlock, autovs, atoi(stage));
+        buttons_arg(t, btn, sizeof btn);
+        strncat(extra, btn, sizeof extra - strlen(extra) - 1);
         logf_("match %u: playing as player %d", id, side);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 1); break; }
         upload_flush();
@@ -761,18 +992,22 @@ static void on_message(Msg *m)
         break;
     }
     case 'V': {                                             /* a match starts (or is on): watch it from its first frame */
-        char extra[600], unlock[8];
+        char extra[700], unlock[8], stage[8], btn[40];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         if (!id || id == s_watch_arg || id == s_match_arg) break;
         if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
-        snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s", s_server, s_token, id, unlock);
+        if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
+        snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s --stage %d", s_server, s_token, id, unlock,
+                 atoi(stage));
+        buttons_arg(t, btn, sizeof btn);
+        strncat(extra, btn, sizeof extra - strlen(extra) - 1);
         logf_("match %u starts: watching", id);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 0); break; }
         restart_soon(extra, 0);
         break;
     }
     case 'I':
-        if (s_role == ROLE_LOBBY) { lobby_to_game('I', m->d, m->n); break; }
+        if (s_role == ROLE_LOBBY) { inputs_keep(m->d, m->n); lobby_to_game('I', m->d, m->n); break; }
         if (m->n >= 12 && s_watch_arg && mvc2_net_watching()) {
             uint32_t id, first;
             uint16_t cnt, fb;
@@ -781,15 +1016,31 @@ static void on_message(Msg *m)
         }
         break;
     case 'X': {
-        char r[32];
+        char r[32] = "";
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         kv_get(t, "result", r, sizeof r);
         logf_("match %u is over: %s, winner %s", id, r, kv_get(t, "winner", v, sizeof v) ? v : "?");
         s_view.last_match = id;
         snprintf(s_view.last_result, sizeof s_view.last_result, "%s", t);
+        if (s_role == ROLE_LOBBY && kv_get(t, "winner", v, sizeof v) && (atoi(v) == 1 || atoi(v) == 2)) {
+            s_win.winner = atoi(v);
+            s_win.match = id;
+            s_win.forfeit = strcmp(r, "ok") != 0;
+            kv_get(t, "p1", s_win.name[0], sizeof s_win.name[0]);
+            kv_get(t, "p2", s_win.name[1], sizeof s_win.name[1]);
+            s_win.ko = kv_get(t, "how", v, sizeof v) ? !strcmp(v, "ko") : -1;
+            s_win.life[0] = kv_get(t, "life1", v, sizeof v) ? atoi(v) : -1;
+            s_win.life[1] = kv_get(t, "life2", v, sizeof v) ? atoi(v) : -1;
+            s_win.t = GetTickCount();
+            s_win.have = 1;
+            s_win_pending = 1;   /* the game calls the winner first; the room's screen when it is done (win_cover) */
+        }
         s_view.seq++;
         break;
     }
+    case 'u':                                               /* a game: the room's window covers it (mute) or not */
+        if (m->n >= 1) s_mute_want = m->d[0] != 0;
+        break;
     case 'y':                                               /* a game: the lobby's panel has the pads, or not */
         if (m->n >= 1) InterlockedExchange(&s_remote_typing, m->d[0] != 0);
         break;
@@ -798,6 +1049,12 @@ static void on_message(Msg *m)
                  (int)(sizeof s_view.refused - 40), t);
         logf_("%s", s_view.refused);
         mvc2_net_title(s_view.refused);
+        s_view.connected = 0;
+        s_view.seq++;
+        break;
+    case 'O':                                               /* the server is closing (a restart): connect again, not a kick */
+        logf_("the room's server is closing; connecting again until it is back");
+        mvc2_net_title("Room: the server is restarting, connecting again");
         s_view.connected = 0;
         s_view.seq++;
         break;
@@ -827,6 +1084,38 @@ void mvc2_room_frame(void)
     }
     match_frame();
     pending_check();
+    if (s_role == ROLE_GAME && s_mute_want >= 0 && s_mute_want != s_mute_done && xa2_is_active()) {
+        xa2_set_muted(s_mute_want);   /* once the sound is up: the master voice is made with it */
+        s_mute_done = s_mute_want;
+    }
+    if (s_role == ROLE_GAME) {   /* ready to be seen ('r'): at the character select (the walk there done), or booted */
+        static int sent;
+        static uint32_t frames;
+        frames++;
+        if (!sent) {
+            int ready;
+            if (s_watch_arg && mvc2_net_watching()) {
+                uint32_t f = 0, have = 0;
+                extern void mvc2_net_watch_info(uint32_t *frame, uint32_t *have);
+                mvc2_net_watch_info(&f, &have);
+                ready = f >= 3300 && have >= f && have - f <= 400;      /* caught up, past the walk (AUTO_VS_END) */
+                if (!ready) {   /* still catching up: says how far, once a second (the room keeps its screen up) */
+                    static DWORD t_said;
+                    if (GetTickCount() - t_said >= 1000) {
+                        char c[40];
+                        snprintf(c, sizeof c, "%u %u", f, have);
+                        send_text('c', c);
+                        t_said = GetTickCount();
+                    }
+                }
+            } else if (s_match_arg) {
+                extern int mvc2_net_auto_versus_busy(void);
+                ready = mvc2_net_session() && mvc2_net_confirmed() > 30 && !mvc2_net_auto_versus_busy();
+            }
+            else ready = frames > 90;
+            if (ready) { send_text('r', ""); sent = 1; }
+        }
+    }
     if (s_up_count && GetTickCount() - s_up_t >= 100) upload_flush();
     if (s_autoready && s_view.connected && !mvc2_room_line_pos() && s_view.you &&
         GetTickCount() - t_title > 1000) {
@@ -873,12 +1162,15 @@ void mvc2_room_init(void)
         else if (!_stricmp(a, "--lobby-watch")) { s_watch_arg = (uint32_t)strtoul(n, NULL, 10); i++; }
         else if (!_stricmp(a, "--lobby-side")) { s_side_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--unlock")) { s_unlock = atoi(n) != 0; i++; }
+        else if (!_stricmp(a, "--stage")) { s_stage_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--lobby-auto")) { s_auto_arg = atoi(n) != 0; i++; }
+        else if (!_stricmp(a, "--buttons")) { extern void mvc2_buttons_set_seats(const char *); mvc2_buttons_set_seats(n); i++; }
         else if (!_stricmp(a, "--lobby-child")) {          /* a game in the lobby's window: its pipes and the window */
             unsigned long long pin = 0, pout = 0, wnd = 0;
             if (sscanf(n, "%llu,%llu,%llu", &pin, &pout, &wnd) == 3) {
                 char hv[32];
                 s_role = ROLE_GAME;
+                s_mute_want = 1;                         /* silent until the room shows it ('u') */
                 s_pipe_in = (HANDLE)(ULONG_PTR)pin;
                 s_pipe_out = (HANDLE)(ULONG_PTR)pout;
                 snprintf(hv, sizeof hv, "%llu", wnd);
@@ -919,6 +1211,7 @@ void mvc2_room_init(void)
     s_autoready = getenv("MVC2_LOBBY_AUTOREADY") && atoi(getenv("MVC2_LOBBY_AUTOREADY"));
     if (s_watch_arg) _putenv_s("MVC2_NET_WATCH", "1");
     if (s_unlock >= 0) mvc2_unlocks_force(s_unlock);    /* the room's rule, the same for everyone in the match */
+    { extern void mvc2_stage_set(int st); if (s_stage_arg >= 0) mvc2_stage_set(s_stage_arg); }   /* the match's stage, the same */
     if (s_match_arg && s_auto_arg) {                     /* the room's rule: straight to the character select */
         extern void mvc2_net_auto_versus(int on);
         mvc2_net_auto_versus(1);
@@ -1043,6 +1336,13 @@ static void start_game(const char *extra)
     SIZE_T sz = 0;
     int nh = 0, i, ok = 0;
     s_game_t = GetTickCount();
+    win_cover();
+    if (!s_cover) { s_cover = 1; s_cover_from = s_cover_t = s_game_t; }
+    s_mute_sent = -1;
+    {   /* the match this game plays or watches (the banner over it) */
+        const char *a = strstr(extra, "--lobby-match "), *b = strstr(extra, "--lobby-watch ");
+        s_game_match = a ? (uint32_t)strtoul(a + 14, NULL, 10) : b ? (uint32_t)strtoul(b + 14, NULL, 10) : 0;
+    }
     if (!CreatePipe(&to_rd, &to_wr, &sa, 1 << 16) || !CreatePipe(&from_rd, &from_wr, &sa, 1 << 16)) {
         logf_("could not make the game's pipes (error %lu)", GetLastError());
         goto fail;
@@ -1086,6 +1386,11 @@ static void start_game(const char *extra)
     LeaveCriticalSection(&s_wlock);
     s_game_reader = CreateThread(NULL, 0, game_reader, from_rd, 0, NULL);
     if (!s_game_reader) CloseHandle(from_rd);
+    if (s_game_match && s_game_match == s_ib_match && s_ib_n) {   /* the match's inputs so far (inputs_keep) */
+        size_t o = 0;
+        uint32_t len;
+        while (o + 4 <= s_ib_n) { memcpy(&len, s_ib + o, 4); lobby_to_game('I', s_ib + o + 4, len); o += 4 + len; }
+    }
     from_rd = NULL;
     s_match_arg = arg_u32(extra, "--lobby-match ");
     s_watch_arg = arg_u32(extra, "--lobby-watch ");
@@ -1117,7 +1422,32 @@ static void lobby_close(void)
 static void lobby_from_game(Msg *m)
 {
     switch (m->type) {
-    case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; break;
+    case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; win_cover(); break;
+    case 'r': s_cover = 0; break;                          /* the game is ready to be seen */
+    case 'f': {                                             /* the frame the fight was decided on: match, w | h << 16, pixels */
+        uint32_t hd[2], w, h;
+        if (m->n < 8) break;
+        memcpy(hd, m->d, 8);
+        w = hd[1] & 0xFFFF; h = hd[1] >> 16;
+        if (!w || !h || w > 800 || h > 600 || m->n != 8 + w * h * 4) break;
+        EnterCriticalSection(&s_view_cs);
+        free(s_last.px);
+        if ((s_last.px = (uint32_t *)malloc(w * h * 4)) != NULL) {
+            memcpy(s_last.px, m->d + 8, w * h * 4);
+            s_last.match = hd[0]; s_last.w = (int)w; s_last.h = (int)h;
+        }
+        LeaveCriticalSection(&s_view_cs);
+        logf_("the deciding frame of match %u: %ux%u", hd[0], w, h);
+        break;
+    }
+    case 'c': {                                             /* a spectator's game catching up: "<frame> <have>" */
+        unsigned f = 0, have = 0;
+        if (sscanf((const char *)m->d, "%u %u", &f, &have) == 2) {
+            if (f > s_catch_f || GetTickCount() - s_catch_t > 5000) s_cover_t = GetTickCount();   /* moving: not stuck */
+            s_catch_f = f; s_catch_have = have; s_catch_t = GetTickCount();
+        }
+        break;
+    }
     case 'k':
         if (m->n && m->d[0] == '2') { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
         else if (m->n && m->d[0] == 'T') { extern int mvc2_panel_chat_key(void); mvc2_panel_chat_key(); }
@@ -1176,8 +1506,15 @@ static void place_game(void)
     if (c.right < 1) c.right = 1;
     GetWindowRect(g, &r);
     MapWindowPoints(NULL, s_frame, (POINT *)&r, 2);
-    if (r.left || r.top || r.right != c.right || r.bottom != c.bottom)
-        SetWindowPos(g, NULL, 0, 0, c.right, c.bottom, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    {   /* covered: the game keeps running (and the keyboard) just past the window's right edge, out of sight */
+        int x = 0, cov = s_cover && GetTickCount() - s_cover_from < 0x80000000u;
+        if (s_cover && GetTickCount() - s_cover_t > 90000) s_cover = cov = 0;   /* never said it was ready */
+        if (cov) { RECT f; GetClientRect(s_frame, &f); x = f.right + 16; }
+        if (r.left != x || r.top || r.right - r.left != c.right || r.bottom != c.bottom) {
+            SetWindowPos(g, NULL, x, 0, c.right, c.bottom, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            InvalidateRect(s_frame, NULL, FALSE);
+        }
+    }
 }
 
 /* Getting in line by itself (tests), and the window's title: the game's (its netplay state) and the room's. */
@@ -1212,6 +1549,175 @@ static void room_status(void)
     }
 }
 
+/* The banner over the top of the game: player 1's name at the left, player 2's at the right, so whoever watches sees
+ * who plays which side. A click-through layered popup owned by the room's window, laid on the game's top strip (above
+ * the health bars), from when the game shows (the character select) until the match's result. */
+static HWND s_ban;
+static char s_ban_key[200];
+
+static LRESULT CALLBACK ban_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* A name plate in the game's own look (its health bar plates): a slanted bar, red for player 1 and blue for player 2
+ * fading to the game's purple, with diagonal stripes and a gold edge. lean: +1 leans right (/), -1 left (\). */
+static void plate(uint32_t *px, int w, int h, int x0, int x1, int y0, int y1, int lean, uint32_t c0, uint32_t c1)
+{
+    int j, i, ph = y1 - y0, st = ph / 3 > 2 ? ph / 3 : 2;
+    for (j = y0; j < y1; j++) {
+        int k = lean > 0 ? (y1 - 1 - j) / 2 : (j - y0) / 2, a = x0 + k, b = x1 - (ph / 2 - k);
+        if (j < 0 || j >= h) continue;
+        if (lean < 0) { a = x0 + (ph / 2 - k); b = x1 - k; }
+        for (i = a; i < b; i++) {
+            uint32_t r, g, bl, f;
+            int edge = j - y0 < 2 || y1 - 1 - j < 2 || i - a < 2 || b - 1 - i < 2;
+            if (i < 0 || i >= w) continue;
+            if (edge) { px[(size_t)j * w + i] = 0xFFD200; continue; }
+            f = (uint32_t)(255 * (lean > 0 ? i - a : b - 1 - i) / (b - a > 1 ? b - a : 1));
+            r = (((c0 >> 16) & 255) * (255 - f) + ((c1 >> 16) & 255) * f) / 255;
+            g = (((c0 >> 8) & 255) * (255 - f) + ((c1 >> 8) & 255) * f) / 255;
+            bl = ((c0 & 255) * (255 - f) + (c1 & 255) * f) / 255;
+            if (((i + lean * j) / st) % 3 == 0) { r = r * 5 / 4 > 255 ? 255 : r * 5 / 4; g = g * 5 / 4 > 255 ? 255 : g * 5 / 4; bl = bl * 5 / 4 > 255 ? 255 : bl * 5 / 4; }
+            if (j - y0 < ph / 2) { r = r + (255 - r) / 8; g = g + (255 - g) / 8; bl = bl + (255 - bl) / 8; }   /* a sheen on the top half */
+            px[(size_t)j * w + i] = r << 16 | g << 8 | bl;
+        }
+    }
+}
+
+static void banner_draw(int x, int y, int w, int h, const char *n1, const char *n2, uint32_t match)
+{
+    const uint32_t KEY = 0x010203;   /* not drawn on: see-through */
+    HDC sdc = GetDC(NULL), dc = CreateCompatibleDC(sdc);
+    BITMAPINFO bi;
+    void *bits = NULL;
+    uint32_t *px;
+    HBITMAP bm;
+    HGDIOBJ ob;
+    UiFonts f;
+    int i, ol = h / 16 > 1 ? h / 16 : 1, tag = h * 3 / 2, pw1, pw2, minw = w * 22 / 100, maxw = w * 40 / 100, top = h / 10, bot = h - h / 10;
+    SIZE sz;
+    RECT r;
+    char t[48];
+    (void)match;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bm || !bits) { if (bm) DeleteObject(bm); DeleteDC(dc); ReleaseDC(NULL, sdc); return; }
+    ob = SelectObject(dc, bm);
+    px = (uint32_t *)bits;
+    for (i = 0; i < w * h; i++) px[i] = KEY;
+    ui_fonts_make(&f, (float)h * 0.80f / 30.0f);
+    SelectObject(dc, f.art);
+    GetTextExtentPoint32A(dc, n1, (int)strlen(n1), &sz);
+    pw1 = sz.cx + tag + h * 2; if (pw1 < minw) pw1 = minw; if (pw1 > maxw) pw1 = maxw;
+    GetTextExtentPoint32A(dc, n2, (int)strlen(n2), &sz);
+    pw2 = sz.cx + tag + h * 2; if (pw2 < minw) pw2 = minw; if (pw2 > maxw) pw2 = maxw;
+    /* the plates, then the 1P / 2P tags on them */
+    plate(px, w, h, h / 3, h / 3 + pw1, top, bot, 1, 0xC8202E, 0x5A1E96);
+    plate(px, w, h, w - h / 3 - pw2, w - h / 3, top, bot, -1, 0x2A5AE6, 0x5A1E96);
+    plate(px, w, h, h / 3 + h / 4, h / 3 + h / 4 + tag, top + h / 8, bot - h / 8, 1, 0xE8303A, 0xB01020);
+    plate(px, w, h, w - h / 3 - h / 4 - tag, w - h / 3 - h / 4, top + h / 8, bot - h / 8, -1, 0x3C78FF, 0x1E46C8);
+    GdiFlush();
+    SetRect(&r, h / 3 + h / 4, 0, h / 3 + h / 4 + tag, h);
+    ui_comic_text(dc, f.key, RGB(255, 255, 255), &r, "1P", DT_CENTER, ol);
+    SetRect(&r, w - h / 3 - h / 4 - tag, 0, w - h / 3 - h / 4, h);
+    ui_comic_text(dc, f.key, RGB(255, 255, 255), &r, "2P", DT_CENTER, ol);
+    SetRect(&r, h / 3 + h / 4 + tag + h / 3, 0, h / 3 + pw1 - h / 2, h);
+    {   /* the names: the game's white letters, a dark edge (cut short if too long) */
+        char a[40], b[40];
+        snprintf(a, sizeof a, "%s", n1);
+        snprintf(b, sizeof b, "%s", n2);
+        SelectObject(dc, f.art);
+        while (strlen(a) > 3 && (GetTextExtentPoint32A(dc, a, (int)strlen(a), &sz), sz.cx > r.right - r.left)) { a[strlen(a) - 1] = 0; a[strlen(a) - 1] = '.'; }
+        ui_comic_text(dc, f.art, RGB(255, 255, 255), &r, a, DT_LEFT, ol);
+        SetRect(&r, w - h / 3 - pw2 + h / 2, 0, w - h / 3 - h / 4 - tag - h / 3, h);
+        SelectObject(dc, f.art);
+        while (strlen(b) > 3 && (GetTextExtentPoint32A(dc, b, (int)strlen(b), &sz), sz.cx > r.right - r.left)) { b[strlen(b) - 1] = 0; b[strlen(b) - 1] = '.'; }
+        ui_comic_text(dc, f.art, RGB(255, 255, 255), &r, b, DT_RIGHT, ol);
+    }
+    snprintf(t, sizeof t, "VS");   /* the game's VERSUS: gold, a red shadow */
+    SetRect(&r, w / 2 - h * 2, 0, w / 2 + h * 2, h);
+    ui_comic_text(dc, f.art, RGB(255, 214, 0), &r, t, DT_CENTER, ol);
+    ui_fonts_free(&f);
+    GdiFlush();
+    for (i = 0; i < w * h; i++) {   /* opaque where drawn, see-through elsewhere */
+        uint32_t c = px[i] & 0xFFFFFF;
+        px[i] = c == KEY ? 0 : 0xFF000000u | c;
+    }
+    {
+        POINT pt = { x, y }, src = { 0, 0 };
+        SIZE wsz = { w, h };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(s_ban, sdc, &pt, &wsz, dc, &src, 0, &bf, ULW_ALPHA);
+    }
+    SelectObject(dc, ob);
+    DeleteObject(bm);
+    DeleteDC(dc);
+    ReleaseDC(NULL, sdc);
+}
+
+static void banner_tick(void)
+{
+    static DWORD t;
+    char n1[40] = "", n2[40] = "", key[200];
+    uint32_t match = 0;
+    int show = 0, x, y, w, h;
+    RECT gr;
+    if (GetTickCount() - t < 100) return;
+    t = GetTickCount();
+    if (s_game_wnd && IsWindowVisible(s_frame) && !IsIconic(s_frame) && !(s_cover && GetTickCount() - s_cover_from < 0x80000000u)) {
+        EnterCriticalSection(&s_view_cs);
+        if (s_view.match_id && s_view.match_id == s_game_match && s_view.last_match != s_view.match_id && s_view.match_p[0] && s_view.match_p[1]) {
+            snprintf(n1, sizeof n1, "%s", mvc2_room_name_of(s_view.match_p[0]));
+            snprintf(n2, sizeof n2, "%s", mvc2_room_name_of(s_view.match_p[1]));
+            match = s_view.match_id;
+            show = 1;
+        }
+        LeaveCriticalSection(&s_view_cs);
+    }
+    if (show && !GetWindowRect(s_game_wnd, &gr)) show = 0;
+    {
+        static int was = -1;
+        if (show != was) {
+            logf_("banner %s (game %u, match %u, last %u, covered %d)", show ? "on" : "off", s_game_match, s_view.match_id, s_view.last_match,
+                  s_cover && GetTickCount() - s_cover_from < 0x80000000u);
+            was = show;
+        }
+    }
+    if (!show) {
+        if (s_ban && IsWindowVisible(s_ban)) ShowWindow(s_ban, SW_HIDE);
+        s_ban_key[0] = 0;
+        return;
+    }
+    x = gr.left; y = gr.top; w = gr.right - gr.left;
+    h = (gr.bottom - gr.top) * 48 / 1000;
+    if (h < 22) h = 22;
+    if (w < 200) return;
+    if (!s_ban) {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = ban_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"Mvc2RoomBanner";
+        RegisterClassW(&wc);
+        s_ban = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"Mvc2RoomBanner", L"",
+                                WS_POPUP, x, y, w, h, s_frame, NULL, wc.hInstance, NULL);
+        if (!s_ban) return;
+    }
+    snprintf(key, sizeof key, "%s|%s|%u|%d|%d|%d|%d", n1, n2, match, x, y, w, h);
+    if (strcmp(key, s_ban_key)) {
+        snprintf(s_ban_key, sizeof s_ban_key, "%s", key);
+        banner_draw(x, y, w, h, n1, n2, match);
+    }
+    if (!IsWindowVisible(s_ban)) ShowWindow(s_ban, SW_SHOWNOACTIVATE);
+}
+
 static void lobby_tick(void)
 {
     extern int mvc2_panel_pad(uint32_t b, int playing);
@@ -1219,6 +1725,11 @@ static void lobby_tick(void)
     char idle[700];
     int t;
     lobby_drain();
+    banner_tick();
+    if (s_game_in) {   /* the game: silent while covered */
+        int cov = s_cover && GetTickCount() - s_cover_from < 0x80000000u;
+        if (cov != s_mute_sent) { uint8_t b = (uint8_t)cov; lobby_to_game('u', &b, 1); s_mute_sent = cov; }
+    }
     if (s_game && WaitForSingleObject(s_game, 0) == WAIT_OBJECT_0) {     /* the game ended */
         DWORD code = 1;
         GetExitCodeProcess(s_game, &code);
@@ -1239,7 +1750,7 @@ static void lobby_tick(void)
         else if (code == 0) { logf_("the game was closed: leaving the room"); lobby_close(); return; }
         else { logf_("the game ended (code 0x%08lX): starting it again", code); idle_extra(idle, sizeof idle); start_game(idle); }
     }
-    if (s_game && s_fallback[0] && !s_next_set && GetTickCount() - s_fallback_t > 12000) {
+    if (s_game && s_fallback[0] && !s_next_set && GetTickCount() - s_fallback_t > 25000) {
         logf_("the game did not end for the next match: ending it");
         TerminateProcess(s_game, 1);
         s_fallback_t = GetTickCount();
@@ -1253,6 +1764,14 @@ static void lobby_tick(void)
     if (t != s_typing_sent && s_game_in) { uint8_t b = (uint8_t)t; lobby_to_game('y', &b, 1); s_typing_sent = t; }
     place_game();
     room_status();
+    if (s_frame && board_up() && GetTickCount() - s_board_drawn_t >= 40) {   /* the loading screen moves */
+        extern int mvc2_panel_width_now(void);
+        RECT c;
+        GetClientRect(s_frame, &c);
+        c.right -= mvc2_panel_width_now();
+        s_board_drawn_t = GetTickCount();
+        InvalidateRect(s_frame, &c, FALSE);
+    }
 }
 
 static void toggle_fullscreen(void)
@@ -1281,6 +1800,596 @@ static void toggle_fullscreen(void)
     (void)ini;
 #endif
     place_game();
+}
+
+/* ---- the loading screen: the room's window between two games ----------------------------------------------------- */
+/* While the next game starts (a few seconds; longer when it catches up with a match to watch), the room's window shows
+ * the server's board in the look of the F1 menu: the match about to start with both players' records, the standings,
+ * the latest results, and a moving bar. Drawn at 900x640 and scaled to fit the game's part of the window. */
+#define BOARD_W 900
+#define BOARD_H 640
+static UiFonts s_bf, s_bf2;               /* the board's type, and twice its size (the winner's name) */
+static float   s_bf_scale = -1.0f;
+
+static int board_up(void)                 /* the room's window shows its own screen, not the game's */
+{
+    return !s_game_wnd || (s_cover && GetTickCount() - s_cover_from < 0x80000000u);
+}
+
+static void board_char_list(const char *hex, char *out, size_t n)
+{
+    char tmp[16], *t, *e;
+    size_t o = 0;
+    out[0] = 0;
+    snprintf(tmp, sizeof tmp, "%s", hex);
+    for (t = tmp; *t && o + 1 < n; t = *e ? e + 1 : e) {
+        long id = strtol(t, &e, 16);
+        if (e == t) break;
+        o += (size_t)snprintf(out + o, n - o, "%s%s", o ? " / " : "", mvc2_char_name((int)id));
+    }
+}
+
+extern int mvc2_art_portrait(HDC dc, int id, const RECT *r, int dim);   /* mvc2_art.c */
+extern int mvc2_art_ready(void);
+
+/* The characters in hex ("2c,17,2a") as IDs; returns how many (up to 3). */
+static int board_ids(const char *hex, int *ids)
+{
+    char tmp[16], *t, *e;
+    int n = 0;
+    snprintf(tmp, sizeof tmp, "%s", hex);
+    for (t = tmp; *t && n < 3; t = *e ? e + 1 : e) {
+        long id = strtol(t, &e, 16);
+        if (e == t) break;
+        ids[n++] = (int)id;
+    }
+    return n;
+}
+
+/* Portraits side by side in r (w each, gap between), framed; dim darkens them. Returns how many were drawn. */
+static int board_lineup(HDC dc, const UiFonts *f, const char *hex, int x, int y, int w, int h, int gap, int dim, COLORREF edge)
+{
+    int ids[3], n = board_ids(hex, ids), i, drawn = 0;
+    for (i = 0; i < n; i++) {
+        RECT r, fr;
+        SetRect(&r, x + i * (w + gap), y, x + i * (w + gap) + w, y + h);
+        if (!mvc2_art_portrait(dc, ids[i], &r, dim)) continue;
+        SetRect(&fr, r.left - 1, r.top - 1, r.right + 1, r.bottom + 1);
+        {
+            HPEN pen = CreatePen(PS_SOLID, ui_px(f, 2) ? ui_px(f, 2) : 1, edge);
+            HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, fr.left, fr.top, fr.right, fr.bottom);
+            SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen);
+        }
+        drawn++;
+    }
+    return drawn;
+}
+
+static void board_ago(long long secs, char *out, size_t n)
+{
+    if (secs < 60) snprintf(out, n, "just now");
+    else if (secs < 3600) snprintf(out, n, "%lld min ago", secs / 60);
+    else if (secs < 86400) snprintf(out, n, "%lld h ago", secs / 3600);
+    else snprintf(out, n, "%lld d ago", secs / 86400);
+}
+
+static void board_text(HDC dc, HFONT f, COLORREF c, int l, int t, int r, int b, const char *s, UINT fmt)
+{
+    RECT rc;
+    SetRect(&rc, l, t, r, b);
+    ui_text(dc, f, c, &rc, s, fmt | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static void board_fighter(HDC dc, const UiFonts *f, const BoardP *p, int x0, int x1, int y, int you)
+{
+    /* base units (the card is 146 high: the name, rank and rating, the record, a streak, the team; 125 in all) */
+    char t[160];
+    RECT r;
+    int y0 = y;
+#define FY(v_) (y0 + ui_px(f, (v_)))
+    SetRect(&r, x0, FY(0), x1, FY(40));
+    ui_comic_text(dc, f->art, you ? UI_YELLOW : UI_WHITE, &r, p->name[0] ? p->name : "?", DT_CENTER, ui_px(f, 2));
+    y = 44;
+    if (!p->w && !p->l) snprintf(t, sizeof t, "New challenger");
+    else if (p->prov) snprintf(t, sizeof t, "Unranked  -  rating %d?", p->rating);
+    else snprintf(t, sizeof t, "Rank #%d  -  rating %d", p->rank, p->rating);
+    board_text(dc, f->head, UI_TEXT, x0, FY(y), x1, FY(y + 21), t, DT_CENTER);
+    y += 22;
+    if (p->w || p->l) {
+        snprintf(t, sizeof t, "%d W  -  %d L  (%d%%)", p->w, p->l, (100 * p->w + (p->w + p->l) / 2) / (p->w + p->l));
+        board_text(dc, f->body, UI_TEXT, x0, FY(y), x1, FY(y + 20), t, DT_CENTER);
+        y += 21;
+        if (p->streak > 1) {
+            snprintf(t, sizeof t, "%d wins in a row", p->streak);
+            board_text(dc, f->key, UI_RED_HOT, x0, FY(y), x1, FY(y + 19), t, DT_CENTER);
+            y += 20;
+        }
+    }
+    if (p->chars[0]) {
+        board_char_list(p->chars, t, sizeof t);
+        board_text(dc, f->fine, UI_DIM, x0, FY(y), x1, FY(y + 18), t, DT_CENTER);
+    }
+#undef FY
+}
+
+/* The winner's screen: rays turning behind the winner's name, the winner's three characters (the select screen's
+ * portraits) beside the loser's (smaller, darker), and the winner's record after this match. */
+/* How the fight was won, under the names: "K.O." and the winner's life left, or "TIME OVER" and both teams' life. */
+static void win_how(HDC dc, const UiFonts *f, int x0, int y0, int x1, int w)
+{
+    RECT r;
+    char t[80];
+    if (s_win.ko < 0) return;                                  /* a server or game from before this */
+    SetRect(&r, x0, y0, x1, y0 + ui_px(f, 40));
+    ui_comic_text(dc, f->art, UI_RED_HOT, &r, s_win.ko ? "K.O." : "TIME OVER", DT_CENTER, ui_px(f, 2));
+    if (s_win.life[0] < 0 || s_win.life[1] < 0) return;
+    if (s_win.ko) snprintf(t, sizeof t, "with %d%% life left", s_win.life[w]);
+    else snprintf(t, sizeof t, "life %d%% to %d%%", s_win.life[w], s_win.life[!w]);
+    SetRect(&r, x0, y0 + ui_px(f, 40), x1, y0 + ui_px(f, 64));
+    ui_text(dc, f->key, UI_WHITE, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView *v, int dx, int dy, DWORD now)
+{
+    int w = s_win.winner - 1, i, cx = dx + ui_px(f, 450), cy = dy + ui_px(f, 300), you, art = 0;
+    const BoardP *p = NULL;
+    const BoardR *rec = NULL;
+    char t[240];
+    RECT r;
+    DWORD age = now - s_win.t - WIN_DELAY;
+    int shot = s_last.px && s_last.match == s_win.match && s_last.w > 0 && s_last.h > 0;
+#define WX(v_) (dx + ui_px(f, (v_)))
+#define WY(v_) (dy + ui_px(f, (v_)))
+    if (w < 0 || w > 1) w = 0;
+    you = v->you_name[0] && !strcmp(s_win.name[w], v->you_name);
+    for (i = 0; i < b->ntop; i++) if (!strcmp(b->top[i].name, s_win.name[w])) { p = &b->top[i]; break; }
+    if (b->nrec && !strcmp(b->rec[0].name[0], s_win.name[0]) && !strcmp(b->rec[0].name[1], s_win.name[1])) rec = &b->rec[0];
+    {   /* the rays */
+        HBRUSH br = CreateSolidBrush(RGB(26, 40, 128));
+        HPEN pen = CreatePen(PS_NULL, 0, 0);
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+        double a0 = (double)(now % 24000) / 24000.0 * 6.2831853, R = ui_px(f, 900);
+        for (i = 0; i < 16; i++) {
+            POINT pt[3];
+            double a = a0 + i * 6.2831853 / 16;
+            pt[0].x = cx; pt[0].y = cy;
+            pt[1].x = cx + (int)(R * cos(a)); pt[1].y = cy + (int)(R * sin(a));
+            pt[2].x = cx + (int)(R * cos(a + 0.18)); pt[2].y = cy + (int)(R * sin(a + 0.18));
+            Polygon(dc, pt, 3);
+        }
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(br); DeleteObject(pen);
+    }
+    SetRect(&r, WX(0), WY(22), WX(900), WY(54));
+    snprintf(t, sizeof t, "MATCH %u  -  %s", s_win.match, you ? "YOU WIN!" : "WINNER");
+    ui_heading(dc, f->head, UI_YELLOW, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE, ui_px(f, 2));
+    {   /* the name: comes in large and settles */
+        int grow = age < 300 ? (int)(300 - age) / 3 : 0;
+        SetRect(&r, WX(-grow), WY(52), WX(900 + grow), WY(162));
+        ui_comic_text(dc, s_bf2.title, UI_YELLOW, &r, s_win.name[w], DT_CENTER, ui_px(f, 5));
+    }
+    if (rec) {   /* the lineups: the winner's slide in from the left, the loser's from the right */
+        const char *wc = rec->chars[rec->winner == 2 ? 1 : 0], *lc = rec->chars[rec->winner == 2 ? 0 : 1];
+        int slide = age < 400 ? (int)(400 - age) / 2 : 0;
+        if (shot) {   /* the frame in the middle (300-600): the teams 24 from it, the winner's left, the loser's right */
+            art = board_lineup(dc, f, wc, WX(32 - slide), WY(176), ui_px(f, 76), ui_px(f, 226), ui_px(f, 8), 0, UI_YELLOW);
+            board_lineup(dc, f, lc, WX(624 + slide), WY(200), ui_px(f, 60), ui_px(f, 180), ui_px(f, 8), 150, UI_BOX_EDGE);
+        } else {
+            art = board_lineup(dc, f, wc, WX(62 - slide), WY(176), ui_px(f, 80), ui_px(f, 256), ui_px(f, 10), 0, UI_YELLOW);
+            board_lineup(dc, f, lc, WX(600 + slide), WY(214), ui_px(f, 60), ui_px(f, 190), ui_px(f, 8), 150, UI_BOX_EDGE);
+        }
+        if (art && shot) {   /* under them: "BEATS <name>", then how */
+            SetRect(&r, WX(0), WY(424), WX(900), WY(462));
+            snprintf(t, sizeof t, "BEATS  %s", s_win.name[!w]);
+            ui_comic_text(dc, f->art, UI_WHITE, &r, t, DT_CENTER, ui_px(f, 2));
+            SetRect(&r, WX(0), WY(462), WX(900), WY(486));
+            if (s_win.forfeit) ui_text(dc, f->fine, UI_DIM, &r, "(the other player left)", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            else if (s_win.ko >= 0) {
+                if (s_win.life[0] < 0 || s_win.life[1] < 0) snprintf(t, sizeof t, "%s", s_win.ko ? "K.O." : "TIME OVER");
+                else if (s_win.ko) snprintf(t, sizeof t, "K.O.   -   with %d%% life left", s_win.life[w]);
+                else snprintf(t, sizeof t, "TIME OVER   -   life %d%% to %d%%", s_win.life[w], s_win.life[!w]);
+                ui_text(dc, f->head, UI_RED_HOT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        } else if (art) {
+            SetRect(&r, WX(340), WY(250), WX(594), WY(310));
+            ui_comic_text(dc, f->title, UI_WHITE, &r, "BEATS", DT_CENTER, ui_px(f, 3));
+            SetRect(&r, WX(340), WY(312), WX(594), WY(350));
+            ui_comic_text(dc, f->art, UI_TEXT, &r, s_win.name[!w], DT_CENTER, ui_px(f, 2));
+            if (s_win.forfeit) {
+                SetRect(&r, WX(340), WY(352), WX(594), WY(372));
+                ui_text(dc, f->fine, UI_DIM, &r, "(the other player left)", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else win_how(dc, f, WX(340), WY(366), WX(594), w);
+        }
+    }
+    if (!art) {   /* no portraits (no game files, or no teams): the words */
+        SetRect(&r, WX(0), WY(200), WX(900), WY(240));
+        snprintf(t, sizeof t, s_win.forfeit ? "beats %s  (the other player left)" : "beats %s", s_win.name[!w]);
+        ui_text(dc, f->head, UI_TEXT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (!s_win.forfeit) win_how(dc, f, WX(300), WY(250), WX(600), w);
+    }
+    if (shot) {   /* the frame the fight was decided on, as the game showed it: the proof */
+        int fx0 = WX(300), fy0 = WY(178), fw = ui_px(f, 300), fh = fw * s_last.h / s_last.w, bw = ui_px(f, 2) ? ui_px(f, 2) : 1;
+        BITMAPINFO bi;
+        RECT fr;
+        memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = s_last.w; bi.bmiHeader.biHeight = -s_last.h;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        SetRect(&fr, fx0 - bw * 2, fy0 - bw * 2, fx0 + fw + bw * 2, fy0 + fh + bw * 2);
+        ui_round(dc, &fr, ui_px(f, 4), UI_BOX, UI_YELLOW, bw);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, NULL);
+        EnterCriticalSection(&s_view_cs);
+        if (s_last.px) StretchDIBits(dc, fx0, fy0, fw, fh, 0, 0, s_last.w, s_last.h, s_last.px, &bi, DIB_RGB_COLORS, SRCCOPY);
+        LeaveCriticalSection(&s_view_cs);
+        SetRect(&r, fx0, fy0 + fh + bw * 2, fx0 + fw, fy0 + fh + bw * 2 + ui_px(f, 18));
+        ui_text(dc, f->fine, UI_DIM, &r, "HOW THE FIGHT ENDED", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (rec) {   /* the winner's team by name, and the fight's length (with the frame shown: the loser's team too) */
+        char cl[120];
+        board_char_list(rec->chars[rec->winner == 2 ? 1 : 0], cl, sizeof cl);
+        if (rec->length > 0) snprintf(t, sizeof t, "%s   -   %d:%02d", cl, rec->length / 60, rec->length % 60);
+        else snprintf(t, sizeof t, "%s", cl);
+        if (shot) SetRect(&r, WX(0), WY(486), WX(900), WY(508)); else SetRect(&r, WX(0), WY(440), WX(900), WY(466));
+        ui_text(dc, shot ? f->key : f->head, UI_WHITE, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    if (p) {   /* the record: four tiles, one after another */
+        char val[4][32];
+        const char *lab[4] = { "RANK", "RATING", "RECORD", "WIN STREAK" };
+        int x, tw = 170, gap = 14;
+        if (p->prov) snprintf(val[0], 32, "Unranked"); else snprintf(val[0], 32, "#%d", p->rank);
+        snprintf(val[1], 32, p->prov ? "%d?" : "%d", p->rating);
+        snprintf(val[2], 32, "%d - %d", p->w, p->l);
+        snprintf(val[3], 32, "%d", p->streak);
+        x = 450 - (4 * tw + 3 * gap) / 2;
+        for (i = 0; i < 4; i++, x += tw + gap) {
+            RECT tr;
+            if (age < 600u + (DWORD)i * 250u) break;
+            if (shot) SetRect(&tr, WX(x), WY(512), WX(x + tw), WY(572)); else SetRect(&tr, WX(x), WY(478), WX(x + tw), WY(552));
+            ui_round(dc, &tr, ui_px(f, 10), UI_BOX, i == 0 ? UI_YELLOW : UI_BOX_EDGE, ui_px(f, 2) ? ui_px(f, 2) : 1);
+            SetRect(&r, tr.left, tr.top + ui_px(f, shot ? 2 : 6), tr.right, tr.top + ui_px(f, shot ? 40 : 46));
+            ui_comic_text(dc, f->art, i == 3 && p->streak > 1 ? UI_RED_HOT : UI_WHITE, &r, val[i], DT_CENTER, ui_px(f, 2));
+            SetRect(&r, tr.left, tr.bottom - ui_px(f, shot ? 20 : 24), tr.right, tr.bottom - ui_px(f, shot ? 3 : 6));
+            ui_text(dc, f->fine, UI_DIM, &r, lab[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+    if (b->ntop) {   /* the top three, in a line */
+        int o = 0;
+        o += snprintf(t + o, sizeof t - (size_t)o, "TOP OF THE ROOM:  ");
+        for (i = 0; i < b->ntop && i < 3 && o < (int)sizeof t - 60; i++)
+            o += snprintf(t + o, sizeof t - (size_t)o, "%s%d. %s  %d", i ? "     " : "", b->top[i].rank, b->top[i].name, b->top[i].rating);
+        if (shot) SetRect(&r, WX(0), WY(576), WX(900), WY(598)); else SetRect(&r, WX(0), WY(566), WX(900), WY(592));
+        ui_text(dc, f->key, UI_TEXT, &r, t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    SetRect(&r, WX(0), WY(604), WX(900), WY(628));
+    ui_text(dc, f->fine, UI_DIM, &r, "The next match is loading", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+#undef WX
+#undef WY
+}
+
+/* One stat panel in the board's right column (x0..x1, from y 310 down to 592, base units). */
+static void draw_panel(HDC dc, const UiFonts *f, const Board *b, int pi, int dx, int dy, int x0, int x1, const char *you)
+{
+    const BoardPanel *p = &b->pan[pi];
+    RECT r;
+    char t[160];
+    int i, px = ui_px(f, 1) ? ui_px(f, 1) : 1;
+#define PX(v_) (dx + ui_px(f, (v_)))
+#define PY(v_) (dy + ui_px(f, (v_)))
+    SetRect(&r, PX(x0), PY(310), PX(x1), PY(338));
+    ui_section(dc, f, &r, p->title);
+    if (p->kind == 'a') {   /* up to five portraits, ranked */
+        int n = p->nrow > 5 ? 5 : p->nrow, pw = 70, pg = (x1 - x0 - 5 * pw) / 4, start = x0 + (5 - n) * (pw + pg) / 2;
+        for (i = 0; i < n; i++) {
+            RECT pr;
+            int px0 = start + i * (pw + pg), id = (int)strtol(p->row[i][0], NULL, 16);
+            SetRect(&pr, PX(px0), PY(346), PX(px0 + pw), PY(346 + 186));
+            if (mvc2_art_portrait(dc, id, &pr, 0)) {
+                HPEN pen = CreatePen(PS_SOLID, px, i == 0 ? UI_YELLOW : UI_BOX_EDGE);
+                HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                Rectangle(dc, pr.left - 1, pr.top - 1, pr.right + 1, pr.bottom + 1);
+                SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen);
+            }
+            snprintf(t, sizeof t, "%d", i + 1);
+            SetRect(&pr, PX(px0 + 2), PY(346), PX(px0 + 26), PY(372));
+            ui_comic_text(dc, f->art, UI_YELLOW, &pr, t, DT_LEFT, ui_px(f, 2));
+            board_text(dc, f->key, UI_WHITE, PX(px0 - 8), PY(536), PX(px0 + pw + 8), PY(554), p->row[i][1][0] ? p->row[i][1] : mvc2_char_name(id), DT_CENTER);
+            board_text(dc, f->fine, UI_TEXT, PX(px0 - 8), PY(554), PX(px0 + pw + 8), PY(570), p->row[i][2], DT_CENTER);
+            board_text(dc, f->fine, UI_DIM, PX(px0 - 8), PY(570), PX(px0 + pw + 8), PY(586), p->row[i][3], DT_CENTER);
+        }
+    } else if (p->kind == 't') {   /* up to three lineups */
+        for (i = 0; i < p->nrow && i < 3; i++) {
+            int y = 346 + i * 82;
+            char names[120];
+            snprintf(t, sizeof t, "%d", i + 1);
+            SetRect(&r, PX(x0), PY(y), PX(x0 + 26), PY(y + 76));
+            ui_comic_text(dc, f->art, i == 0 ? UI_YELLOW : UI_WHITE, &r, t, DT_LEFT, ui_px(f, 2));
+            board_lineup(dc, f, p->row[i][0], PX(x0 + 30), PY(y), ui_px(f, 40), ui_px(f, 76), ui_px(f, 4), 0, i == 0 ? UI_YELLOW : UI_BOX_EDGE);
+            board_char_list(p->row[i][0], names, sizeof names);
+            board_text(dc, f->head, UI_WHITE, PX(x0 + 172), PY(y + 8), PX(x1), PY(y + 30), names, DT_LEFT);
+            board_text(dc, f->body, UI_TEXT, PX(x0 + 172), PY(y + 32), PX(x1), PY(y + 52), p->row[i][1], DT_LEFT);
+            board_text(dc, f->body, UI_DIM, PX(x0 + 172), PY(y + 52), PX(x1), PY(y + 72), p->row[i][2], DT_LEFT);
+        }
+    } else if (p->kind == 'm') {   /* one player and their three */
+        int you_ = you && !strcmp(p->sub, you);
+        SetRect(&r, PX(x0), PY(342), PX(x1), PY(380));
+        ui_comic_text(dc, f->art, you_ ? UI_YELLOW : UI_WHITE, &r, p->sub, DT_CENTER, ui_px(f, 2));
+        board_text(dc, f->key, UI_TEXT, PX(x0), PY(380), PX(x1), PY(398), p->sub2, DT_CENTER);
+        for (i = 0; i < p->nrow && i < 3; i++) {
+            int pw = 96, pg = 26, sx = x0 + (x1 - x0 - (3 * pw + 2 * pg)) / 2 + i * (pw + pg), id = (int)strtol(p->row[i][0], NULL, 16);
+            RECT pr;
+            SetRect(&pr, PX(sx), PY(404), PX(sx + pw), PY(404 + 132));
+            if (mvc2_art_portrait(dc, id, &pr, 0)) {
+                HPEN pen = CreatePen(PS_SOLID, px, i == 0 ? UI_YELLOW : UI_BOX_EDGE);
+                HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                Rectangle(dc, pr.left - 1, pr.top - 1, pr.right + 1, pr.bottom + 1);
+                SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen);
+            }
+            board_text(dc, f->key, UI_WHITE, PX(sx - 10), PY(540), PX(sx + pw + 10), PY(558), mvc2_char_name(id), DT_CENTER);
+            board_text(dc, f->fine, UI_TEXT, PX(sx - 10), PY(558), PX(sx + pw + 10), PY(574), p->row[i][1], DT_CENTER);
+            board_text(dc, f->fine, UI_DIM, PX(sx - 10), PY(574), PX(sx + pw + 10), PY(590), p->row[i][2], DT_CENTER);
+        }
+    } else {   /* a table: the first column wide, three narrow ones */
+        int cx[5] = { x0 + 8, x0 + 176, x0 + 240, x0 + 310, x1 - 4 }, y = 344, c, ncol = 4;
+        if (!p->hdr[2][0] && !p->hdr[3][0]) { ncol = 2; cx[1] = x0 + 176; cx[2] = x1 - 4; }   /* a label and a wide value */
+        if (p->hdr[0][0])
+            for (c = 0; c < ncol; c++)
+                board_text(dc, f->fine, UI_DIM, PX(cx[c]), PY(y), PX(cx[c + 1] - 6), PY(y + 18), p->hdr[c], c ? DT_RIGHT : DT_LEFT);
+        y += 22;
+        for (i = 0; i < p->nrow && i < 8; i++, y += 27) {
+            int mine = you && you[0] && strstr(p->row[i][0], you) != NULL;
+            if (i % 2 == 0 || mine) {
+                SetRect(&r, PX(x0), PY(y), PX(x1), PY(y + 25));
+                ui_round(dc, &r, ui_px(f, 5), mine ? UI_BOX_HOT : RGB(10, 14, 40), mine ? UI_YELLOW : RGB(10, 14, 40), mine ? px : 0);
+            }
+            for (c = 0; c < ncol; c++) {
+                const char *cell = p->row[i][c];
+                char nm[120];
+                if (cell[0] == '#') { board_char_list(cell + 1, nm, sizeof nm); cell = nm; }
+                board_text(dc, c == 0 ? (i == 0 ? f->head : f->body) : f->body, c == 0 ? (mine ? UI_YELLOW : UI_WHITE) : UI_TEXT,
+                           PX(cx[c]), PY(y), PX(cx[c + 1] - 6), PY(y + 25), cell, c ? DT_RIGHT : DT_LEFT);
+            }
+        }
+    }
+#undef PX
+#undef PY
+}
+
+/* The right column's panel: the latest results (-1) or one of the server's, a different one at random every 10 s. */
+#define PANEL_MS 10000
+static int board_panel_pick(const Board *b, DWORD now)
+{
+    /* the featured panel (the room's wins and losses) every other time; between, a shuffled deck of the rest (and
+     * the results, -1): each shows once before any comes again; a panel with nothing in it, or portraits without the
+     * game's files, is passed over */
+    static int deck[24], nd, pos, cur = -2;
+    static DWORD t;
+    int n = b->npan + 1, i, tries, feat = -2;
+    if (cur != -2 && cur < b->npan && t && now - t < PANEL_MS) return cur;
+    t = now;
+    for (i = 0; i < b->npan; i++) if (b->pan[i].featured && b->pan[i].nrow) { feat = i; break; }
+    if (feat >= 0 && cur != feat) return cur = feat;
+    for (tries = 0; tries < 2 * n + 2; tries++) {
+        int pick;
+        if (pos >= nd || nd != n) {
+            int last = nd ? deck[nd - 1] : -2;
+            static int seeded;
+            if (!seeded) { srand((unsigned)GetTickCount()); seeded = 1; }
+            for (i = 0; i < n; i++) deck[i] = i - 1;
+            for (i = n - 1; i > 0; i--) { int j = rand() % (i + 1), x = deck[i]; deck[i] = deck[j]; deck[j] = x; }
+            if (n > 1 && deck[0] == last) { int x = deck[0]; deck[0] = deck[n - 1]; deck[n - 1] = x; }
+            nd = n; pos = 0;
+        }
+        pick = deck[pos++];
+        if ((pick == cur && n > 1) || pick == feat) continue;
+        if (pick >= 0 && (b->pan[pick].nrow == 0 || (b->pan[pick].kind != 'T' && !mvc2_art_ready()))) continue;
+        return cur = pick;
+    }
+    return cur = -1;
+}
+
+static void draw_board(HDC dc, const RECT *area)
+{
+    Board b;
+    RoomView *v = (RoomView *)malloc(sizeof(RoomView));
+    UiFonts *f = &s_bf;
+    RECT band, r;
+    float sc;
+    int dw, dh, dx, dy, px, i, x0, x1, y, mid, you_play = 0;
+    char t[200], caption[120];
+    DWORD now = GetTickCount();
+    if (!v) return;
+    EnterCriticalSection(&s_view_cs);
+    b = s_board;
+    *v = s_view;
+    LeaveCriticalSection(&s_view_cs);
+
+    sc = (float)(area->right - area->left) / BOARD_W;
+    if ((float)(area->bottom - area->top) / BOARD_H < sc) sc = (float)(area->bottom - area->top) / BOARD_H;
+    if (sc != s_bf_scale) {
+        if (s_bf_scale > 0) { ui_fonts_free(&s_bf); ui_fonts_free(&s_bf2); }
+        ui_fonts_make(&s_bf, sc); ui_fonts_make(&s_bf2, sc * 2.0f);
+        s_bf_scale = sc;
+    }
+    px = ui_px(f, 1) ? ui_px(f, 1) : 1;
+    ui_background(dc, area);
+    dw = ui_px(f, BOARD_W); dh = ui_px(f, BOARD_H);
+    dx = area->left + (area->right - area->left - dw) / 2; dy = area->top + (area->bottom - area->top - dh) / 2;
+#define X(v_) (dx + ui_px(f, (v_)))
+#define Y(v_) (dy + ui_px(f, (v_)))
+
+    if (s_win.have && now - s_win.t < WIN_DELAY + WIN_SHOW) {
+        draw_winner(dc, f, &b, v, dx, dy, now);
+        free(v);
+        s_board_drawn_t = now;
+        return;
+    }
+
+    /* the header: the room's name */
+    SetRect(&band, X(26), Y(12), X(874), Y(86));
+    ui_header(dc, f, &band, "MvC2 RECOMP  -  LOBBY", v->room[0] ? v->room : "THE ROOM", NULL, 0, 0, -1, NULL);
+
+    /* what is loading */
+    if (s_closing) snprintf(caption, sizeof caption, "LEAVING THE ROOM");
+    else if ((s_fallback[0] && s_fallback_play) || (v->match_id && v->you && (v->match_p[0] == v->you || v->match_p[1] == v->you))) { snprintf(caption, sizeof caption, "GET READY: YOUR MATCH IS LOADING"); you_play = 1; }
+    else if (s_fallback[0] || v->match_id) snprintf(caption, sizeof caption, "LOADING THE MATCH TO WATCH");
+    else snprintf(caption, sizeof caption, "LOADING");
+    board_text(dc, f->head, you_play ? UI_YELLOW : UI_WHITE, X(28), Y(92), X(600), Y(114), caption, DT_LEFT);
+    if (b.have) {
+        snprintf(t, sizeof t, "%d matches played  -  %d players ranked  -  %d here", b.matches, b.players, v->people_total ? v->people_total : v->npeople);
+        board_text(dc, f->fine, UI_DIM, X(400), Y(92), X(872), Y(114), t, DT_RIGHT);
+    }
+
+    /* the match: both players' records, head to head between them */
+    SetRect(&r, X(26), Y(120), X(874), Y(148));
+    ui_section(dc, f, &r, b.have && b.ncard == 2 ? "UP NEXT" : "THE ROOM");
+    SetRect(&r, X(26), Y(154), X(874), Y(300));
+    ui_round(dc, &r, ui_px(f, 10), UI_BOX, UI_BOX_EDGE, px);
+    if (b.have && b.ncard == 2) {
+        {   /* each player's most played three, at the card's outer edges */
+            int l0 = board_lineup(dc, f, b.card[0].chars, X(36), Y(160), ui_px(f, 34), ui_px(f, 134), ui_px(f, 4), 0, UI_BOX_EDGE);
+            int l1 = board_lineup(dc, f, b.card[1].chars, X(864) - 3 * ui_px(f, 38) + ui_px(f, 4), Y(160), ui_px(f, 34), ui_px(f, 134),
+                                  ui_px(f, 4), 0, UI_BOX_EDGE);
+            board_fighter(dc, f, &b.card[0], l0 ? X(156) : X(40), X(370), Y(162), !strcmp(b.card[0].name, v->you_name));
+            board_fighter(dc, f, &b.card[1], X(530), l1 ? X(744) : X(860), Y(162), !strcmp(b.card[1].name, v->you_name));
+        }
+        SetRect(&r, X(370), Y(170), X(530), Y(232));
+        ui_comic_text(dc, f->title, UI_YELLOW, &r, "VS", DT_CENTER, ui_px(f, 3));
+        if (b.match) { snprintf(t, sizeof t, "MATCH %u", b.match); board_text(dc, f->fine, UI_DIM, X(370), Y(236), X(530), Y(254), t, DT_CENTER); }
+        if (b.have_h2h && (b.h2h[0] || b.h2h[1])) {
+            board_text(dc, f->fine, UI_DIM, X(370), Y(256), X(530), Y(272), "HEAD TO HEAD", DT_CENTER);
+            snprintf(t, sizeof t, "%d  -  %d", b.h2h[0], b.h2h[1]);
+            board_text(dc, f->head, UI_WHITE, X(370), Y(272), X(530), Y(294), t, DT_CENTER);
+        } else board_text(dc, f->fine, UI_DIM, X(370), Y(262), X(530), Y(282), "First meeting", DT_CENTER);
+    } else {
+        const char *p1 = v->match_id ? mvc2_room_name_of(v->match_p[0]) : NULL, *p2 = v->match_id ? mvc2_room_name_of(v->match_p[1]) : NULL;
+        if (p1 && p2) {
+            SetRect(&r, X(40), Y(190), X(370), Y(250)); ui_comic_text(dc, f->art, UI_WHITE, &r, p1, DT_CENTER, ui_px(f, 2));
+            SetRect(&r, X(370), Y(185), X(530), Y(255)); ui_comic_text(dc, f->title, UI_YELLOW, &r, "VS", DT_CENTER, ui_px(f, 3));
+            SetRect(&r, X(530), Y(190), X(860), Y(250)); ui_comic_text(dc, f->art, UI_WHITE, &r, p2, DT_CENTER, ui_px(f, 2));
+        } else {
+            snprintf(t, sizeof t, "%d here  -  %d in line", v->people_total ? v->people_total : v->npeople, v->nline);
+            board_text(dc, f->body, UI_TEXT, X(40), Y(190), X(860), Y(220), v->connected ? t : "Connecting to the room", DT_CENTER);
+            board_text(dc, f->fine, UI_DIM, X(40), Y(226), X(860), Y(250),
+                       v->connected ? "Press Ready on the panel to get in line for a match" : "", DT_CENTER);
+        }
+    }
+
+    /* the standings */
+    mid = 446;
+    SetRect(&r, X(26), Y(310), X(mid - 12), Y(338));
+    ui_section(dc, f, &r, "LEADERBOARD");
+    y = 344;
+    board_text(dc, f->fine, UI_DIM, X(34), Y(y), X(64), Y(y + 18), "#", DT_LEFT);
+    board_text(dc, f->fine, UI_DIM, X(64), Y(y), X(260), Y(y + 18), "PLAYER", DT_LEFT);
+    board_text(dc, f->fine, UI_DIM, X(260), Y(y), X(318), Y(y + 18), "RATING", DT_RIGHT);
+    board_text(dc, f->fine, UI_DIM, X(318), Y(y), X(380), Y(y + 18), "W - L", DT_RIGHT);
+    board_text(dc, f->fine, UI_DIM, X(380), Y(y), X(mid - 18), Y(y + 18), "WIN", DT_RIGHT);
+    y += 20;
+    if (!b.have || !b.ntop)
+        board_text(dc, f->body, UI_DIM, X(34), Y(y), X(mid - 18), Y(y + 24), b.have ? "No matches yet: be the first" : "No stats from this server", DT_LEFT);
+    {   /* more than fit: they scroll up, round and round */
+        int span = b.ntop * 22 + 22, off = b.ntop > 10 ? (int)((now / 45) % (DWORD)span) : 0, pass;
+        RECT clip;
+        SetRect(&clip, X(26), Y(y), X(mid - 10), Y(y + 10 * 22));
+        IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        for (pass = 0; pass < (b.ntop > 10 ? 2 : 1); pass++)
+    for (i = 0, y = 364 - off + pass * span; i < b.ntop; i++, y += 22) {
+        const BoardP *p = &b.top[i];
+        if (y + 22 < 364 || y > 364 + 220) continue;
+        int you = !strcmp(p->name, v->you_name);
+        COLORREF c = you ? UI_YELLOW : i == 0 ? UI_WHITE : UI_TEXT;
+        if (you || i % 2 == 0) {
+            SetRect(&r, X(28), Y(y), X(mid - 14), Y(y + 21));
+            ui_round(dc, &r, ui_px(f, 5), you ? UI_BOX_HOT : RGB(10, 14, 40), you ? UI_YELLOW : RGB(10, 14, 40), you ? px : 0);
+        }
+        snprintf(t, sizeof t, "%d", p->rank);
+        board_text(dc, f->key, i < 3 ? UI_YELLOW : UI_DIM, X(34), Y(y), X(64), Y(y + 21), t, DT_LEFT);
+        board_text(dc, i == 0 ? f->head : f->body, c, X(64), Y(y), X(258), Y(y + 21), p->name, DT_LEFT);
+        snprintf(t, sizeof t, p->prov ? "%d?" : "%d", p->rating);
+        board_text(dc, f->body, p->prov ? UI_DIM : c, X(260), Y(y), X(318), Y(y + 21), t, DT_RIGHT);
+        snprintf(t, sizeof t, "%d-%d", p->w, p->l);
+        board_text(dc, f->body, c, X(318), Y(y), X(380), Y(y + 21), t, DT_RIGHT);
+        snprintf(t, sizeof t, "%d%%", p->w + p->l ? (100 * p->w + (p->w + p->l) / 2) / (p->w + p->l) : 0);
+        board_text(dc, f->body, c, X(380), Y(y), X(mid - 18), Y(y + 21), t, DT_RIGHT);
+    }
+        SelectClipRgn(dc, NULL);
+    }
+
+    /* the latest results, or one of the stat panels: a different one at random every 10 s */
+    x0 = mid + 12; x1 = 874;
+    {
+        int pi = board_panel_pick(&b, now);
+        if (pi >= 0) draw_panel(dc, f, &b, pi, dx, dy, x0, x1, v->you_name);
+        else {
+    SetRect(&r, X(x0), Y(310), X(x1), Y(338));
+    ui_section(dc, f, &r, "LATEST RESULTS");
+    y = 344;
+    if (!b.have || !b.nrec) board_text(dc, f->body, UI_DIM, X(x0 + 8), Y(y), X(x1), Y(y + 24), "No results yet", DT_LEFT);
+    {
+        int span = b.nrec * 35 + 20, off = b.nrec > 7 ? (int)((now / 60) % (DWORD)span) : 0, pass;
+        IntersectClipRect(dc, X(x0), Y(344), X(x1 + 2), Y(344 + 7 * 35));
+        for (pass = 0; pass < (b.nrec > 7 ? 2 : 1); pass++)
+    for (i = 0, y = 344 - off + pass * span; i < b.nrec; i++, y += 35) {
+        const BoardR *rr = &b.rec[i];
+        if (y + 35 < 344 || y > 344 + 245) continue;
+        int w = rr->winner == 2 ? 1 : 0, wx;
+        char ago[32], cl[2][120];
+        HFONT ob;
+        SIZE sz;
+        long long secs = b.now + (long long)((now - b.got_t) / 1000) - rr->time;
+        board_ago(secs < 0 ? 0 : secs, ago, sizeof ago);
+        /* "Winner beat Loser": the winner in white, a red slash before it */
+        SetRect(&r, X(x0), Y(y + 3), X(x0 + 4), Y(y + 17));
+        ui_round(dc, &r, 0, UI_RED, UI_RED, 0);
+        ob = (HFONT)SelectObject(dc, f->head);
+        GetTextExtentPoint32A(dc, rr->name[w], (int)strlen(rr->name[w]), &sz);
+        SelectObject(dc, ob);
+        wx = X(x0 + 12) + sz.cx;
+        if (wx > X(x0 + 200)) wx = X(x0 + 200);
+        board_text(dc, f->head, UI_WHITE, X(x0 + 12), Y(y), wx, Y(y + 20), rr->name[w], DT_LEFT);
+        board_text(dc, f->body, UI_DIM, wx + ui_px(f, 6), Y(y), wx + ui_px(f, 44), Y(y + 20), "beat", DT_LEFT);
+        board_text(dc, f->body, UI_TEXT, wx + ui_px(f, 44), Y(y), X(x1 - 80), Y(y + 20), rr->name[!w], DT_LEFT);
+        board_text(dc, f->fine, UI_DIM, X(x1 - 80), Y(y), X(x1 - 4), Y(y + 20), ago, DT_RIGHT);
+        board_char_list(rr->chars[w], cl[0], sizeof cl[0]);
+        board_char_list(rr->chars[!w], cl[1], sizeof cl[1]);
+        if (strcmp(rr->result, "ok")) snprintf(t, sizeof t, "%s left the match", rr->name[!w]);
+        else if (cl[0][0] && cl[1][0]) snprintf(t, sizeof t, "%s  vs  %s  -  %d:%02d", cl[0], cl[1], rr->length / 60, rr->length % 60);
+        else snprintf(t, sizeof t, "%d:%02d", rr->length / 60, rr->length % 60);
+        board_text(dc, f->fine, UI_DIM, X(x0 + 12), Y(y + 18), X(x1 - 4), Y(y + 33), t, DT_LEFT);
+    }
+        SelectClipRgn(dc, NULL);
+    }
+        }
+    }
+
+    /* the bar: a red piece sweeping along a dark track */
+    SetRect(&r, X(26), Y(606), X(874), Y(628));
+    ui_round(dc, &r, ui_px(f, 11), UI_BOX, UI_BOX_EDGE, px);
+    {
+        int tw = r.right - r.left, seg = tw / 5, pos = (int)((now / 3) % (DWORD)(tw + seg)) - seg;
+        RECT s2;
+        HRGN clip = CreateRoundRectRgn(r.left + 1, r.top + 1, r.right, r.bottom, ui_px(f, 11), ui_px(f, 11));
+        SelectClipRgn(dc, clip);
+        SetRect(&s2, r.left + pos, r.top, r.left + pos + seg, r.bottom);
+        ui_round(dc, &s2, ui_px(f, 11), UI_RED, UI_RED_HOT, px);
+        SelectClipRgn(dc, NULL);
+        DeleteObject(clip);
+    }
+    {
+        static const char *const dots[] = { "", ".", "..", "..." };
+        /* catching up: a spectator that joined mid-match, more frames behind than a game that is current (the 400 of
+         * the ready check); a game that is current (a player's, or a spectator's from the match's start) loads */
+        if (!s_closing && s_catch_have && now - s_catch_t < 3000 && s_catch_have > s_catch_f + 400)
+            snprintf(t, sizeof t, "Catching up with the match: %u%%%s", (unsigned)((uint64_t)s_catch_f * 100 / s_catch_have),
+                     dots[(now / 400) % 4]);
+        else snprintf(t, sizeof t, "%s%s", s_closing ? "Leaving the room" : "Loading Next Match-Up", dots[(now / 400) % 4]);
+        board_text(dc, f->key, UI_WHITE, r.left, r.top, r.right, r.bottom, t, DT_CENTER);
+    }
+#undef X
+#undef Y
+    free(v);
+    s_board_drawn_t = now;
 }
 
 static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -1319,17 +2428,16 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         extern int mvc2_panel_width_now(void);
         GetClientRect(h, &c);
         c.right -= mvc2_panel_width_now();
-        FillRect(dc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        if (!s_game_wnd) {                                    /* between two games */
-            int px = c.bottom / 24 < 14 ? 14 : c.bottom / 24;
-            HFONT f = CreateFontA(-px, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-            HGDIOBJ old = SelectObject(dc, f);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(200, 200, 190));
-            DrawTextA(dc, s_closing ? "Leaving the room..." : "Loading...", -1, &c, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(dc, old);
-            DeleteObject(f);
-        }
+        if (board_up() && c.right > 0 && c.bottom > 0) {   /* between two games: the board, drawn off screen */
+            HDC mdc = CreateCompatibleDC(dc);
+            HBITMAP bm = CreateCompatibleBitmap(dc, c.right, c.bottom);
+            HGDIOBJ ob = SelectObject(mdc, bm);
+            draw_board(mdc, &c);
+            BitBlt(dc, 0, 0, c.right, c.bottom, mdc, 0, 0, SRCCOPY);
+            SelectObject(mdc, ob);
+            DeleteObject(bm);
+            DeleteDC(mdc);
+        } else FillRect(dc, &c, (HBRUSH)GetStockObject(BLACK_BRUSH));
         EndPaint(h, &ps);
         return 0;
     }

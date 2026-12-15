@@ -56,10 +56,12 @@ enum {
 #define MVC2_IN_TAUNT   0x4000u   /* Back */
 #define MVC2_IN_START   0x8000u
 
-#define MVC2_GAME_MODE   0x005E9184u   /* u32: 7 while an Arcade match is on, 128 a Versus match */
+/* u32: the music track the game asked for: 0 menus and character select, 15 and 91 title, 42 loading, then the
+ * stage's own track (0x311168 + stage * 12; 128 on stage 4, 64 on 5 and 14, 7 on 1 and 10). Not the game's mode: a
+ * fight is MVC2_FIGHT_ON. */
+#define MVC2_GAME_MODE   0x005E9184u
+#define MVC2_FIGHT_ON    0x005FA260u   /* u8: 1 from a fight's start (intro included) to its end, on every stage */
 #define MVC2_TIMER       0x005F8F00u   /* u8: the round timer as shown (99 down; one step every 96 frames) */
-#define MVC2_MODE_MATCH  7u
-#define MVC2_MODE_VERSUS 128u
 
 typedef struct {
     int point, character, side, facing, state, prev_state, stun, health, red;
@@ -67,7 +69,7 @@ typedef struct {
     uint32_t anim, action;
 } Mvc2Fighter;
 
-int mvc2_match_on(void);
+int mvc2_match_on(void);   /* a fight is on (Arcade or Versus) */
 /* Reads a fighter (slot 0-5) from guest memory. Returns 0 when no match is on. */
 int mvc2_fighter_read(int slot, Mvc2Fighter *out);
 const char *mvc2_char_name(int id);

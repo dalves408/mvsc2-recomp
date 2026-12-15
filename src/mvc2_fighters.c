@@ -61,8 +61,7 @@ const char *mvc2_state_name(int st)
 
 int mvc2_match_on(void)
 {
-    uint32_t m = *(const uint32_t *)GP(MVC2_GAME_MODE);
-    return m == MVC2_MODE_MATCH || m == MVC2_MODE_VERSUS;
+    return *(const volatile uint8_t *)GP(MVC2_FIGHT_ON) != 0;
 }
 
 int mvc2_fighter_read(int slot, Mvc2Fighter *o)

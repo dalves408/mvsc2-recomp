@@ -8,6 +8,12 @@
  *
  *   mvc2_lobby [--data <folder>] [--port <n>]
  *   mvc2_lobby --install-service [--data <folder>] [--port <n>]     (Windows, as administrator; --uninstall-service)
+ *   mvc2_lobby -cli | console [command]                              (Linux: no tray icon | the running server's console)
+ *
+ * Windows also builds mvc2_server.exe (an icon in the notification area: lobby_tray.c) and mvc2_server_cli.exe (this,
+ * for a terminal or the service), shipped beside the game. On a Linux desktop the server has a tray icon, and every
+ * Linux server takes console commands through console.sock in its data folder (lobby_tray_linux.c);
+ * packaging/appimage builds the AppImage.
  *
  * As a Windows service ("MvC2Lobby", runs as Local Service, starts with Windows) the data folder is by default
  * %ProgramData%\MvC2 Lobby and the log goes to lobby.log in it. On Linux, packaging/mvc2-lobby.service runs it under
@@ -24,7 +30,11 @@
  *
  * Protocol (TCP, one port): each message is a u32 little-endian length (of what follows), a type byte, a payload.
  * Control payloads are "key=value" lines (UTF-8); 'I' (inputs) is binary. Client to server:
- *   'H' hello      proto=1, build=<exe hash, hex>, id=<install ID, hex>, name=<name>, port=<netplay UDP port>
+ *   'H' hello      proto=1, build=<exe hash, hex>, id=<install ID, hex>, name=<name>, port=<netplay UDP port>,
+ *                  buttons=<Button Config> and buttons_t=<when it changed, unix time> (or buttons=- for a bot: the game's
+ *                  defaults always). A Button Config is 9 hex digits: what X, Y, A, B, White, Black, L and R do (0-11, the
+ *                  game's menu order) and COMMAND (0-1); see the game's mvc2_buttons.c
+ *   'T' buttons    buttons=, buttons_t=: the player changed theirs
  *   'R' ready      (get in line)           'U' unready (leave the line; a waiting winner gives up the spot)
  *   'C' chat       the text                'P' pong (echoes the server's ping payload)
  *   'S' status     match=<id>, state=running (the player's game is in the match), ping=<ms to the other player>
@@ -32,17 +42,23 @@
  *   'I' inputs     (the host only) u32 match, u32 first frame, u16 frame count, u16 bytes a frame, the frames
  * Server to client:
  *   'W' welcome    proto, you=<your number>, room, max, build     'E' refused: the reason (then closed)
+ *   'T' buttons    buttons=, buttons_t=: the server has a newer Button Config for this name (set on another PC); it is
+ *                  the player's from now on. The server keeps the newest per name in buttons.txt
  *   'K' kicked     the reason (then closed)                       'P' ping: 8 bytes, to echo
  *   'L' room       room, max, paused, streakcap, select, match=<id> <p1> <p2> <state> (or 0), people=<count>, line=<numbers>,
  *                  p=<number>\t<name>\t<ping>\t<streak>\t<flags> per person (flags: P playing, W waiting winner, M muted)
  *   'C' chat       id=<message id>, from=<number, 0 = server>, name, text
  *   'G' go         (to the two players) match, side=1|2, role=host|join, peer=<host address:port> (join),
  *                  port=<UDP port to host on>, select=<character select seconds>, unlock=0|1, auto=0|1 (walk the
- *                  menus to Versus' character select), p1, p2 (names)
- *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers): a match starts; its inputs follow
+ *                  menus to Versus' character select), p1, p2 (names), stage=<0-16> (the stages setting), b1, b2 (the Button Configs of the
+ *                  players in seats 1 and 2, fixed when the match starts; the defaults for one without)
+ *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers), unlock, stage, b1, b2: a match starts; its inputs
+ *                  follow
  *   'I' inputs     as sent by the host
- *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2
+ *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2, then for ok how=ko|time, life1, life2
+ *                  (each team's life left, % of a full team)
  *   'D' delete     id=<chat message id>: a moderator removed that message
+ *   'O' closing    the server is stopping (a restart, an update): the game connects again until it is back
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdint.h>
@@ -59,10 +75,13 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600          /* WSAPoll, inet_ntop */
 #endif
+#ifndef WIN32_LEAN_AND_MEAN                 /* the game's build sets it when it builds this beside the game */
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <direct.h>
 typedef SOCKET sock_t;
 #define SOCK_BAD INVALID_SOCKET
@@ -84,6 +103,8 @@ typedef SOCKET sock_t;
 #include <signal.h>
 #include <pthread.h>
 #include <sys/resource.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 typedef int sock_t;
 #define SOCK_BAD (-1)
 #define sock_close close
@@ -106,6 +127,7 @@ typedef int sock_t;
 #define CHAT_KEEP      100           /* chat lines sent to someone joining */
 #define CHAT_LEN       300
 #define NAME_LEN       24
+#define BUTTONS_DEFAULT "012367450"  /* the game's Button Config defaults (the hello's buttons=) */
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* small helpers */
@@ -230,13 +252,20 @@ typedef struct {
     uint32_t match_seq;
     int test_unlimited;   /* test only: no room size limit (the load test) */
     int web_port;         /* the web UI */
-    char web_access[32];  /* where the web UI may be reached from: local, lan, tailscale, lan+tailscale */
+    char web_access[32];  /* where the web UI may be reached from: local, lan, vpn, lan+vpn ("tailscale" is "vpn") */
     int mod_ban_mins;     /* the longest ban a moderator can give */
     int unlock_all;       /* matches run with everything unlocked (characters, stages) */
     int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
     int resume_secs;      /* a dropped game (restarting for a match, or a network hiccup) keeps its place this long */
+    char stages[64];      /* the stages matches are played on: empty, any stage at random; one stage number (0-16),
+                           * always that one; several ("1,4,7"), one of them at random each match */
 } Settings;
 static Settings S;
+/* The game's stage numbers (mvc2_bot.c, mvc2_stage_set): 0-16. Its own stage menu has 0-7 and 11 without unlocks;
+ * unlocking adds 9, 10 and 12-16, and 8 comes with a game option. Each one plays (the web UI names them). */
+#define NSTAGES 17
+#define STAGES_ALL  ((1 << NSTAGES) - 1)
+#define STAGES_BASE 0x08FF
 
 static void path_of(char *out, size_t n, const char *name) { snprintf(out, n, "%s/%s", g_data, name); }
 
@@ -271,8 +300,11 @@ static void settings_save(void)
             S.name, S.port, S.max_players, S.streak_cap, S.select_secs, S.start_secs, S.match_mins);
     fprintf(f, "motd=%s\nbuild=%s\nhistory=%s\npaused=%d\nmatch_seq=%u\n", S.motd, S.build, S.history, S.paused, S.match_seq);
     fprintf(f, "# the web UI: its port (a change applies at the next start), where it may be reached from (local, lan,\n"
-               "# tailscale or lan+tailscale; this PC always), the longest ban a moderator can give (minutes)\n");
+               "# vpn or lan+vpn; this PC always; vpn: Tailscale, NetBird, Hamachi, Radmin; ZeroTier and SoftEther are lan),\n"
+               "# the longest ban a moderator can give (minutes)\n");
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
+    fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
+    fprintf(f, "stages=%s\n", S.stages);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -306,13 +338,32 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "test_unlimited")) S.test_unlimited = atoi(v) != 0;
     else if (!strcmp(k, "web_port")) S.web_port = clampi(atoi(v), 1, 65535);
     else if (!strcmp(k, "web_access")) {
-        if (strcmp(v, "local") && strcmp(v, "lan") && strcmp(v, "tailscale") && strcmp(v, "lan+tailscale")) return 0;
+        if (strcmp(v, "local") && strcmp(v, "lan") && strcmp(v, "tailscale") && strcmp(v, "lan+tailscale") && strcmp(v, "vpn")
+            && strcmp(v, "lan+vpn")) return 0;
         snprintf(S.web_access, sizeof S.web_access, "%s", v);
     }
     else if (!strcmp(k, "mod_ban_mins")) S.mod_ban_mins = clampi(atoi(v), 10, 10080);
     else if (!strcmp(k, "unlock_all")) S.unlock_all = atoi(v) != 0;
     else if (!strcmp(k, "auto_versus")) S.auto_versus = atoi(v) != 0;
     else if (!strcmp(k, "resume_secs")) S.resume_secs = clampi(atoi(v), 2, 300);
+    else if (!strcmp(k, "stages")) {             /* stage numbers, each once, in order; every stage or none: the default */
+        int mask = 0, i, n = 0;
+        const char *q = v;
+        char out[64] = "";
+        while (*q) {
+            char *e;
+            long st;
+            if (*q == ',' || *q == ' ') { q++; continue; }
+            st = strtol(q, &e, 10);
+            if (e == q || st < 0 || st >= NSTAGES || !(STAGES_ALL >> st & 1)) return 0;
+            mask |= 1 << st;
+            q = e;
+        }
+        if (mask != STAGES_ALL)
+            for (i = 0; i < NSTAGES; i++)
+                if (mask >> i & 1) n += snprintf(out + n, sizeof out - (size_t)n, "%s%d", n ? "," : "", i);
+        snprintf(S.stages, sizeof S.stages, "%s", out);
+    }
     else return 0;
     return 1;
 }
@@ -441,6 +492,8 @@ typedef struct {
     char token[33];          /* lets its game come back after a restart (the hello's resume=) */
     int away;                /* its connection dropped: kept for RESUME_MS (no socket) */
     uint64_t t_away;
+    char buttons[10];        /* its Button Config (9 hex digits); empty: the game's defaults */
+    char bname[NAME_LEN + 1];  /* the name it is kept under: the one asked for (without a clash number) */
 } Client;
 
 static Client g_c[MAX_CONN];
@@ -470,6 +523,8 @@ typedef struct {
     struct sockaddr_in6 udp[2];   /* each player's netplay socket as this server sees it (registered over UDP) */
     int udp_known[2];
     uint64_t relayed[2];      /* bytes relayed from each side */
+    int stage;                /* the stage, 0-16 */
+    char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
 static Match g_m;
 
@@ -620,13 +675,30 @@ static void send_room(void)
 static void client_close(Client *c, int graceful);
 
 static void stats_record_match(int winner_side, const char *result);   /* lobby_stats.c */
+static void board_send(Client *c);                                     /* lobby_stats.c: c NULL = everyone */
+static int g_board_dirty = 1;
 
 /* The match is over: winner_side 0 or 1, or -1 when it does not count. */
+/* The match just over: its host's game still plays the finish (the KO, the win pose, the tally) and sends its inputs;
+ * they go on to the spectators for a while, so they see the finish too (the next match may be on already). */
+static uint32_t g_fin_id;
+static int      g_fin_host;
+static uint64_t g_fin_until;
+
 static void match_end(int winner_side, const char *result)
 {
     char t[256];
     int k;
+    g_fin_id = g_m.id;
+    g_fin_host = g_m.num[0];
+    g_fin_until = now_ms() + 30000;
     snprintf(t, sizeof t, "match=%u\nwinner=%d\nresult=%s\np1=%s\np2=%s", g_m.id, winner_side + 1, result, g_m.name[0], g_m.name[1]);
+    if (!strcmp(result, "ok")) {   /* how it was won (the players' games say the same): ko or time, each team's life % */
+        const char *rp = g_m.report[0] ? g_m.report[0] : g_m.report[1];
+        char how[8], l1[8], l2[8];
+        if (rp && kv_get(rp, "how", how, sizeof how) && kv_get(rp, "life1", l1, sizeof l1) && kv_get(rp, "life2", l2, sizeof l2))
+            snprintf(t + strlen(t), sizeof t - strlen(t), "\nhow=%s\nlife1=%d\nlife2=%d", how, atoi(l1), atoi(l2));
+    }
     send_all('X', t, strlen(t), -1);
     logf_("match %u ends: %s, winner %s", g_m.id, result, winner_side >= 0 ? g_m.name[winner_side] : "none");
     if (g_m.relayed[0] || g_m.relayed[1])
@@ -655,6 +727,33 @@ static void match_end(int winner_side, const char *result)
     buf_free(&g_m.inputs);
     memset(&g_m, 0, sizeof g_m);
     g_dirty = 1;
+    g_board_dirty = 1;
+    board_send(NULL);
+}
+
+/* This match's stage from the stages setting; with none set, any stage the room's games have (every one with unlocks
+ * on, else the game's first nine). The game's own pick is no good here: each match is a newly started game, so it came
+ * out the same every time. */
+static int stage_draw(void)
+{
+    int list[NSTAGES], n = 0, i;
+    const char *q = S.stages;
+    while (*q && n < NSTAGES) {
+        char *e;
+        long st = strtol(q, &e, 10);
+        if (e == q) { q++; continue; }
+        if (st >= 0 && st < NSTAGES) list[n++] = (int)st;
+        q = e;
+    }
+    if (!n)
+        for (i = 0; i < NSTAGES; i++)
+            if ((S.unlock_all ? STAGES_ALL : STAGES_BASE) >> i & 1) list[n++] = i;
+    {
+        static uint64_t r;
+        if (!r) r = now_ms() * 6364136223846793005ull + 1442695040888963407ull;
+        r = r * 6364136223846793005ull + 1442695040888963407ull;
+        return list[(int)((r >> 33) % (uint64_t)n)];
+    }
 }
 
 /* Tells a spectator about the match on ('V'); with catchup, also the match's inputs so far, in chunks of a minute. */
@@ -662,8 +761,8 @@ static void send_view(Client *c, int catchup)
 {
     char t[512];
     uint32_t f = 0;
-    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
-             g_m.num[1], S.unlock_all);
+    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d\nb1=%s\nb2=%s", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
+             g_m.num[1], S.unlock_all, g_m.stage, g_m.buttons[0], g_m.buttons[1]);
     send_text(c, 'V', t);
     while (catchup && f < g_m.frames) {
         uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
@@ -703,22 +802,25 @@ static void match_try_start(void)
         if (!pc[k]) { memset(&g_m, 0, sizeof g_m); return; }   /* left the room; can't happen: leaving takes them out of the line */
         snprintf(g_m.name[k], sizeof g_m.name[k], "%s", pc[k]->name);
         snprintf(g_m.install[k], sizeof g_m.install[k], "%s", pc[k]->install);
+        snprintf(g_m.buttons[k], sizeof g_m.buttons[k], "%s", pc[k]->buttons[0] ? pc[k]->buttons : BUTTONS_DEFAULT);
     }
     g_m.id = ++S.match_seq;
+    g_m.stage = stage_draw();
     settings_save();
     g_m.state = MS_STARTING;
     g_m.t_start = now_ms();
     for (k = 0; k < 2; k++) {
         if (k == 0)
-            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1]);
+            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, g_m.buttons[0], g_m.buttons[1]);
         else
-            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1]);
+            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, g_m.buttons[0], g_m.buttons[1]);
         send_text(pc[k], 'G', t);
     }
     for (k = 0; k < MAX_CONN; k++)
         if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_view(&g_c[k], 0);
     server_say("Match %u: %s vs %s", g_m.id, g_m.name[0], g_m.name[1]);
     g_dirty = 1;
+    board_send(NULL);
 }
 
 /* Someone leaves the room (disconnect, kick, ban): out of the line, and a match they are in is lost. */
@@ -925,7 +1027,130 @@ static void send_welcome(Client *c, int motd)
         send_msg(c, 'C', b.p, b.n);
     }
     buf_free(&b);
+    board_send(c);
     if (g_m.state != MS_NONE && !in_match(c->num)) send_view(c, 1);
+}
+
+/* ---- Button Configs: the newest per name, in buttons.txt ("name<TAB>config<TAB>unix time" per line) ------------------- */
+typedef struct { char name[NAME_LEN + 1]; char b[10]; long long t; } BtnRow;
+static BtnRow *g_btn;
+static int g_nbtn = -1, g_btn_cap;
+
+static int buttons_ok(const char *s)
+{
+    int i;
+    if (!s || strlen(s) != 9) return 0;
+    for (i = 0; i < 9; i++) {
+        int c = tolower((unsigned char)s[i]), v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (v < 0 || v > (i < 8 ? 11 : 1)) return 0;
+    }
+    return 1;
+}
+
+static void buttons_load(void)
+{
+    char path[600], line[200];
+    FILE *f;
+    if (g_nbtn >= 0) return;
+    g_nbtn = 0;
+    path_of(path, sizeof path, "buttons.txt");
+    if (!(f = fopen(path, "r"))) return;
+    while (fgets(line, sizeof line, f)) {
+        char *a = strchr(line, '\t'), *b = a ? strchr(a + 1, '\t') : NULL;
+        BtnRow r;
+        if (!b) continue;
+        *a = 0; *b = 0;
+        memset(&r, 0, sizeof r);
+        snprintf(r.name, sizeof r.name, "%s", line);
+        snprintf(r.b, sizeof r.b, "%s", a + 1);
+        r.t = atoll(b + 1);
+        if (!r.name[0] || !buttons_ok(r.b)) continue;
+        if (g_nbtn == g_btn_cap) {
+            BtnRow *n = (BtnRow *)realloc(g_btn, sizeof *g_btn * (size_t)(g_btn_cap ? g_btn_cap * 2 : 64));
+            if (!n) break;
+            g_btn = n; g_btn_cap = g_btn_cap ? g_btn_cap * 2 : 64;
+        }
+        g_btn[g_nbtn++] = r;
+    }
+    fclose(f);
+}
+
+static int strcasecmp_(const char *a, const char *b)
+{
+    for (; *a && tolower((unsigned char)*a) == tolower((unsigned char)*b); a++, b++) {}
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static BtnRow *buttons_find(const char *name)
+{
+    int i;
+    buttons_load();
+    for (i = 0; i < g_nbtn; i++) if (!strcasecmp_(g_btn[i].name, name)) return &g_btn[i];
+    return NULL;
+}
+
+static void buttons_store(const char *name, const char *b, long long t)
+{
+    BtnRow *r = buttons_find(name);
+    char path[600], tmp[620];
+    FILE *f;
+    int i;
+    if (!r) {
+        if (g_nbtn == g_btn_cap) {
+            BtnRow *n = (BtnRow *)realloc(g_btn, sizeof *g_btn * (size_t)(g_btn_cap ? g_btn_cap * 2 : 64));
+            if (!n) return;
+            g_btn = n; g_btn_cap = g_btn_cap ? g_btn_cap * 2 : 64;
+        }
+        r = &g_btn[g_nbtn++];
+        memset(r, 0, sizeof *r);
+        snprintf(r->name, sizeof r->name, "%s", name);
+    }
+    snprintf(r->b, sizeof r->b, "%s", b);
+    r->t = t;
+    path_of(path, sizeof path, "buttons.txt");
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!(f = fopen(tmp, "w"))) return;
+    for (i = 0; i < g_nbtn; i++) fprintf(f, "%s\t%s\t%lld\n", g_btn[i].name, g_btn[i].b, g_btn[i].t);
+    fclose(f);
+    remove(path);
+    rename(tmp, path);
+}
+
+/* The hello's Button Config (name: the name the player asked for, before a clash number). The newer of the player's and
+ * the server's is the one: a newer one here goes back to the player's game ('T'). */
+static void buttons_hello(Client *c, const char *text, const char *name)
+{
+    char b[16], v[32];
+    long long t = kv_get(text, "buttons_t", v, sizeof v) ? atoll(v) : 0;
+    BtnRow *r;
+    int have = kv_get(text, "buttons", b, sizeof b) != NULL;
+    c->buttons[0] = 0;
+    c->bname[0] = 0;
+    if (have && !strcmp(b, "-")) return;                       /* a bot: the defaults */
+    snprintf(c->bname, sizeof c->bname, "%s", name);
+    have = have && buttons_ok(b);
+    r = buttons_find(name);
+    if (r && (!have || r->t > t)) {
+        char m[64];
+        snprintf(c->buttons, sizeof c->buttons, "%s", r->b);
+        if (!have || strcmp(r->b, b)) {
+            snprintf(m, sizeof m, "buttons=%s\nbuttons_t=%lld", r->b, r->t);
+            send_text(c, 'T', m);
+        }
+    } else if (have) {
+        snprintf(c->buttons, sizeof c->buttons, "%s", b);
+        if (!r || strcmp(r->b, b) || r->t != t) buttons_store(name, b, t);
+    }
+}
+
+/* 'T': the player changed theirs; it is used from their next match. */
+static void on_buttons(Client *c, const char *text)
+{
+    char b[16], v[32];
+    if (!c->bname[0] || !kv_get(text, "buttons", b, sizeof b) || !buttons_ok(b)) return;
+    snprintf(c->buttons, sizeof c->buttons, "%s", b);
+    buttons_store(c->bname, b, kv_get(text, "buttons_t", v, sizeof v) ? atoll(v) : (long long)time(NULL));
+    logf_("%s changed their controls: %s", c->name, b);
 }
 
 static void on_hello(Client *c, const char *text)
@@ -967,6 +1192,7 @@ static void on_hello(Client *c, const char *text)
             memcpy(c->chat_t, o->chat_t, sizeof c->chat_t);
             memset(o, 0, sizeof *o);
             send_welcome(c, 0);
+            buttons_hello(c, text, name);
             logf_("%s is back (%s)", c->name, c->ip);
             g_dirty = 1;
             return;
@@ -996,6 +1222,7 @@ static void on_hello(Client *c, const char *text)
         to_hex(r, sizeof r, c->token);
     }
     send_welcome(c, 1);
+    buttons_hello(c, text, name);
     logf_("%s joined as %d from %s (install %s)", c->name, c->num, c->ip, c->install);
     server_say("%s joined", c->name);
     g_dirty = 1;
@@ -1055,6 +1282,13 @@ static void on_inputs(Client *c, const uint8_t *d, size_t n)
     uint32_t id, first, cnt;
     uint16_t fb;
     int k;
+    if (n >= 12 && g_fin_id && rd32(d) == g_fin_id && c->num == g_fin_host && now_ms() < g_fin_until) {   /* a finish */
+        fb = rd16(d + 10);
+        if (fb && fb <= 64 && n == 12 + (size_t)rd16(d + 8) * fb)
+            for (k = 0; k < MAX_CONN; k++)
+                if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_msg(&g_c[k], 'I', d, n);
+        return;
+    }
     if (g_m.state == MS_NONE || c->num != g_m.num[0] || n < 12) return;     /* the host's, for the match on */
     id = rd32(d); first = rd32(d + 4); cnt = rd16(d + 8); fb = rd16(d + 10);
     if (id != g_m.id || !fb || fb > 64 || n != 12 + (size_t)cnt * fb) return;
@@ -1094,6 +1328,7 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     } else if (type == 'Q') { room_leave(c, "left"); client_close(c, 1); }
     else if (type == 'C') on_chat(c, text);
     else if (type == 'S') on_status(c, text);
+    else if (type == 'T') { if (c->num) on_buttons(c, text); }
     else if (type == 'M') on_result(c, text);
     free(text);
 }
@@ -1117,6 +1352,7 @@ static pthread_mutex_t g_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef _WIN32
 static DWORD WINAPI stdin_thread(LPVOID a)
 #else
+static void lx_poke(void);                  /* lobby_tray_linux.c: wakes the loop */
 static void *stdin_thread(void *a)
 #endif
 {
@@ -1126,6 +1362,9 @@ static void *stdin_thread(void *a)
         CMD_LOCK();
         if ((g_cmd_head + 1) % 16 != g_cmd_tail) { snprintf(g_cmd[g_cmd_head], sizeof g_cmd[0], "%s", line); g_cmd_head = (g_cmd_head + 1) % 16; }
         CMD_UNLOCK();
+#ifndef _WIN32
+        lx_poke();
+#endif
     }
     return 0;
 }
@@ -1241,6 +1480,113 @@ static void addr_text(const struct sockaddr_storage *ss, char *out, size_t n)
         if (!memcmp(a6->sin6_addr.s6_addr, v4map, 12)) inet_ntop(AF_INET, &a6->sin6_addr.s6_addr[12], out, (socklen_t)n);   /* IPv4 */
         else inet_ntop(AF_INET6, &a6->sin6_addr, out, (socklen_t)n);
     } else inet_ntop(AF_INET, &((const struct sockaddr_in *)ss)->sin_addr, out, (socklen_t)n);
+}
+
+/* ---- VPNs --------------------------------------------------------------------------------------------------------
+ * The game port answers on every network this machine has (IPv4 and IPv6), so a player reaches the room through any
+ * VPN the machine is on. Some VPNs have address ranges of their own, which the web UI's "vpn" access trusts, but
+ * only for a connection that came in on this machine's own address there (25/8 and 26/8 are also internet
+ * addresses): Tailscale and NetBird 100.64.0.0/10 (Tailscale's IPv6 fd7a:115c:a1e0::/48), Hamachi 25.0.0.0/8
+ * (IPv6 2620:9b::/96), Radmin VPN 26.0.0.0/8. ZeroTier and SoftEther use private ranges: the "lan" access. At the start
+ * the log names the VPNs found and the address players there use. */
+#ifdef _WIN32
+static int g_service;                /* run by the service manager */
+#endif
+enum { VPN_NONE, VPN_TS_NB, VPN_HAMACHI, VPN_RADMIN };
+static int vpn_range(const char *ip)
+{
+    uint8_t a[16];
+    static const uint8_t ts6[6] = { 0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0 }, ham6[12] = { 0x26, 0x20, 0, 0x9b };
+    if (inet_pton(AF_INET, ip, a) == 1) {
+        if (a[0] == 100 && (a[1] & 0xC0) == 64) return VPN_TS_NB;
+        if (a[0] == 25) return VPN_HAMACHI;
+        if (a[0] == 26) return VPN_RADMIN;
+    } else if (inet_pton(AF_INET6, ip, a) == 1) {
+        if (!memcmp(a, ts6, 6)) return VPN_TS_NB;
+        if (!memcmp(a, ham6, 12)) return VPN_HAMACHI;
+    }
+    return VPN_NONE;
+}
+
+/* Which VPN an adapter is, from its name (and on Windows its description) and address; NULL: none. */
+static const char *vpn_name(const char *name, const char *desc, const char *ip)
+{
+    char t[300];
+    size_t i;
+    int r = vpn_range(ip);
+    snprintf(t, sizeof t, "%s|%s", name ? name : "", desc ? desc : "");
+    for (i = 0; t[i]; i++) t[i] = (char)tolower((unsigned char)t[i]);
+    if (strstr(t, "tailscale")) return "Tailscale";
+    if (strstr(t, "netbird") || !strncmp(t, "wt0", 3)) return "NetBird";
+    if (strstr(t, "zerotier") || !strncmp(t, "zt", 2)) return "ZeroTier";
+    if (strstr(t, "hamachi") || !strncmp(t, "ham", 3) || r == VPN_HAMACHI) return "Hamachi";
+    if (strstr(t, "radmin") || r == VPN_RADMIN) return "Radmin VPN";
+    if (strstr(t, "softether") || strstr(t, "vpn client adapter") || !strncmp(t, "vpn_", 4) || !strncmp(t, "vpn - ", 6))
+        return "SoftEther VPN";
+    if (r == VPN_TS_NB) return "Tailscale or NetBird";
+    return NULL;
+}
+
+static void vpn_report(int port)
+{
+    int found = 0;
+#ifdef _WIN32
+    ULONG sz = 32 * 1024;
+    IP_ADAPTER_ADDRESSES *aa = NULL, *a;
+    int k;
+    for (k = 0; k < 3; k++) {
+        ULONG r;
+        if (!(aa = (IP_ADAPTER_ADDRESSES *)malloc(sz))) return;
+        r = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &sz);
+        if (r == NO_ERROR) break;
+        free(aa); aa = NULL;
+        if (r != ERROR_BUFFER_OVERFLOW) return;
+    }
+    if (!aa) return;
+    for (a = aa; a; a = a->Next) {
+        IP_ADAPTER_UNICAST_ADDRESS *u;
+        char name[128], desc[160];
+        if (a->OperStatus != IfOperStatusUp) continue;
+        WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, name, sizeof name, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, a->Description, -1, desc, sizeof desc, NULL, NULL);
+        for (u = a->FirstUnicastAddress; u; u = u->Next) {
+            struct sockaddr_storage ss;
+            char ip[64];
+            const char *v;
+            memset(&ss, 0, sizeof ss);
+            memcpy(&ss, u->Address.lpSockaddr, (size_t)u->Address.iSockaddrLength);
+            addr_text(&ss, ip, sizeof ip);
+            if (!strncmp(ip, "fe80", 4) || !strncmp(ip, "169.254.", 8)) continue;
+            if (!(v = vpn_name(name, desc, ip))) continue;
+            logf_("%s: players there join at %s%s%s:%d (%s)", v, strchr(ip, ':') ? "[" : "", ip, strchr(ip, ':') ? "]" : "", port, name);
+            found++;
+        }
+    }
+    free(aa);
+    if (found && !g_service)
+        logf_("Windows Firewall: VPN networks are often \"Public\" ones. Let TCP and UDP %d in on public networks too (when "
+              "Windows asks, tick both boxes), or install the service (--install-service), which does it", port);
+#else
+    struct ifaddrs *ifs, *f;
+    if (getifaddrs(&ifs)) return;
+    for (f = ifs; f; f = f->ifa_next) {
+        struct sockaddr_storage ss;
+        char ip[64];
+        const char *v;
+        if (!f->ifa_addr || !(f->ifa_flags & IFF_UP)) continue;
+        if (f->ifa_addr->sa_family != AF_INET && f->ifa_addr->sa_family != AF_INET6) continue;
+        memset(&ss, 0, sizeof ss);
+        memcpy(&ss, f->ifa_addr, f->ifa_addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+        addr_text(&ss, ip, sizeof ip);
+        if (!strncmp(ip, "fe80", 4) || !strncmp(ip, "169.254.", 8)) continue;
+        if (!(v = vpn_name(f->ifa_name, NULL, ip))) continue;
+        logf_("%s: players there join at %s%s%s:%d (%s)", v, strchr(ip, ':') ? "[" : "", ip, strchr(ip, ':') ? "]" : "", port, f->ifa_name);
+        found++;
+    }
+    freeifaddrs(ifs);
+#endif
+    if (!found) logf_("no VPN on this machine (Tailscale, ZeroTier, Hamachi, SoftEther, NetBird, Radmin): players join on the local "
+                      "network, or from the internet with the game port forwarded");
 }
 
 /* ---- UDP, on the game port: helping the two players of a match connect ----------------------------------------------
@@ -1452,13 +1798,31 @@ static void default_data_dir(const char *argv0)
     {
         char exe[MAX_PATH], *sl;
         (void)argv0;
+        char old[MAX_PATH + 32];
         GetModuleFileNameA(NULL, exe, sizeof exe);
         if ((sl = strrchr(exe, '\\')) != NULL) *sl = 0;
-        snprintf(g_data, sizeof g_data, "%s\\data", exe);
+        /* "server" beside the exe: beside the game, its own "data" folder is the game's. A server that already keeps
+         * its settings in "data" (before 1.1.0) goes on using them. */
+        snprintf(old, sizeof old, "%s\\data\\lobby.ini", exe);
+        snprintf(g_data, sizeof g_data, GetFileAttributesA(old) != INVALID_FILE_ATTRIBUTES ? "%s\\data" : "%s\\server", exe);
     }
 #else
     (void)argv0;
-    snprintf(g_data, sizeof g_data, "/var/lib/mvc2-lobby");
+    /* root, or the service's folder open to this user: /var/lib/mvc2-lobby, as before. Anyone else (the tray on a
+     * desktop, the AppImage): ~/.local/share/mvc2-server. */
+    if (geteuid() == 0 || access("/var/lib/mvc2-lobby", W_OK) == 0) snprintf(g_data, sizeof g_data, "/var/lib/mvc2-lobby");
+    else {
+        const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
+        if (x && *x) snprintf(g_data, sizeof g_data, "%s/mvc2-server", x);
+        else if (h && *h) {
+            char share[560];
+            snprintf(share, sizeof share, "%s/.local", h);
+            mkdir(share, 0755);
+            snprintf(share, sizeof share, "%s/.local/share", h);
+            mkdir(share, 0755);
+            snprintf(g_data, sizeof g_data, "%s/.local/share/mvc2-server", h);
+        } else snprintf(g_data, sizeof g_data, "/var/lib/mvc2-lobby");
+    }
 #endif
 }
 
@@ -1466,7 +1830,6 @@ static void default_data_dir(const char *argv0)
 /* ---- Windows service -------------------------------------------------------------------------------------------- */
 #include <aclapi.h>
 #define SVC_NAME "MvC2Lobby"
-static int g_service;
 static SERVICE_STATUS_HANDLE g_svc;
 static SERVICE_STATUS g_svc_st;
 static int g_svc_argc;
@@ -1506,6 +1869,51 @@ static void svc_data_default(char *out, size_t n)
 }
 
 /* --install-service: the data folder (Local Service may change it), then the service, started now and with Windows. */
+/* Runs a command line hidden and waits for it: its exit code, or -1. */
+static int run_hidden(const char *line)
+{
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    char cmd[1600];
+    DWORD code = (DWORD)-1;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    snprintf(cmd, sizeof cmd, "%s", line);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return -1;
+    WaitForSingleObject(pi.hProcess, 20000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return (int)code;
+}
+
+/* Windows Firewall rules for the server, on every kind of network (Hamachi, Radmin and ZeroTier are often "Public"):
+ * the game port, TCP and UDP, from anywhere (players, the search, netplay's help); the rest of the server (the web UI)
+ * only from the local network and the VPN ranges (the web UI checks who it answers itself too). */
+#define FW_RULE "MvC2 lobby server"
+static const char FW_NEAR[] = "LocalSubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,25.0.0.0/8,26.0.0.0/8,"
+                              "fc00::/7,fe80::/10,2620:9b::/96";
+static void fw_remove(void)
+{
+    run_hidden("netsh advfirewall firewall delete rule name=\"" FW_RULE " (game port)\"");
+    run_hidden("netsh advfirewall firewall delete rule name=\"" FW_RULE " (local network and VPNs)\"");
+}
+static int fw_add(const char *exe, int port)
+{
+    char c[1600];
+    int bad = 0;
+    fw_remove();
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_RULE " (game port)\" dir=in action=allow "
+             "program=\"%s\" protocol=TCP localport=%d profile=any", exe, port);
+    bad |= run_hidden(c) != 0;
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_RULE " (game port)\" dir=in action=allow "
+             "program=\"%s\" protocol=UDP localport=%d profile=any", exe, port);
+    bad |= run_hidden(c) != 0;
+    snprintf(c, sizeof c, "netsh advfirewall firewall add rule name=\"" FW_RULE " (local network and VPNs)\" dir=in "
+             "action=allow program=\"%s\" protocol=TCP remoteip=%s profile=any", exe, FW_NEAR);
+    bad |= run_hidden(c) != 0;
+    return !bad;
+}
+
 static int svc_install(const char *data, int port)
 {
     char exe[MAX_PATH], dir[600], cmd[1400];
@@ -1561,9 +1969,13 @@ static int svc_install(const char *data, int port)
         fa.dwResetPeriod = 86400; fa.cActions = 2; fa.lpsaActions = act;
         ChangeServiceConfig2A(h, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
     }
+    if (fw_add(exe, port ? port : 7400))
+        printf("Windows Firewall: the game port (TCP and UDP %d) is open on every network, VPNs included; the web UI only "
+               "to the local network and VPNs\n", port ? port : 7400);
+    else printf("Windows Firewall: could not add the rules: let TCP and UDP %d in yourself\n", port ? port : 7400);
     if (!StartServiceA(h, 0, NULL)) printf("installed, but it did not start (error %lu): see %s\\lobby.log\n", GetLastError(), dir);
     else printf("installed and started. Data and log (lobby.log): %s\n"
-                "The web UI's first password is in lobby.log. Let the game port (TCP) in through the firewall.\n", dir);
+                "The web UI's first password is in lobby.log. Forward only the game port on the router, never the web UI's.\n", dir);
     CloseServiceHandle(h);
     CloseServiceHandle(m);
     return 0;
@@ -1583,15 +1995,25 @@ static int svc_uninstall(void)
     if (ControlService(h, SERVICE_CONTROL_STOP, &st))
         for (k = 0; k < 50 && QueryServiceStatus(h, &st) && st.dwCurrentState != SERVICE_STOPPED; k++) Sleep(200);
     printf(DeleteService(h) ? "removed (the data folder is kept)\n" : "can't remove it (error %lu)\n", GetLastError());
+    fw_remove();
     CloseServiceHandle(h);
     CloseServiceHandle(m);
     return 0;
 }
 
+#ifdef MVC2_TRAY
+static void tray_server_tick(void);
+#include "lobby_tray.c"
+#endif
+
 int main(int argc, char **argv)
 {
     int i, port = 0;
     const char *data = NULL;
+#ifdef MVC2_TRAY
+    if (tray_wants_icon(argc, argv)) return tray_main(argc, argv);
+    tray_console(argc, argv);
+#endif
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[i + 1];
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[i + 1]);
@@ -1611,8 +2033,29 @@ int main(int argc, char **argv)
 }
 #else
 static int server_main(int argc, char **argv);
-int main(int argc, char **argv) { return server_main(argc, argv); }
+#include "lobby_tray_linux.c"
+int main(int argc, char **argv)
+{
+    int rc;
+    if (argc >= 2 && !strcmp(argv[1], "console")) return lx_console_client(argc, argv);
+    rc = server_main(argc, argv);
+    lx_end(rc);
+    return rc;
+}
 #endif
+
+/* The program's name as it was started, for the usage text: mvc2_lobby, mvc2_server_cli. */
+static const char *prog_name(const char *argv0)
+{
+    static char n[64];
+    const char *b = argv0, *p;
+    char *dot;
+    for (p = argv0; *p; p++) if (*p == '/' || *p == '\\') b = p + 1;
+    snprintf(n, sizeof n, "%s", *b ? b : "mvc2_lobby");
+    dot = strrchr(n, '.');
+    if (dot && (!strcmp(dot, ".exe") || !strcmp(dot, ".EXE"))) *dot = 0;
+    return n;
+}
 
 static int server_main(int argc, char **argv)
 {
@@ -1621,7 +2064,10 @@ static int server_main(int argc, char **argv)
 #ifdef _WIN32
     WSADATA wd;
     WSAStartup(MAKEWORD(2, 2), &wd);
-    InitializeCriticalSection(&g_cmd_lock);
+    {   /* once (the tray's thread may run this after its window has queued a command) */
+        static int ready;
+        if (!ready) { InitializeCriticalSection(&g_cmd_lock); ready = 1; }
+    }
     if (!g_service) SetConsoleCtrlHandler(on_ctrl, TRUE);
     else {
         char d[MAX_PATH];
@@ -1644,18 +2090,36 @@ static int server_main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(g_data, sizeof g_data, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port_arg = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--service")) continue;
+        else if (!strcmp(argv[i], "--service") || !strcmp(argv[i], "-cli") || !strcmp(argv[i], "--cli") || !strcmp(argv[i], "/cli")) continue;
         else {
-            printf("usage: mvc2_lobby [--data <folder>] [--port <n>]\n"
+            printf(
+#ifdef MVC2_TRAY
+                   "usage: mvc2_server [--data <folder>] [--port <n>]          (the icon in the notification area)\n"
+                   "       mvc2_server -cli [--data <folder>] [--port <n>]     (in a console window; Ctrl+C stops it)\n"
+                   "       mvc2_server --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
+                   "       mvc2_server --uninstall-service\n"
+#elif !defined(_WIN32)
+                   "usage: %s [--data <folder>] [--port <n>]       (on a desktop, with an icon in the tray)\n"
+                   "       %s -cli [--data <folder>] [--port <n>]  (in this terminal only)\n"
+                   "       %s console [--data <folder>] [command]  (the running server's console)\n"
+#else
+                   "usage: %s [--data <folder>] [--port <n>]\n"
 #ifdef _WIN32
-                   "       mvc2_lobby --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
-                   "       mvc2_lobby --uninstall-service\n"
+                   "       %s --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
+                   "       %s --uninstall-service\n"
+#endif
+#endif
+#if !defined(MVC2_TRAY)
+                   , prog_name(argv[0]), prog_name(argv[0]), prog_name(argv[0])
 #endif
                    );
             return 2;
         }
     }
     make_dir(g_data);
+#ifndef _WIN32
+    if (lx_start(argc, argv)) return 3;              /* one server per data folder */
+#endif
 #ifdef _WIN32
     if (g_service) {                                  /* no console: the log goes to a file */
         char lp[600];
@@ -1675,6 +2139,7 @@ static int server_main(int argc, char **argv)
     logf_("MvC2 lobby \"%s\" on port %d, data in %s, room size %d (type help for commands)", S.name, S.port, g_data, S.max_players);
     web_init();
     stats_init();
+    vpn_report(S.port);
     {
 #ifdef _WIN32
         HANDLE th = CreateThread(NULL, 0, stdin_thread, NULL, 0, NULL);
@@ -1685,8 +2150,11 @@ static int server_main(int argc, char **argv)
 #endif
     }
     while (!g_quit) {
-        struct pollfd pf[MAX_CONN + WEB_MAX + 3];
-        int map[MAX_CONN + WEB_MAX + 3], n = 0, r;
+        struct pollfd pf[MAX_CONN + WEB_MAX + 4];
+        int map[MAX_CONN + WEB_MAX + 4], n = 0, r;
+#ifndef _WIN32
+        if (lx_wake_fd() >= 0) { pf[n].fd = lx_wake_fd(); pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -4; }
+#endif
         if (g_us != SOCK_BAD) { udp_drain(); pf[n].fd = g_us; pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -3; }
         pf[n].fd = ls; pf[n].events = POLLIN; pf[n].revents = 0; map[n++] = -1;
         for (i = 0; i < MAX_CONN; i++) {
@@ -1697,12 +2165,20 @@ static int server_main(int argc, char **argv)
             map[n++] = i;
         }
         n = web_poll_fill(pf, map, n);
-        r = poll_fn(pf, (unsigned)n, 50);
+        {   /* standby: nobody here, no match, no web page open: wake every 2 s, not 20 times a second (any packet,
+               connection or web visit still wakes it at once) */
+            int idle = g_m.state == MS_NONE && !web_any();
+            for (i = 0; i < MAX_CONN && idle; i++) if (g_c[i].used) idle = 0;
+            r = poll_fn(pf, (unsigned)n, idle ? 2000 : 50);
+        }
         if (r > 0) {
             for (i = 0; i < n; i++) {
                 Client *c;
                 if (!pf[i].revents) continue;
                 if (map[i] == -3) { udp_drain(); continue; }
+#ifndef _WIN32
+                if (map[i] == -4) { lx_wake_drain(); continue; }
+#endif
                 if (map[i] == -1) { on_accept(ls); continue; }
                 if (map[i] < -1) { web_poll_event(map[i], pf[i].revents); continue; }
                 c = &g_c[map[i]];
@@ -1717,16 +2193,30 @@ static int server_main(int argc, char **argv)
             char line[512];
             int have = 0;
             CMD_LOCK();
-            if (g_cmd_tail != g_cmd_head) { snprintf(line, sizeof line, "%s", g_cmd[g_cmd_tail]); g_cmd_tail = (g_cmd_tail + 1) % 16; have = 1; }
+            if (g_cmd_tail != g_cmd_head) {
+                snprintf(line, sizeof line, "%s", g_cmd[g_cmd_tail]);
+                memset(g_cmd[g_cmd_tail], 0, sizeof g_cmd[0]);       /* a password from the tray stays nowhere */
+                g_cmd_tail = (g_cmd_tail + 1) % 16;
+                have = 1;
+            }
             CMD_UNLOCK();
             if (!have) break;
+            if (line[0] == 0x1e) { web_tray_cmd(line + 1); memset(line, 0, sizeof line); continue; }
+#ifndef _WIN32
+            if (line[0] == 0x1d) { lx_cmd_mark(line); continue; }   /* a one-command console's command is done */
+#endif
             console_cmd(line);
         }
         tick();
         web_tick();
+#ifdef MVC2_TRAY
+        tray_server_tick();
+#elif !defined(_WIN32)
+        lx_tick();
+#endif
     }
     logf_("shutting down");
-    for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'K', "the server is shutting down"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
+    for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'O', "the server is closing"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
     settings_save();
     sock_close(ls);
     return 0;

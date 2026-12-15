@@ -71,6 +71,10 @@ Source: "{#BuildDir}\mvc2_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion de
 Source: "{#BuildDir}\mvc2_texture_download.exe"; Flags: dontcopy
 ; and beside the game, where config.exe and the F1 menu run it to download and install the pack
 Source: "{#BuildDir}\mvc2_texture_download.exe"; DestDir: "{app}"; Flags: ignoreversion
+; the room server, for players who run their own (lobby/): the icon in the notification area, and the same server for a
+; terminal or a Windows service. Its settings go in {app}\server.
+Source: "{#BuildDir}\mvc2_server.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\mvc2_server_cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 ; an empty folder the game needs for its sound effects and voices; here too so Repair and updates fix an older install
@@ -79,11 +83,18 @@ Name: "{app}\game_files\media\sounds"
 [Icons]
 Name: "{autoprograms}\Marvel vs. Capcom 2"; Filename: "{app}\mvc2_recomp.exe"; WorkingDir: "{app}"
 Name: "{autoprograms}\Marvel vs. Capcom 2 Settings"; Filename: "{app}\config.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Marvel vs. Capcom 2 Server"; Filename: "{app}\mvc2_server.exe"; WorkingDir: "{app}"; Comment: "Runs a room for other players, in the notification area"
 Name: "{autodesktop}\Marvel vs. Capcom 2"; Filename: "{app}\mvc2_recomp.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Tasks]
 Name: "hires"; Description: "Install the hi-res texture pack ({#TextureDownloadBytes / 1000000} MB download if needed)"; Flags: unchecked; Check: TexturePackNeedsInstall
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "firewall"; Description: "Open Windows Firewall for online play (asks for administrator; lets other players reach the game, and a server you run, on every network, VPNs included)"; Flags: unchecked
+
+[Run]
+; the game adds its two firewall rules (TCP and UDP in, every network), and the same for the server beside it, and exits
+; at once: mvc2_firewall.c
+Filename: "{app}\mvc2_recomp.exe"; Parameters: "--open-firewall"; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: firewall; StatusMsg: "Opening Windows Firewall for online play..."
 
 [Code]
 var

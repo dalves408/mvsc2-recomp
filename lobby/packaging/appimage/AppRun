@@ -1,0 +1,45 @@
+#!/bin/sh
+# AppRun: the MvC2 Recomp server as an AppImage (lobby/packaging/appimage/build_appimage.sh).
+#
+#   MvC2-Server-x86_64.AppImage                   the server; on a desktop with its icon in the panel's tray
+#   MvC2-Server-x86_64.AppImage -cli              the server in this terminal only
+#   MvC2-Server-x86_64.AppImage console [cmd]     the running server's console
+#
+# Its settings, accounts and log go in ~/.local/share/mvc2-server (--data <folder> for another). Started from a
+# desktop, it keeps two app-menu entries pointing at this AppImage: "MvC2 Server" (the tray) and
+# "MvC2 Server (Terminal)" (-cli), and the icon they use.
+
+HERE=$(dirname "$(readlink -f "$0")")
+
+if [ -n "$APPIMAGE" ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && [ -n "$HOME" ] && [ "$1" != console ]; then
+    SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
+    APPS="$SHARE/applications"
+    ICONS="$SHARE/icons/hicolor/256x256/apps"
+    mkdir -p "$APPS" "$ICONS" 2>/dev/null
+    cmp -s "$HERE/mvc2-server.png" "$ICONS/mvc2-server.png" || cp -f "$HERE/mvc2-server.png" "$ICONS/mvc2-server.png" 2>/dev/null
+    q=$(printf '%s' "$APPIMAGE" | sed 's/["`$\\]/\\&/g')
+    new="[Desktop Entry]
+Type=Application
+Name=MvC2 Server
+Comment=Runs an MvC2 Recomp room for other players, in the tray
+Exec=\"$q\"
+Icon=mvc2-server
+Terminal=false
+Categories=Game;Network;"
+    if [ "$(cat "$APPS/mvc2-server.desktop" 2>/dev/null)" != "$new" ]; then
+        printf '%s\n' "$new" > "$APPS/mvc2-server.desktop"
+        cat > "$APPS/mvc2-server-terminal.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=MvC2 Server (Terminal)
+Comment=Runs an MvC2 Recomp room for other players, in a terminal
+Exec="$q" -cli
+Icon=mvc2-server
+Terminal=true
+Categories=Game;Network;
+DESK
+        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1
+    fi
+fi
+
+exec "$HERE/usr/bin/mvc2_lobby" "$@"

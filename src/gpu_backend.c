@@ -1452,6 +1452,64 @@ static void share_close(void)
     s_share_w = s_share_h = 0;
 }
 
+/* The room's last frame (mvc2_room.c: the winner's screen shows the fight's last frame): on request, the next frame
+ * shown, boxed down to MVC2_GRAB_W x MVC2_GRAB_H, B8G8R8X8. On this thread, one copy and one wait for the GPU. */
+#define MVC2_GRAB_W 400
+#define MVC2_GRAB_H 300
+static volatile LONG s_grab_want, s_grab_have;
+static uint32_t s_grab_px[MVC2_GRAB_W * MVC2_GRAB_H];
+static SRWLOCK s_grab_lock = SRWLOCK_INIT;
+static ID3D11Texture2D *s_grab_st;
+static uint32_t s_grab_sw, s_grab_sh;
+void mvc2_frame_grab_request(void) { InterlockedExchange(&s_grab_want, 1); }
+/* The latest grab into out (MVC2_GRAB_W * MVC2_GRAB_H pixels): 0 if there is none. Any thread. */
+int mvc2_frame_grab_get(uint32_t *out, int *w, int *h)
+{
+    int got;
+    AcquireSRWLockShared(&s_grab_lock);
+    got = s_grab_have != 0;
+    if (got) memcpy(out, s_grab_px, sizeof s_grab_px);
+    ReleaseSRWLockShared(&s_grab_lock);
+    *w = MVC2_GRAB_W; *h = MVC2_GRAB_H;
+    return got;
+}
+static void grab_frame(Rt *rt)
+{
+    D3D11_TEXTURE2D_DESC td;
+    D3D11_MAPPED_SUBRESOURCE m;
+    uint32_t x, y;
+    if (!InterlockedExchange(&s_grab_want, 0)) return;
+    ID3D11Texture2D_GetDesc(rt->tex, &td);
+    if (td.Width < MVC2_GRAB_W / 2 || td.Height < MVC2_GRAB_H / 2) return;
+    if (!s_grab_st || td.Width != s_grab_sw || td.Height != s_grab_sh) {
+        SAFE_REL(s_grab_st);
+        td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, NULL, &s_grab_st))) { s_grab_st = NULL; return; }
+        s_grab_sw = td.Width; s_grab_sh = td.Height;
+    }
+    ID3D11DeviceContext_CopyResource(s_ctx, (ID3D11Resource *)s_grab_st, (ID3D11Resource *)rt->tex);
+    if (FAILED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_grab_st, 0, D3D11_MAP_READ, 0, &m))) return;
+    AcquireSRWLockExclusive(&s_grab_lock);
+    for (y = 0; y < MVC2_GRAB_H; y++) {   /* each pixel the average of up to 4 x 4 samples of its box */
+        uint32_t y0 = y * s_grab_sh / MVC2_GRAB_H, y1 = (y + 1) * s_grab_sh / MVC2_GRAB_H, ys;
+        if (y1 <= y0) y1 = y0 + 1;
+        ys = (y1 - y0 + 3) / 4;
+        for (x = 0; x < MVC2_GRAB_W; x++) {
+            uint32_t x0 = x * s_grab_sw / MVC2_GRAB_W, x1 = (x + 1) * s_grab_sw / MVC2_GRAB_W, xs, sx, sy, n = 0, r = 0, g = 0, b = 0;
+            if (x1 <= x0) x1 = x0 + 1;
+            xs = (x1 - x0 + 3) / 4;
+            for (sy = y0; sy < y1; sy += ys) {
+                const uint32_t *row = (const uint32_t *)((const uint8_t *)m.pData + (size_t)sy * m.RowPitch);
+                for (sx = x0; sx < x1; sx += xs) { uint32_t c = row[sx]; b += c & 0xFF; g += c >> 8 & 0xFF; r += c >> 16 & 0xFF; n++; }
+            }
+            s_grab_px[y * MVC2_GRAB_W + x] = (b / n) | (g / n) << 8 | (r / n) << 16;
+        }
+    }
+    s_grab_have = 1;
+    ReleaseSRWLockExclusive(&s_grab_lock);
+    ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_grab_st, 0);
+}
+
 static void publish_frame(void)
 {
     uint32_t va = g_nv2a_flip_va;
@@ -1461,6 +1519,7 @@ static void publish_frame(void)
     for (i = 0; i < MAX_RT; i++)
         if (s_rt[i].tex && s_rt[i].va == va) { rt = &s_rt[i]; break; }
     if (!rt) { if (s_share_on) { gpu_present_set_source(NULL, 0, 0); s_share_on = 0; } return; }
+    if (s_grab_want) grab_frame(rt);
     if (!rt->shown_dirty && s_share_on) return;
     {
         uint32_t w = rt->w * (uint32_t)s_scale, h = rt->h * (uint32_t)s_scale;
@@ -1529,6 +1588,23 @@ static void gb_flip_impl(void)
     if (!s_inited || s_failed) return;
     s_frame++; s_tick++; st_flips++;
     s_frame_for_grave = s_frame;
+    {   /* MVC2_PACE=1: how many 60 Hz ticks each frame took, every 600 frames, and each frame of 3 or more */
+        extern uint32_t xbox_VblankCount(void);
+        static int on = -1; static uint32_t pv; static LARGE_INTEGER pq, qf; static unsigned hist[5], n; static double worst;
+        if (on < 0) on = getenv("MVC2_PACE") != NULL;
+        if (on) {
+            uint32_t v = xbox_VblankCount(); LARGE_INTEGER q; QueryPerformanceCounter(&q);
+            if (!qf.QuadPart) QueryPerformanceFrequency(&qf);
+            if (pv) { uint32_t d = v - pv; double ms = (double)(q.QuadPart - pq.QuadPart) * 1000.0 / (double)qf.QuadPart;
+                      hist[d > 4 ? 4 : d]++; if (ms > worst) worst = ms;
+                      if (d >= 3) fprintf(stderr, "[PACE] frame %lu took %.1f ms (%u ticks), vblank %u\n", s_frame, ms, d, v); }
+            pv = v; pq = q;
+            if (++n % 600 == 0) {
+                fprintf(stderr, "[PACE] ticks per frame 0:%u 1:%u 2:%u 3:%u 4+:%u, longest %.1f ms\n", hist[0], hist[1], hist[2], hist[3], hist[4], worst);
+                memset(hist, 0, sizeof hist); worst = 0;
+            }
+        }
+    }
     texdump_poll();
     { unsigned long k = 0, keep = 0; for (; k < s_defer_n; k++) { if (s_grave[k].f + 2 <= s_frame) IUnknown_Release(s_grave[k].o); else s_grave[keep++] = s_grave[k]; } s_defer_n = keep; }
     sf_flush();

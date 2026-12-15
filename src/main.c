@@ -457,6 +457,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     (void)lpCmdLine;
     (void)nCmdShow;
 
+    {   /* --open-firewall / --close-firewall (Setup, the F1 menu's button): the rules, then out (mvc2_firewall.c) */
+        extern int mvc2_firewall_cmd(void);
+        int fw = mvc2_firewall_cmd();
+        if (fw >= 0) return fw;
+    }
+
     /* Debug flavour only (cmake -DMVC2_DEBUGKIT=ON): before anything prints, stdout/stderr go to the xrdbg session log
      * and crash/hang/mark capture is armed. Empty in a normal build. */
     MVC2_DEBUG_INIT();
@@ -496,6 +502,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     { extern void mvc2_overlay_init(void); mvc2_overlay_init(); }
     { extern void mvc2_panel_init(void); mvc2_panel_init(); }       /* the room panel beside the game, in a lobby room (mvc2_panel.c) */
     { extern void mvc2_border_init(void); mvc2_border_init(); }     /* the picture beside the 4:3 game (mvc2_borders.c) */   /* ESC quit prompt, F1 settings */
+    {   /* A direct netplay session waits for the other player before the game's first frame, and the toolkit opens the
+         * window only on that frame: with no window there was nothing to see or close. Open it now, for the waiting
+         * card (mvc2_overlay.c). Not in a room: its game is a child of the room's window, which is already up. */
+        extern int mvc2_net_waiting(void);
+        extern void xbox_FramebufferWindowStart(void);
+        if (mvc2_net_waiting() && !getenv("RECOMP_FB_PARENT")) xbox_FramebufferWindowStart();
+    }
     { extern void xbox_set_vblank_hz(unsigned hz); const char *hz = getenv("RECOMP_VBLANK_HZ"); if (hz) xbox_set_vblank_hz((unsigned)atoi(hz)); }
     { const char *sdv = getenv("RECOMP_STALL_DUMP");
       if (sdv && atoi(sdv) > 0) mvc2_diag_start((unsigned)atoi(sdv), 1);

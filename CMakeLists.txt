@@ -84,6 +84,8 @@ set(GAME_SOURCES
     src/mvc2_diag.c
     src/mvc2_unlocks.c
     src/mvc2_vibrate.c
+    src/mvc2_buttons.c
+    src/mvc2_firewall.c
     src/mvc2_borders.c
     src/mvc2_music.c
     src/mvc2_music_dec.c
@@ -91,6 +93,7 @@ set(GAME_SOURCES
     src/mvc2_paths.c
     src/mvc2_netplay.c
     src/mvc2_room.c
+    src/mvc2_art.c
     src/mvc2_panel.c
     src/mvc2_find.c
     src/mvc2_fighters.c
@@ -223,6 +226,9 @@ if(MVC2_RELEASE)
     target_compile_definitions(mvc2_texture_download PRIVATE Z7_NO_METHODS_FILTERS)
     target_link_libraries(mvc2_texture_download PRIVATE winhttp bcrypt shell32)
     target_include_directories(mvc2_config PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    # The room server for players who run their own: mvc2_server.exe (the icon in the notification area) and
+    # mvc2_server_cli.exe (the terminal), built beside the game (lobby/CMakeLists.txt; Linux builds it on its own).
+    add_subdirectory(lobby ${CMAKE_BINARY_DIR}/lobby)
 endif()
 
 # The texture pack this build installs, from installer/texture_payload.iss (written by scripts/build_texture_pack.py),
