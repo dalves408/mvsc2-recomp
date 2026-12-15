@@ -1588,6 +1588,23 @@ static void gb_flip_impl(void)
     if (!s_inited || s_failed) return;
     s_frame++; s_tick++; st_flips++;
     s_frame_for_grave = s_frame;
+    {   /* MVC2_PACE=1: how many 60 Hz ticks each frame took, every 600 frames, and each frame of 3 or more */
+        extern uint32_t xbox_VblankCount(void);
+        static int on = -1; static uint32_t pv; static LARGE_INTEGER pq, qf; static unsigned hist[5], n; static double worst;
+        if (on < 0) on = getenv("MVC2_PACE") != NULL;
+        if (on) {
+            uint32_t v = xbox_VblankCount(); LARGE_INTEGER q; QueryPerformanceCounter(&q);
+            if (!qf.QuadPart) QueryPerformanceFrequency(&qf);
+            if (pv) { uint32_t d = v - pv; double ms = (double)(q.QuadPart - pq.QuadPart) * 1000.0 / (double)qf.QuadPart;
+                      hist[d > 4 ? 4 : d]++; if (ms > worst) worst = ms;
+                      if (d >= 3) fprintf(stderr, "[PACE] frame %lu took %.1f ms (%u ticks), vblank %u\n", s_frame, ms, d, v); }
+            pv = v; pq = q;
+            if (++n % 600 == 0) {
+                fprintf(stderr, "[PACE] ticks per frame 0:%u 1:%u 2:%u 3:%u 4+:%u, longest %.1f ms\n", hist[0], hist[1], hist[2], hist[3], hist[4], worst);
+                memset(hist, 0, sizeof hist); worst = 0;
+            }
+        }
+    }
     texdump_poll();
     { unsigned long k = 0, keep = 0; for (; k < s_defer_n; k++) { if (s_grave[k].f + 2 <= s_frame) IUnknown_Release(s_grave[k].o); else s_grave[keep++] = s_grave[k]; } s_defer_n = keep; }
     sf_flush();

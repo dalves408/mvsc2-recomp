@@ -110,6 +110,7 @@ static void idle_thread_nospin(void)
 extern void sub_00286960(void);
 extern void xbox_Nv2aAckBusyBits(void);
 extern void *g_nv2a_kick_event;
+extern void *g_nv2a_flush_event;   /* set as the pushbuffer thread clears the PFB flush bit */
 #define KM32(a) (*(volatile uint32_t *)((uintptr_t)(uint32_t)(a) + g_xbox_mem_offset))
 static void kickoff_fast(void)
 {
@@ -179,12 +180,20 @@ void mvc2_kick_flush_wait(uint32_t regs)
     unsigned n = 0;
     LARGE_INTEGER a, b;
     static int spin = -1;
+    static int yield = -1;
     if (spin < 0) spin = getenv("RECOMP_KICK_SPIN") != NULL;   /* the old bare loop, to compare */
+    if (yield < 0) yield = getenv("MVC2_KICK_YIELD") != NULL;  /* the yielding loop before 1.1.0, to compare */
     if (spin || !(*fl & 0x10000u)) return;
     QueryPerformanceCounter(&a);
     while (*fl & 0x10000u) {
         if (++n < 64u) YieldProcessor();
-        else if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); }
+        else if (yield || !g_nv2a_flush_event) { if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); } }
+        /* Blocked, not yielding: SwitchToThread gave this core to any ready thread, another program's at any
+         * priority included, for a whole time slice. All the title's threads share this one core, so a busy
+         * background program cost 1-2 frames each time (60 fps down to 43 with one at 50% on the core). The
+         * pushbuffer thread sets the event as it clears the bit, and the wake takes the core straight back.
+         * The 1 ms timeout is only a backstop: the bit is read again either way. */
+        else WaitForSingleObject((HANDLE)g_nv2a_flush_event, 1);
     }
     QueryPerformanceCounter(&b);
     g_kick_wait_ticks += (unsigned long long)(b.QuadPart - a.QuadPart);
