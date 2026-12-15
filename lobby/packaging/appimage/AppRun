@@ -2,8 +2,10 @@
 # AppRun: the MvC2 Recomp server as an AppImage (lobby/packaging/appimage/build_appimage.sh).
 #
 #   MvC2-Server-x86_64.AppImage                   the server; on a desktop with its icon in the panel's tray
-#   MvC2-Server-x86_64.AppImage -cli              the server in this terminal only
+#   MvC2-Server-x86_64.AppImage --headless        the server in this terminal only (also -cli)
 #   MvC2-Server-x86_64.AppImage console [cmd]     the running server's console
+#   sudo MvC2-Server-x86_64.AppImage --install-service   headless at boot, under systemd or SysVinit
+#                                                 (--uninstall-service removes it)
 #
 # Its settings, accounts and log go in ~/.local/share/mvc2-server (--data <folder> for another). Started from a
 # desktop, it keeps two app-menu entries pointing at this AppImage: "MvC2 Server" (the tray) and
@@ -11,7 +13,7 @@
 
 HERE=$(dirname "$(readlink -f "$0")")
 
-if [ -n "$APPIMAGE" ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && [ -n "$HOME" ] && [ "$1" != console ]; then
+if [ -n "$APPIMAGE" ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && [ -n "$HOME" ] && [ "$1" != console ] && [ "$(id -u)" != 0 ]; then
     SHARE="${XDG_DATA_HOME:-$HOME/.local/share}"
     APPS="$SHARE/applications"
     ICONS="$SHARE/icons/hicolor/256x256/apps"

@@ -1,10 +1,11 @@
-# docker compose -f packaging/docker-compose.yml up -d --build   (from the lobby folder)
+# docker compose -f packaging/docker-compose.yml up -d   (the released image; add --build to build it from this folder)
 services:
   mvc2-lobby:
+    image: ghcr.io/dalves408/mvc2-lobby:latest
     build:
       context: ..
       dockerfile: packaging/Dockerfile
-    image: mvc2-lobby
+    pull_policy: missing
     container_name: mvc2-lobby
     network_mode: host
     restart: unless-stopped

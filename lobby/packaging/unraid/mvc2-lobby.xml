@@ -1,17 +1,18 @@
 <?xml version="1.0"?>
-<!-- Unraid template for the MvC2 lobby server. Until the image is published, build it on the Unraid server first
-     (docker build -f packaging/Dockerfile -t mvc2-lobby . in the lobby folder), then copy this file to
-     /boot/config/plugins/dockerMan/templates-user/my-mvc2-lobby.xml and add the container from Docker > Add Container. -->
+<!-- Unraid template for the MvC2 lobby server: copy this file to
+     /boot/config/plugins/dockerMan/templates-user/my-mvc2-lobby.xml and add the container from Docker > Add Container.
+     The image is ghcr.io/dalves408/mvc2-lobby; to run one built on the server instead, set Repository to that build's
+     tag (docker build -f packaging/Dockerfile -t mvc2-lobby . in the lobby folder, then mvc2-lobby:latest). -->
 <Container version="2">
   <Name>mvc2-lobby</Name>
-  <Repository>mvc2-lobby:latest</Repository>
-  <Registry/>
+  <Repository>ghcr.io/dalves408/mvc2-lobby:latest</Repository>
+  <Registry>https://github.com/dalves408/mvsc2-recomp/pkgs/container/mvc2-lobby</Registry>
   <Network>host</Network>
   <MyIP/>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support/>
-  <Project/>
+  <Support>https://github.com/dalves408/mvsc2-recomp/issues</Support>
+  <Project>https://github.com/dalves408/mvsc2-recomp</Project>
   <Overview>The lobby room for the MvC2 recomp: players get in line and the winner stays, everyone else watches and chats. A web UI on port 7401 (local network and VPNs only) runs the room: kick and ban, the line, moderators, stats and match history. Settings from the variables below apply on the first run only; after that, change them in the web UI. The operator's first password is in the container's log unless you set one here.</Overview>
   <Category>GameServers:</Category>
   <WebUI>http://[IP]:[PORT:7401]/</WebUI>

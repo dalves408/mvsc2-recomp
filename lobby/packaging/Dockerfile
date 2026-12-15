@@ -1,7 +1,8 @@
-# The MvC2 lobby server in a container. Build from the lobby folder:
-#   docker build -f packaging/Dockerfile -t mvc2-lobby .
+# The MvC2 lobby server in a container. Released as ghcr.io/dalves408/mvc2-lobby (packaging/docker_release.sh).
 # Run (host networking, so the web UI sees who is really asking; see packaging/README.md):
-#   docker run -d --name mvc2-lobby --network host -v /srv/mvc2-lobby:/data mvc2-lobby
+#   docker run -d --name mvc2-lobby --network host -v /srv/mvc2-lobby:/data ghcr.io/dalves408/mvc2-lobby
+# Build it yourself from the lobby folder:
+#   docker build -f packaging/Dockerfile -t mvc2-lobby .
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake gcc libc6-dev make \
     && rm -rf /var/lib/apt/lists/*
@@ -11,6 +12,13 @@ COPY packaging/mvc2-server.png packaging/
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && strip build/mvc2_lobby
 
 FROM debian:bookworm-slim
+ARG VERSION=dev
+# source: GitHub links the registry's package to the repository with it
+LABEL org.opencontainers.image.title="MvC2 room server" \
+      org.opencontainers.image.description="The lobby room for the Marvel vs. Capcom 2 recomp: a line where the winner stays, spectators, chat, and a web page to run it. No game code." \
+      org.opencontainers.image.source="https://github.com/dalves408/mvsc2-recomp" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
 # tzdata: the log's times in the TZ given to the container (Unraid passes its own)
 RUN apt-get update && apt-get install -y --no-install-recommends tzdata && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 1000 --home-dir /data lobby && mkdir -p /data && chown lobby /data

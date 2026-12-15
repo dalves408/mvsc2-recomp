@@ -2037,7 +2037,12 @@ static int server_main(int argc, char **argv);
 int main(int argc, char **argv)
 {
     int rc;
+    int i;
     if (argc >= 2 && !strcmp(argv[1], "console")) return lx_console_client(argc, argv);
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--install-service")) return lx_service_install(argc, argv);
+        if (!strcmp(argv[i], "--uninstall-service")) return lx_service_uninstall();
+    }
     rc = server_main(argc, argv);
     lx_end(rc);
     return rc;
@@ -2090,7 +2095,8 @@ static int server_main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(g_data, sizeof g_data, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) port_arg = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--service") || !strcmp(argv[i], "-cli") || !strcmp(argv[i], "--cli") || !strcmp(argv[i], "/cli")) continue;
+        else if (!strcmp(argv[i], "--service") || !strcmp(argv[i], "-cli") || !strcmp(argv[i], "--cli") || !strcmp(argv[i], "/cli")
+                 || !strcmp(argv[i], "--headless")) continue;
         else {
             printf(
 #ifdef MVC2_TRAY
@@ -2099,9 +2105,12 @@ static int server_main(int argc, char **argv)
                    "       mvc2_server --install-service [--data <folder>] [--port <n>]   (as administrator)\n"
                    "       mvc2_server --uninstall-service\n"
 #elif !defined(_WIN32)
-                   "usage: %s [--data <folder>] [--port <n>]       (on a desktop, with an icon in the tray)\n"
-                   "       %s -cli [--data <folder>] [--port <n>]  (in this terminal only)\n"
-                   "       %s console [--data <folder>] [command]  (the running server's console)\n"
+                   "usage: %s [--data <folder>] [--port <n>]            (on a desktop, with an icon in the tray)\n"
+                   "       %s --headless [--data <folder>] [--port <n>] (no desktop: in this terminal only; also -cli)\n"
+                   "       %s console [--data <folder>] [command]       (the running server's console)\n"
+                   "       sudo %s --install-service [--data <folder>] [--port <n>] [--web-access local|lan|vpn|lan+vpn]\n"
+                   "                                     [--init systemd|sysv]  (headless at boot: a systemd or SysVinit service)\n"
+                   "       sudo %s --uninstall-service\n"
 #else
                    "usage: %s [--data <folder>] [--port <n>]\n"
 #ifdef _WIN32
@@ -2111,6 +2120,9 @@ static int server_main(int argc, char **argv)
 #endif
 #if !defined(MVC2_TRAY)
                    , prog_name(argv[0]), prog_name(argv[0]), prog_name(argv[0])
+#if !defined(_WIN32)
+                   , prog_name(argv[0]), prog_name(argv[0])
+#endif
 #endif
                    );
             return 2;
