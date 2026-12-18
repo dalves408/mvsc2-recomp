@@ -44,7 +44,8 @@ else()
     target_link_libraries(mvc2_lobby PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
     target_compile_definitions(mvc2_lobby PRIVATE _GNU_SOURCE)                            # pipe2, accept4
     target_compile_options(mvc2_lobby PRIVATE -Wall -Wextra -O2 $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)   # truncating copies into fixed fields are intended (GCC)
-    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c;${CMAKE_CURRENT_SOURCE_DIR}/lobby_qr.c")
+    target_sources(mvc2_lobby PRIVATE lcd_hub.c lcd_hub_main.c)                                         # the Pi's LCD HAT, shared with other servers
+    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c;${CMAKE_CURRENT_SOURCE_DIR}/lobby_qr.c;${CMAKE_CURRENT_SOURCE_DIR}/lcd_mvc2.c;${CMAKE_CURRENT_SOURCE_DIR}/lcd_hub.h;${CMAKE_CURRENT_SOURCE_DIR}/lcd_draw.h;${CMAKE_CURRENT_SOURCE_DIR}/menu_font.h")
     # the tray's icon, beside the program
     configure_file(packaging/mvc2-server.png ${CMAKE_BINARY_DIR}/mvc2-server.png COPYONLY)
 endif()

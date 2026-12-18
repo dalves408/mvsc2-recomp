@@ -22,11 +22,18 @@
 #include <sys/wait.h>
 #include <pwd.h>
 #include <ctype.h>
+#include <sys/statvfs.h>
+#include <grp.h>
+#include <dirent.h>
 
 #include "lobby_qr.c"                   /* the tray's QR code */
 
 /* ---- the program and its data folder ---------------------------------------------------------------------------- */
 
+static void lx_lcd_tick(void);                /* lcd_mvc2.c, included at the end */
+static char lx_hub_groups[40];                /* the screen's groups (spi gpio) for the hub's service */
+static int lx_hub_install(int kind, const char *self, const char *groups);
+static void lx_hub_unregister(void);
 static int  lx_tray_mode;               /* the icon is wanted and its libraries are here */
 static char lx_sock_path[108];
 static int  lx_sock = -1;
@@ -1088,6 +1095,7 @@ static void lx_tick(void)
     long long t = now_ms();
     char tip[160];
     int people;
+    lx_lcd_tick();                                  /* the Pi's LCD HAT, when it is on (lcd_mvc2.c) */
     if (!lx_tray_mode) return;
     if (!lx_tray_started) {
         pthread_t th;
@@ -1139,13 +1147,17 @@ static void lx_end(int rc)
 /* ---- headless: the server as a system service (systemd or SysVinit) ------------------------------------------------
  *
  *   sudo mvc2_lobby --install-service [--data <folder>] [--port <n>] [--web-access <who>] [--init systemd|sysv]
+ *                                     [--lcd | --no-lcd]
  *   sudo mvc2_lobby --uninstall-service
  *
  * The program goes to /usr/local/bin/mvc2_lobby (from the AppImage too: the program inside it, which needs no desktop
  * libraries), runs as the system user mvc2-lobby with its data in /var/lib/mvc2-lobby, and starts now and at boot.
  * systemd when it is the running init (/run/systemd/system), otherwise SysVinit (/etc/init.d); --init picks one.
  * With no desktop on the server, its web page is opened from another computer: on a first run it answers the local
- * network and VPNs (lan+vpn, as the Docker image), unless --web-access says local, lan, vpn or lan+vpn. */
+ * network and VPNs (lan+vpn, as the Docker image), unless --web-access says local, lan, vpn or lan+vpn.
+ * --lcd: a Raspberry Pi's Waveshare 1.3inch LCD HAT shows the room and its menus (lcd_mvc2.c), shared through the hub
+ * with the other servers there (lcd_hub.c): SPI on, the user in the spi and gpio groups, MVC2_LCD=1, and a polkit rule
+ * that lets its menu reboot and power off the Pi. Installing again keeps it; --no-lcd turns it off. */
 
 #define LX_SVC_BIN   "/usr/local/bin/mvc2_lobby"
 #define LX_SVC_USER  "mvc2-lobby"
@@ -1235,9 +1247,20 @@ static int lx_service_install(int argc, char **argv)
     const char *web = "lan+vpn";
     char data[512] = "/var/lib/mvc2-lobby", qd[1100], args[1200], self[512], cmd[1600], path[300];
     char *text;
-    int i, port = 0, kind;
+    int i, port = 0, kind, lcd = 0;
+    char lcd_unit[160] = "", lcd_init[40] = "";
     ssize_t n;
     struct passwd *pw;
+    {   /* the screen stays as it was on an install again */
+        char l[200];
+        FILE *f = fopen(LX_SVC_UNIT, "r");
+        if (!f) { const char *d = lx_svc_initd(); snprintf(l, sizeof l, "%s/mvc2-lobby", d ? d : "/etc/init.d"); f = fopen(l, "r"); }
+        if (f) { while (fgets(l, sizeof l, f)) if (strstr(l, "MVC2_LCD=1")) lcd = 1; fclose(f); }
+    }
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--lcd")) lcd = 1;
+        if (!strcmp(argv[i], "--no-lcd")) lcd = 0;
+    }
     for (i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--data")) {
             if (argv[i + 1][0] != '/') { fprintf(stderr, "--data: give the whole path, from /\n"); return 2; }
@@ -1277,6 +1300,31 @@ static int lx_service_install(int argc, char **argv)
     if (lx_svc_run(cmd) != 0) { fprintf(stderr, "could not make the data folder %s\n", data); return 1; }
     printf("data: %s\n", data);
 
+    if (lcd) {
+        const char *cfg = access("/boot/firmware/config.txt", F_OK) == 0 ? "/boot/firmware/config.txt" : "/boot/config.txt";
+        char *groups = lx_hub_groups;
+        if (access(cfg, F_OK) == 0) {
+            snprintf(cmd, sizeof cmd, "grep -q '^dtparam=spi=on' %s || printf '\n[all]\ndtparam=spi=on\n' >> %s", cfg, cfg);
+            if (lx_svc_run("test -e /dev/spidev0.0") != 0) { lx_svc_run(cmd); printf("screen: SPI turned on in %s: reboot once for the screen\n", cfg); }
+        }
+        if (getgrnam("spi")) { snprintf(cmd, sizeof cmd, "usermod -aG spi " LX_SVC_USER " 2>/dev/null"); lx_svc_run(cmd); strcat(groups, "spi"); }
+        if (getgrnam("gpio")) { snprintf(cmd, sizeof cmd, "usermod -aG gpio " LX_SVC_USER " 2>/dev/null"); lx_svc_run(cmd); strcat(groups, groups[0] ? " gpio" : "gpio"); }
+        snprintf(lcd_unit, sizeof lcd_unit, "# the Pi's LCD HAT, shared with the other servers here (--lcd)\nEnvironment=MVC2_LCD=1\n%s%s%s",
+                 groups[0] ? "SupplementaryGroups=" : "", groups, groups[0] ? "\n" : "");
+        snprintf(lcd_init, sizeof lcd_init, "export MVC2_LCD=1\n");
+        if (access("/etc/polkit-1", F_OK) == 0) {   /* the screen's menu may reboot and power off the Pi, nothing else */
+            lx_svc_run("mkdir -p /etc/polkit-1/rules.d");
+            if (lx_svc_write("/etc/polkit-1/rules.d/50-mvc2-lobby-power.rules",
+                "// MvC2 room server (mvc2_lobby --install-service --lcd): its LCD HAT menu may reboot and power off this machine.\n"
+                "polkit.addRule(function(action, subject) {\n"
+                "    if (subject.user == \"" LX_SVC_USER "\" &&\n"
+                "        (action.id == \"org.freedesktop.login1.reboot\" || action.id == \"org.freedesktop.login1.reboot-multiple-sessions\" ||\n"
+                "         action.id == \"org.freedesktop.login1.power-off\" || action.id == \"org.freedesktop.login1.power-off-multiple-sessions\"))\n"
+                "        return polkit.Result.YES;\n"
+                "});\n", 0644))
+                printf("screen: its menu may reboot and shut down the Pi (/etc/polkit-1/rules.d/50-mvc2-lobby-power.rules)\n");
+        }
+    } else unlink("/etc/polkit-1/rules.d/50-mvc2-lobby-power.rules");
     snprintf(args, sizeof args, "--data %s", qd);
     if (port > 0) snprintf(args + strlen(args), sizeof args - strlen(args), " --port %d", port);
     text = malloc(8192);
@@ -1295,6 +1343,7 @@ static int lx_service_install(int argc, char **argv)
             "User=" LX_SVC_USER "\n"
             "# who may open the web page, on the first run only (then in its settings)\n"
             "Environment=MVC2_LOBBY_WEB_ACCESS=%s\n"
+            "%s"
             "ExecStart=" LX_SVC_BIN " -cli %s\n"
             "Restart=on-failure\n"
             "RestartSec=5\n"
@@ -1306,7 +1355,7 @@ static int lx_service_install(int argc, char **argv)
             "ReadWritePaths=%s\n\n"
             "[Install]\n"
             "WantedBy=multi-user.target\n",
-            qd, web, args, qd);
+            qd, web, lcd_unit, args, qd);
         if (!lx_svc_write(LX_SVC_UNIT, text, 0644)) { fprintf(stderr, "could not write %s\n", LX_SVC_UNIT); free(text); return 1; }
         free(text);
         if (lx_svc_run("systemctl daemon-reload && systemctl enable mvc2-lobby >/dev/null 2>&1 && systemctl restart mvc2-lobby") != 0) {
@@ -1338,7 +1387,7 @@ static int lx_service_install(int argc, char **argv)
             "LOG=" LX_SVC_LOG "\n"
             "PIDFILE=\"$DATA/server.pid\"\n"
             "# who may open the web page, on the first run only (then in its settings)\n"
-            "export MVC2_LOBBY_WEB_ACCESS=%s\n\n"
+            "export MVC2_LOBBY_WEB_ACCESS=%s\n%s\n"
             "running() { [ -s \"$PIDFILE\" ] && kill -0 \"$(cat \"$PIDFILE\")\" 2>/dev/null; }\n\n"
             "start() {\n"
             "    if running; then echo \"mvc2-lobby is already running\"; return 0; fi\n"
@@ -1366,7 +1415,7 @@ static int lx_service_install(int argc, char **argv)
             "    status) if running; then echo \"mvc2-lobby is running (pid $(cat \"$PIDFILE\"))\"; else echo \"mvc2-lobby is not running\"; exit 3; fi ;;\n"
             "    *) echo \"usage: $0 start|stop|restart|status\"; exit 2 ;;\n"
             "esac\n",
-            qd, args, web);
+            qd, args, web, lcd_init);
         snprintf(path, sizeof path, "%s/mvc2-lobby", initd);
         if (!lx_svc_write(path, text, 0755)) { fprintf(stderr, "could not write %s\n", path); free(text); return 1; }
         free(text);
@@ -1387,10 +1436,142 @@ static int lx_service_install(int argc, char **argv)
         printf("service: %s, started and run at boot\n"
                "log: %s (the web page's first password is in it)\n", path, LX_SVC_LOG);
     }
+    if (lcd) {
+        if (lx_hub_install(kind, LX_SVC_BIN, lx_hub_groups))
+            printf("screen: the Pi boots into the hub; pick \"MvC2 room\" there (KEY1), \"Back to the hub\" in its menu\n");
+    } else lx_hub_unregister();
     printf("web page: http://<this server's address>:7401/ from the %s (the first password is in the log)\n"
            "console: sudo mvc2_lobby console --data %s\n",
            !strcmp(web, "local") ? "server itself" : !strcmp(web, "lan") ? "local network" : !strcmp(web, "vpn") ? "VPN" : "local network or a VPN", qd);
     return 0;
+}
+
+/* ---- the LCD HAT's hub (lcd_hub_main.c): its own service, on the screen from boot, listing the game servers here;
+ * each server registers in /etc/lcd-hub.d. The same program, installed as /usr/local/bin/lcd-hub. ---- */
+#define LX_HUB_BIN  "/usr/local/bin/lcd-hub"
+#define LX_HUB_UNIT "/etc/systemd/system/lcd-hub.service"
+#define LX_HUB_REG  "/etc/lcd-hub.d/mvc2.conf"
+static int lx_hub_install(int kind, const char *self, const char *groups)
+{
+    char text[4096], path[300], cmd[400];
+    if (!lx_svc_copy(self, LX_HUB_BIN, 0755)) { fprintf(stderr, "could not copy the hub to " LX_HUB_BIN ": %s\n", strerror(errno)); return 0; }
+    lx_svc_run("mkdir -p /etc/lcd-hub.d");
+    if (!lx_svc_write(LX_HUB_REG,
+            "# The MvC2 room server on the LCD HAT's hub (mvc2_lobby --install-service --lcd); see lcd_hub.h\n"
+            "id=mvc2\nname=MvC2 room\nservice=mvc2-lobby\naccent=FCE420\n", 0644)) return 0;
+    if (kind == 1) {
+        snprintf(text, sizeof text,
+            "# The LCD HAT's hub: the game servers on this Pi's screen, from boot (installed by a game server with --lcd;\n"
+            "# the servers register in /etc/lcd-hub.d). /etc/lcd-hub.conf: rotate=180, timeout=<seconds>.\n"
+            "[Unit]\n"
+            "Description=LCD HAT hub (the game servers on this Pi's screen)\n"
+            "Before=mvc2-lobby.service h2server.service\n\n"
+            "[Service]\n"
+            "ExecStart=" LX_HUB_BIN "\n"
+            "DynamicUser=yes\n"
+            "%s%s%s"
+            "RuntimeDirectory=lcd-hub\n"
+            "Restart=always\n"
+            "RestartSec=2\n"
+            "StandardInput=null\n"
+            "NoNewPrivileges=yes\n"
+            "ProtectSystem=strict\n"
+            "ProtectHome=yes\n"
+            "PrivateTmp=yes\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n",
+            groups[0] ? "SupplementaryGroups=" : "", groups, groups[0] ? "\n" : "");
+        if (!lx_svc_write(LX_HUB_UNIT, text, 0644)) return 0;
+        if (lx_svc_run("systemctl daemon-reload && systemctl enable lcd-hub >/dev/null 2>&1 && systemctl restart lcd-hub") != 0) {
+            fprintf(stderr, "systemd could not start lcd-hub: systemctl status lcd-hub says why\n");
+            return 0;
+        }
+        printf("hub: " LX_HUB_UNIT ", on the screen from boot\n");
+    } else {
+        const char *initd = lx_svc_initd();
+        if (!initd) return 0;
+        snprintf(text, sizeof text,
+            "#!/bin/sh\n"
+            "# The LCD HAT's hub: the game servers on this Pi's screen, from boot (installed by a game server with --lcd).\n"
+            "### BEGIN INIT INFO\n"
+            "# Provides:          lcd-hub\n"
+            "# Required-Start:    $remote_fs $syslog\n"
+            "# Required-Stop:     $remote_fs $syslog\n"
+            "# X-Start-Before:    mvc2-lobby h2server\n"
+            "# Default-Start:     2 3 4 5\n"
+            "# Default-Stop:      0 1 6\n"
+            "# Short-Description: LCD HAT hub\n"
+            "### END INIT INFO\n"
+            "# chkconfig: 2345 85 15\n\n"
+            "BIN=" LX_HUB_BIN "\nUSER=" LX_SVC_USER "\nRUN=/run/lcd-hub\nPIDFILE=$RUN/hub.pid\nLOG=/var/log/lcd-hub.log\n"
+            "running() { [ -s \"$PIDFILE\" ] && kill -0 \"$(cat \"$PIDFILE\")\" 2>/dev/null; }\n"
+            "start() {\n"
+            "    if running; then echo \"lcd-hub is already running\"; return 0; fi\n"
+            "    mkdir -p \"$RUN\" && chown \"$USER\" \"$RUN\"; touch \"$LOG\" && chown \"$USER\" \"$LOG\"\n"
+            "    SETSID=; command -v setsid >/dev/null 2>&1 && SETSID=setsid\n"
+            "    $SETSID su -s /bin/sh \"$USER\" -c \"echo \\$\\$ > '$PIDFILE'; exec $BIN >> '$LOG' 2>&1\" < /dev/null > /dev/null 2>&1 &\n"
+            "    i=0; while [ $i -lt 20 ] && ! running; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done\n"
+            "    running && echo \"lcd-hub started\"\n"
+            "}\n"
+            "stop() { if running; then kill -TERM \"$(cat \"$PIDFILE\")\"; sleep 1; fi; rm -f \"$PIDFILE\"; }\n"
+            "case \"$1\" in\n"
+            "    start) start ;; stop) stop ;; restart|force-reload) stop; start ;;\n"
+            "    status) if running; then echo \"lcd-hub is running\"; else echo \"lcd-hub is not running\"; exit 3; fi ;;\n"
+            "    *) echo \"usage: $0 start|stop|restart|status\"; exit 2 ;;\n"
+            "esac\n");
+        snprintf(path, sizeof path, "%s/lcd-hub", initd);
+        if (!lx_svc_write(path, text, 0755)) return 0;
+        if (lx_svc_have("update-rc.d")) lx_svc_run("update-rc.d lcd-hub defaults >/dev/null 2>&1");
+        else if (lx_svc_have("chkconfig")) lx_svc_run("chkconfig --add lcd-hub >/dev/null 2>&1");
+        else if (lx_svc_have("insserv")) lx_svc_run("insserv lcd-hub >/dev/null 2>&1");
+        else {
+            const char *rc = !strcmp(initd, "/etc/init.d") ? "/etc" : "/etc/rc.d";
+            snprintf(cmd, sizeof cmd,
+                     "for r in 2 3 4 5; do [ -d %s/rc$r.d ] && ln -sf %s %s/rc$r.d/S85lcd-hub; done; "
+                     "for r in 0 1 6; do [ -d %s/rc$r.d ] && ln -sf %s %s/rc$r.d/K15lcd-hub; done; true",
+                     rc, path, rc, rc, path, rc);
+            lx_svc_run(cmd);
+        }
+        snprintf(cmd, sizeof cmd, "%s restart >/dev/null", path);
+        lx_svc_run(cmd);
+        printf("hub: %s, on the screen from boot\n", path);
+    }
+    return 1;
+}
+/* MvC2 leaves the hub; the hub goes too when no other server is registered or installed here */
+static void lx_hub_unregister(void)
+{
+    struct stat st;
+    DIR *d;
+    struct dirent *e;
+    int others = stat("/etc/systemd/system/h2server.service", &st) == 0 || stat("/etc/init.d/h2server", &st) == 0;
+    const char *initd = lx_svc_initd();
+    char path[300], cmd[400];
+    if (unlink(LX_HUB_REG) == 0) printf("removed: " LX_HUB_REG "\n");
+    if ((d = opendir("/etc/lcd-hub.d")) != NULL) {
+        while ((e = readdir(d)) != NULL) if (strstr(e->d_name, ".conf")) others = 1;
+        closedir(d);
+    }
+    if (others) return;
+    if (stat(LX_HUB_UNIT, &st) == 0) {
+        lx_svc_run("systemctl disable --now lcd-hub >/dev/null 2>&1");
+        unlink(LX_HUB_UNIT);
+        lx_svc_run("systemctl daemon-reload");
+        printf("removed: " LX_HUB_UNIT "\n");
+    }
+    snprintf(path, sizeof path, "%s/lcd-hub", initd ? initd : "/etc/init.d");
+    if (stat(path, &st) == 0) {
+        snprintf(cmd, sizeof cmd, "%s stop >/dev/null 2>&1", path);
+        lx_svc_run(cmd);
+        if (lx_svc_have("update-rc.d")) lx_svc_run("update-rc.d -f lcd-hub remove >/dev/null 2>&1");
+        else if (lx_svc_have("chkconfig")) lx_svc_run("chkconfig --del lcd-hub >/dev/null 2>&1");
+        else if (lx_svc_have("insserv")) lx_svc_run("insserv -r lcd-hub >/dev/null 2>&1");
+        lx_svc_run("rm -f /etc/rc[0-6].d/[SK][0-9][0-9]lcd-hub /etc/rc.d/rc[0-6].d/[SK][0-9][0-9]lcd-hub");
+        unlink(path);
+        printf("removed: %s\n", path);
+    }
+    if (unlink(LX_HUB_BIN) == 0) printf("removed: " LX_HUB_BIN "\n");
+    rmdir("/etc/lcd-hub.d");
 }
 
 static int lx_service_uninstall(void)
@@ -1422,6 +1603,11 @@ static int lx_service_uninstall(void)
         }
     }
     if (!found) { printf("no mvc2-lobby service is installed\n"); return 0; }
+    if (unlink("/etc/polkit-1/rules.d/50-mvc2-lobby-power.rules") == 0) printf("removed: the LCD menu's reboot rule\n");
+    lx_hub_unregister();
     printf("kept: the data folder, the user " LX_SVC_USER ", " LX_SVC_BIN "%s\n", stat(LX_SVC_LOG, &st) == 0 ? " and " LX_SVC_LOG : "");
     return 0;
 }
+
+/* ---- the Raspberry Pi's LCD HAT, shared with the other servers there through the hub (lcd_hub.c) ---- */
+#include "lcd_mvc2.c"

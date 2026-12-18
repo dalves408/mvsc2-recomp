@@ -2038,6 +2038,10 @@ int main(int argc, char **argv)
 {
     int rc;
     int i;
+    {   /* the LCD HAT's hub (lcd_hub_main.c): this program installed as lcd-hub, or --lcd-hub */
+        const char *b = strrchr(argv[0], '/');
+        if (!strcmp(b ? b + 1 : argv[0], "lcd-hub") || (argc >= 2 && !strcmp(argv[1], "--lcd-hub"))) return lcd_hub_main(argc, argv);
+    }
     if (argc >= 2 && !strcmp(argv[1], "console")) return lx_console_client(argc, argv);
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--install-service")) return lx_service_install(argc, argv);
@@ -2045,6 +2049,10 @@ int main(int argc, char **argv)
     }
     rc = server_main(argc, argv);
     lx_end(rc);
+    if (lx_lcd_restart) {                               /* the LCD's "Restart the server": this program again */
+        execv("/proc/self/exe", argv);
+        perror("restart");
+    }
     return rc;
 }
 #endif
@@ -2109,7 +2117,8 @@ static int server_main(int argc, char **argv)
                    "       %s --headless [--data <folder>] [--port <n>] (no desktop: in this terminal only; also -cli)\n"
                    "       %s console [--data <folder>] [command]       (the running server's console)\n"
                    "       sudo %s --install-service [--data <folder>] [--port <n>] [--web-access local|lan|vpn|lan+vpn]\n"
-                   "                                     [--init systemd|sysv]  (headless at boot: a systemd or SysVinit service)\n"
+                   "                                     [--init systemd|sysv] [--lcd]  (headless at boot: a systemd or SysVinit\n"
+                   "                                     service; --lcd: a Raspberry Pi's Waveshare 1.3inch LCD HAT)\n"
                    "       sudo %s --uninstall-service\n"
 #else
                    "usage: %s [--data <folder>] [--port <n>]\n"
