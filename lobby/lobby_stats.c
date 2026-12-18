@@ -725,7 +725,7 @@ static void board_panels(const MRec *v, int n, const PStat *ps, int np)
     /* rivalries: the pairs with the most matches */
     {
         int pa[64], pb[64], np2 = 0;
-        double pk[64];
+        double pk[64] = { 0 };
         for (i = 0; i < np; i++)
             for (j = 0; j < ps[i].nh2h; j++) {
                 int o = ps[i].h2h[j].other, tot = ps[i].h2h[j].w + ps[i].h2h[j].l, x, worst = 0;
