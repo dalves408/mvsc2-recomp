@@ -24,7 +24,6 @@
 #include <ctype.h>
 #include <sys/statvfs.h>
 #include <grp.h>
-#include <dirent.h>
 
 #include "lobby_qr.c"                   /* the tray's QR code */
 
@@ -1446,132 +1445,37 @@ static int lx_service_install(int argc, char **argv)
     return 0;
 }
 
-/* ---- the LCD HAT's hub (lcd_hub_main.c): its own service, on the screen from boot, listing the game servers here;
- * each server registers in /etc/lcd-hub.d. The same program, installed as /usr/local/bin/lcd-hub. ---- */
-#define LX_HUB_BIN  "/usr/local/bin/lcd-hub"
-#define LX_HUB_UNIT "/etc/systemd/system/lcd-hub.service"
-#define LX_HUB_REG  "/etc/lcd-hub.d/mvc2.conf"
+/* ---- the LCD HAT's hub: its own service (lcd-hub), on the screen from boot, listing the game servers registered in
+ * /etc/lcd-hub.d. Installed by the shared lcd-hub-install.sh (lcdserverhub/install/, built in here); the hub program
+ * is this one, run as /usr/local/bin/lcd-hub. ---- */
+#include "lcd_hub_install_sh.h"
+static int lx_hub_sh(const char *args)          /* runs lcd-hub-install.sh with these arguments: its exit code */
+{
+    char path[] = "/tmp/lcd-hub-install-XXXXXX", cmd[700];
+    int fd = mkstemp(path), rc;
+    if (fd < 0) { fprintf(stderr, "the LCD hub's installer: %s\n", strerror(errno)); return -1; }
+    rc = write(fd, LCD_HUB_INSTALL_SH, LCD_HUB_INSTALL_SH_LEN) == (ssize_t)LCD_HUB_INSTALL_SH_LEN;
+    close(fd);
+    if (!rc) { unlink(path); return -1; }
+    snprintf(cmd, sizeof cmd, "sh %s %s", path, args);
+    fflush(stdout);                             /* our lines first, then the script's */
+    rc = lx_svc_run(cmd);
+    unlink(path);
+    return rc;
+}
 static int lx_hub_install(int kind, const char *self, const char *groups)
 {
-    char text[4096], path[300], cmd[400];
-    if (!lx_svc_copy(self, LX_HUB_BIN, 0755)) { fprintf(stderr, "could not copy the hub to " LX_HUB_BIN ": %s\n", strerror(errno)); return 0; }
-    lx_svc_run("mkdir -p /etc/lcd-hub.d");
-    if (!lx_svc_write(LX_HUB_REG,
-            "# The MvC2 room server on the LCD HAT's hub (mvc2_lobby --install-service --lcd); see lcd_hub.h\n"
-            "id=mvc2\nname=MvC2 room\nservice=mvc2-lobby\naccent=FCE420\n", 0644)) return 0;
-    if (kind == 1) {
-        snprintf(text, sizeof text,
-            "# The LCD HAT's hub: the game servers on this Pi's screen, from boot (installed by a game server with --lcd;\n"
-            "# the servers register in /etc/lcd-hub.d). /etc/lcd-hub.conf: rotate=180, timeout=<seconds>.\n"
-            "[Unit]\n"
-            "Description=LCD HAT hub (the game servers on this Pi's screen)\n"
-            "Before=mvc2-lobby.service h2server.service\n\n"
-            "[Service]\n"
-            "ExecStart=" LX_HUB_BIN "\n"
-            "DynamicUser=yes\n"
-            "%s%s%s"
-            "RuntimeDirectory=lcd-hub\n"
-            "Restart=always\n"
-            "RestartSec=2\n"
-            "StandardInput=null\n"
-            "NoNewPrivileges=yes\n"
-            "ProtectSystem=strict\n"
-            "ProtectHome=yes\n"
-            "PrivateTmp=yes\n\n"
-            "[Install]\n"
-            "WantedBy=multi-user.target\n",
-            groups[0] ? "SupplementaryGroups=" : "", groups, groups[0] ? "\n" : "");
-        if (!lx_svc_write(LX_HUB_UNIT, text, 0644)) return 0;
-        if (lx_svc_run("systemctl daemon-reload && systemctl enable lcd-hub >/dev/null 2>&1 && systemctl restart lcd-hub") != 0) {
-            fprintf(stderr, "systemd could not start lcd-hub: systemctl status lcd-hub says why\n");
-            return 0;
-        }
-        printf("hub: " LX_HUB_UNIT ", on the screen from boot\n");
-    } else {
-        const char *initd = lx_svc_initd();
-        if (!initd) return 0;
-        snprintf(text, sizeof text,
-            "#!/bin/sh\n"
-            "# The LCD HAT's hub: the game servers on this Pi's screen, from boot (installed by a game server with --lcd).\n"
-            "### BEGIN INIT INFO\n"
-            "# Provides:          lcd-hub\n"
-            "# Required-Start:    $remote_fs $syslog\n"
-            "# Required-Stop:     $remote_fs $syslog\n"
-            "# X-Start-Before:    mvc2-lobby h2server\n"
-            "# Default-Start:     2 3 4 5\n"
-            "# Default-Stop:      0 1 6\n"
-            "# Short-Description: LCD HAT hub\n"
-            "### END INIT INFO\n"
-            "# chkconfig: 2345 85 15\n\n"
-            "BIN=" LX_HUB_BIN "\nUSER=" LX_SVC_USER "\nRUN=/run/lcd-hub\nPIDFILE=$RUN/hub.pid\nLOG=/var/log/lcd-hub.log\n"
-            "running() { [ -s \"$PIDFILE\" ] && kill -0 \"$(cat \"$PIDFILE\")\" 2>/dev/null; }\n"
-            "start() {\n"
-            "    if running; then echo \"lcd-hub is already running\"; return 0; fi\n"
-            "    mkdir -p \"$RUN\" && chown \"$USER\" \"$RUN\"; touch \"$LOG\" && chown \"$USER\" \"$LOG\"\n"
-            "    SETSID=; command -v setsid >/dev/null 2>&1 && SETSID=setsid\n"
-            "    $SETSID su -s /bin/sh \"$USER\" -c \"echo \\$\\$ > '$PIDFILE'; exec $BIN >> '$LOG' 2>&1\" < /dev/null > /dev/null 2>&1 &\n"
-            "    i=0; while [ $i -lt 20 ] && ! running; do sleep 0.2 2>/dev/null || sleep 1; i=$((i + 1)); done\n"
-            "    running && echo \"lcd-hub started\"\n"
-            "}\n"
-            "stop() { if running; then kill -TERM \"$(cat \"$PIDFILE\")\"; sleep 1; fi; rm -f \"$PIDFILE\"; }\n"
-            "case \"$1\" in\n"
-            "    start) start ;; stop) stop ;; restart|force-reload) stop; start ;;\n"
-            "    status) if running; then echo \"lcd-hub is running\"; else echo \"lcd-hub is not running\"; exit 3; fi ;;\n"
-            "    *) echo \"usage: $0 start|stop|restart|status\"; exit 2 ;;\n"
-            "esac\n");
-        snprintf(path, sizeof path, "%s/lcd-hub", initd);
-        if (!lx_svc_write(path, text, 0755)) return 0;
-        if (lx_svc_have("update-rc.d")) lx_svc_run("update-rc.d lcd-hub defaults >/dev/null 2>&1");
-        else if (lx_svc_have("chkconfig")) lx_svc_run("chkconfig --add lcd-hub >/dev/null 2>&1");
-        else if (lx_svc_have("insserv")) lx_svc_run("insserv lcd-hub >/dev/null 2>&1");
-        else {
-            const char *rc = !strcmp(initd, "/etc/init.d") ? "/etc" : "/etc/rc.d";
-            snprintf(cmd, sizeof cmd,
-                     "for r in 2 3 4 5; do [ -d %s/rc$r.d ] && ln -sf %s %s/rc$r.d/S85lcd-hub; done; "
-                     "for r in 0 1 6; do [ -d %s/rc$r.d ] && ln -sf %s %s/rc$r.d/K15lcd-hub; done; true",
-                     rc, path, rc, rc, path, rc);
-            lx_svc_run(cmd);
-        }
-        snprintf(cmd, sizeof cmd, "%s restart >/dev/null", path);
-        lx_svc_run(cmd);
-        printf("hub: %s, on the screen from boot\n", path);
-    }
-    return 1;
+    char args[600];
+    (void)kind; (void)groups;                   /* the script picks systemd or SysV, and the groups, itself */
+    if (lx_hub_sh("register mvc2 'MvC2 room' mvc2-lobby FCE420") != 0) return 0;   /* first: the hub starts before it */
+    snprintf(args, sizeof args, "install '%s' --user " LX_SVC_USER, self);
+    return lx_hub_sh(args) == 0;
 }
-/* MvC2 leaves the hub; the hub goes too when no other server is registered or installed here */
+/* the room leaves the hub; the hub goes too when no other server is registered */
 static void lx_hub_unregister(void)
 {
     struct stat st;
-    DIR *d;
-    struct dirent *e;
-    int others = stat("/etc/systemd/system/h2server.service", &st) == 0 || stat("/etc/init.d/h2server", &st) == 0;
-    const char *initd = lx_svc_initd();
-    char path[300], cmd[400];
-    if (unlink(LX_HUB_REG) == 0) printf("removed: " LX_HUB_REG "\n");
-    if ((d = opendir("/etc/lcd-hub.d")) != NULL) {
-        while ((e = readdir(d)) != NULL) if (strstr(e->d_name, ".conf")) others = 1;
-        closedir(d);
-    }
-    if (others) return;
-    if (stat(LX_HUB_UNIT, &st) == 0) {
-        lx_svc_run("systemctl disable --now lcd-hub >/dev/null 2>&1");
-        unlink(LX_HUB_UNIT);
-        lx_svc_run("systemctl daemon-reload");
-        printf("removed: " LX_HUB_UNIT "\n");
-    }
-    snprintf(path, sizeof path, "%s/lcd-hub", initd ? initd : "/etc/init.d");
-    if (stat(path, &st) == 0) {
-        snprintf(cmd, sizeof cmd, "%s stop >/dev/null 2>&1", path);
-        lx_svc_run(cmd);
-        if (lx_svc_have("update-rc.d")) lx_svc_run("update-rc.d -f lcd-hub remove >/dev/null 2>&1");
-        else if (lx_svc_have("chkconfig")) lx_svc_run("chkconfig --del lcd-hub >/dev/null 2>&1");
-        else if (lx_svc_have("insserv")) lx_svc_run("insserv -r lcd-hub >/dev/null 2>&1");
-        lx_svc_run("rm -f /etc/rc[0-6].d/[SK][0-9][0-9]lcd-hub /etc/rc.d/rc[0-6].d/[SK][0-9][0-9]lcd-hub");
-        unlink(path);
-        printf("removed: %s\n", path);
-    }
-    if (unlink(LX_HUB_BIN) == 0) printf("removed: " LX_HUB_BIN "\n");
-    rmdir("/etc/lcd-hub.d");
+    if (stat("/etc/lcd-hub.d/mvc2.conf", &st) == 0) lx_hub_sh("unregister mvc2");
 }
 
 static int lx_service_uninstall(void)

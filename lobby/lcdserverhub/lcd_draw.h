@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "menu_font.h"   /* DejaVu Sans Bold at 48 px, scaled down here */
+#ifndef MF_PX                /* DejaVu Sans Bold at 48 px, scaled down here. A program may include a larger font of the */
+#include "lcd_font.h"        /* same layout first (the Halo 2 game's adds CJK glyphs): only mf_glyphs[0..190] (Latin-1) */
+#endif                       /* and their x, y, w, h, adv4, off fields are read here. */
 #define LCD_UNUSED __attribute__((unused))   /* each program part uses some of these */
 
 static uint16_t s_fb[W * H];

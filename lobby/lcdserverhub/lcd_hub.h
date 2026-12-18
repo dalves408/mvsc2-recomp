@@ -1,8 +1,9 @@
 /* lcd_hub.h - the Waveshare 1.3inch LCD HAT (ST7789 240x240 on SPI, a 5-way joystick and KEY1-3) shared by the
  * game servers on one Raspberry Pi, and the hub that hands it from one to another.
  *
- * Shared, word for word, by the MvC2 room server (lobby/lcd_hub.c) and the Halo 2 server: each server draws its
- * own screens and keeps its own menus; this file owns the hardware and who has it. Plain C, no libraries.
+ * From the lcdserverhub repo (github.com/dalves408/lcdserverhub), used by the MvC2 room server and the Halo 2 server
+ * (each keeps a copy by git subtree): each server draws its own screens and keeps its own menus; this file owns the
+ * hardware and who has it. Plain C, no libraries. Change it in the repo, never in one server's copy.
  *
  * The hub (the user, 2026-12-18: "have the Pi boot into the hub and show both servers ... when the device sleeps or
  * times out it goes back into the hub"):
@@ -13,8 +14,8 @@
  *   - With a hub installed, servers never take the screen on their own (they wait 20 s for a hub that is starting,
  *     then fall back to the rules below rather than leave the screen dark).
  *
- * Adding a server: build in this file (and lcd_hub.h), call lcd_hub_start() with its id, and lcd_hub_poll() in its
- * screen loop; register it at install with /etc/lcd-hub.d/<id>.conf:
+ * Adding a server: build in lcd_hub.c (lcdserverhub.cmake), call lcd_hub_start() with its id, and lcd_hub_poll() in
+ * its screen loop; register it at install (install/lcd-hub-install.sh register), which writes /etc/lcd-hub.d/<id>.conf:
  *       id=mvc2                    the hub socket's id
  *       name=MvC2 room             shown in the hub
  *       service=mvc2-lobby         its systemd unit (.service) or init script: "installed", and "running" in the hub
@@ -34,7 +35,10 @@
  * this copy another id and name, so two copies of one server can hand the screen back and forth.
  *
  * The protocol, one line each way (ASCII, "\n"): "INFO" -> "OK <holding 0|1> <display name>";
- * "TAKE" or "TAKE dark" (start with the screen off) -> "OK" | "ERR <why>"; "GIVE" -> "OK" | "BUSY". */
+ * "TAKE" or "TAKE dark" (start with the screen off) -> "OK" | "ERR <why>"; "GIVE" -> "OK" | "BUSY".
+ * "TAKE visit": the hub's idle tour (the user, 2026-12-18: after 8 s on the hub with no key, each server's stats screen
+ * for 15 s in turn; the screen off after 15 min without a key). The server shows its dashboard as for any take; the
+ * hub's GIVE takes it back unless a key was pressed during the visit (then the server keeps it, as if picked). */
 #ifndef LCD_HUB_H
 #define LCD_HUB_H
 
@@ -72,6 +76,13 @@ long lcd_hub_taken_ms(void);
 
 /* Hands the screen to another server; 1 = it took it (this one stops drawing), 0 = it stays here (why). */
 int  lcd_hub_switch(const char *id, char *why, int n);
+/* The hub's idle tour: lend the screen to id (1 = it took it); take it back (1 = back here, 0 = a key was pressed
+ * there so it stays, -1 = it did not answer); lcd_hub_recalled(): the last take was such a recall. lcd_hub_touch():
+ * a key was pressed (lcd_keys() calls it; a server's test-hook keys may too). */
+int  lcd_hub_visit(const char *id);
+int  lcd_hub_recall(const char *id);
+int  lcd_hub_recalled(void);
+void lcd_hub_touch(void);
 /* Back to the hub: 1 = the hub took the screen (dark: it stays off until a key); 0 = no hub runs. */
 int  lcd_hub_home(int dark);
 /* A hub runs here (or is installed and starting): servers then leave the screen to it. */

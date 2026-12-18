@@ -1,6 +1,6 @@
 /* lcd_hub.c - the Waveshare 1.3inch LCD HAT shared by the game servers on one Raspberry Pi: the hardware (ST7789 on
  * /dev/spidev0.0, keys and control pins through the GPIO character device) and the hub that hands it from one
- * server to another. See lcd_hub.h. Shared word for word by the MvC2 room server and the Halo 2 server.
+ * server to another. See lcd_hub.h. From the lcdserverhub repo.
  *
  * Pins (BCM): DC 25, RST 27, BL 24, CS CE0; KEY1 21, KEY2 20, KEY3 16, joystick up 6, down 19, left 5, right 26,
  * press 13 (active low, pulled up here). Needs SPI on (dtparam=spi=on) and the server's user in the spi and gpio
@@ -182,6 +182,7 @@ unsigned lcd_keys(void)
     unsigned k, d;
     if (s_in < 0 || ioctl(s_in, GPIO_V2_LINE_GET_VALUES_IOCTL, &v) < 0) return 0;
     k = (unsigned)~v.bits & ((1u << KEYS) - 1);   /* active low */
+    if (k) lcd_hub_touch();
     if (s_rot == 180) {                           /* the joystick turns with the picture */
         d = k & (LCD_UP | LCD_DOWN | LCD_LEFT | LCD_RIGHT);
         k &= ~(unsigned)(LCD_UP | LCD_DOWN | LCD_LEFT | LCD_RIGHT);
@@ -241,6 +242,7 @@ static long s_taken, s_next_look, s_start_t, s_hub_seen;
 /* requests from the hub socket's thread to the screen loop */
 static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
+static int s_visit, s_touched, s_recalled;      /* a hub's idle visit (TAKE visit): it ends at the first key */
 static int s_want_take, s_want_give, s_reply;   /* reply: 1 OK, -1 refused, 0 none yet */
 static char s_reply_why[96];
 
@@ -296,12 +298,12 @@ static void *hub_thread(void *arg)
         line[got] = 0;
         if (strchr(line, '\n')) *strchr(line, '\n') = 0;
         if (!strcmp(line, "INFO")) snprintf(rep, sizeof rep, "OK %d %s\n", s_hold, s_name);
-        else if (!strcmp(line, "TAKE") || !strcmp(line, "TAKE dark") || !strcmp(line, "GIVE")) {
+        else if (!strcmp(line, "TAKE") || !strcmp(line, "TAKE dark") || !strcmp(line, "TAKE visit") || !strcmp(line, "GIVE")) {
             int take = line[0] == 'T';
             struct timespec until;
             pthread_mutex_lock(&s_mx);
             s_reply = 0; s_reply_why[0] = 0;
-            if (take) s_want_take = line[4] ? 2 : 1; else s_want_give = 1;
+            if (take) s_want_take = !line[4] ? 1 : !strcmp(line + 5, "dark") ? 2 : 3; else s_want_give = 1;
             clock_gettime(CLOCK_REALTIME, &until);
             until.tv_sec += 3;
             while (!s_reply && pthread_cond_timedwait(&s_cv, &s_mx, &until) == 0) {}
@@ -370,6 +372,7 @@ static int take(int rot, int dark, char *why, int n)
     if (!hw_open(rot, !dark, why, n)) return 0;
     s_hold = 1;
     s_dark = dark;
+    s_visit = 0; s_recalled = 0;
     s_taken = lcd_now_ms();
     return 1;
 }
@@ -405,12 +408,13 @@ int lcd_hub_poll(int rot)
     wt = s_want_take; wg = s_want_give;
     pthread_mutex_unlock(&s_mx);
     if (wt) {                                   /* another server handed it here */
-        if (take(rot, wt == 2, why, sizeof why)) answer(1, NULL);
+        if (take(rot, wt == 2, why, sizeof why)) { answer(1, NULL); if (wt == 3) { s_visit = 1; s_touched = 0; } }
         else answer(-1, why);
         return s_hold;
     }
     if (wg) {                                   /* the home server started and wants it back */
-        if (s_hold && (!s_idle || s_idle())) { let_go(); answer(1, NULL); }
+        /* a visit goes back unless someone pressed a key in it; otherwise only from an idle screen */
+        if (s_hold && (s_visit ? !s_touched : (!s_idle || s_idle()))) { let_go(); answer(1, NULL); }
         else answer(-1, "busy");
         return s_hold;
     }
@@ -446,15 +450,24 @@ static int hub_installed(void)
  * wait 20 s for it, then take the screen themselves rather than leave it dark) */
 int lcd_hub_has_hub(void)
 {
+    /* any thread may ask (a server's log line, its screen loop): the answer is kept 1.5 s, under a lock so no
+     * thread sees the time set before the answer (the Halo 2 server hit that at start) */
+    static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
     static long last_t = -100000;
     static int last;
     long t = lcd_now_ms();
+    int r;
     if (s_is_hub) return 1;
     if (getenv("LCD_HUB_NO_HUB")) return 0;
-    if (t - last_t < 1500) return last;
-    last_t = t;
-    if (is_running(HUB_ID)) { s_hub_seen = t; return last = 1; }
-    return last = hub_installed() && (t - s_start_t < 20000 || (s_hub_seen && t - s_hub_seen < 20000));
+    pthread_mutex_lock(&mx);
+    if (t - last_t >= 1500) {
+        if (is_running(HUB_ID)) { s_hub_seen = t; last = 1; }
+        else last = hub_installed() && (t - s_start_t < 20000 || (s_hub_seen && t - s_hub_seen < 20000));
+        last_t = lcd_now_ms();
+    }
+    r = last;
+    pthread_mutex_unlock(&mx);
+    return r;
 }
 static int switch_to(const char *id, int dark, char *why, int n)
 {
@@ -464,7 +477,7 @@ static int switch_to(const char *id, int dark, char *why, int n)
     if (!strcmp(id, s_id)) return 0;
     if (!is_running(id)) { snprintf(why, n, "It is not running."); return 0; }
     let_go();
-    if (hub_ask(id, dark ? "TAKE dark" : "TAKE", r, sizeof r, 3500) && !strncmp(r, "OK", 2)) {
+    if (hub_ask(id, dark == 2 ? "TAKE visit" : dark ? "TAKE dark" : "TAKE", r, sizeof r, 3500) && !strncmp(r, "OK", 2)) {
         s_next_look = lcd_now_ms() + 5000;      /* do not take it back on the next look */
         return 1;
     }
@@ -473,6 +486,18 @@ static int switch_to(const char *id, int dark, char *why, int n)
     return 0;
 }
 int lcd_hub_switch(const char *id, char *why, int n) { return switch_to(id, 0, why, n); }
+int lcd_hub_visit(const char *id) { char why[96]; return switch_to(id, 2, why, sizeof why); }
+void lcd_hub_touch(void) { s_touched = 1; }
+int lcd_hub_recalled(void) { return s_recalled; }
+int lcd_hub_recall(const char *id)
+{
+    char r[96], why[96];
+    if (!hub_ask(id, "GIVE", r, sizeof r, 3500)) return -1;   /* gone: the screen comes back on the next look */
+    if (strncmp(r, "OK", 2)) return 0;                     /* someone is using it */
+    if (!take(s_rot, 0, why, sizeof why)) return -1;
+    s_recalled = 1;
+    return 1;
+}
 int lcd_hub_home(int dark)
 {
     char why[96];

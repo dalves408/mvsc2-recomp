@@ -1,11 +1,13 @@
 /* lcd_hub_main.c - the hub on a Raspberry Pi's Waveshare 1.3inch LCD HAT: its own small service (lcd-hub), on the
  * screen from boot. It lists the game servers on this Pi (registered in /etc/lcd-hub.d, see lcd_hub.h) and hands the
- * screen to the one picked; that server hands it back from its menu or when its screen times out. Shared word for
- * word by the servers that use the hub, as lcd_hub.c is.
+ * screen to the one picked; that server hands it back from its menu or when its screen times out. From the
+ * lcdserverhub repo, as lcd_hub.c is.
  *
  * Controls: joystick up / down pick a server, press or KEY1 opens it; KEY3 (or KEY2) turns the screen off; any key
- * wakes it. /etc/lcd-hub.conf: rotate=180 (a HAT mounted the other way round), timeout=<seconds> before the screen goes
- * dark (default 300, 0 = never).
+ * wakes it. Left alone (the user, 2026-12-18) it tours the servers: after 8 s without a key, each running server's
+ * own stats screen for 15 s in turn (a key there keeps that server); after 15 min without a key the screen goes off
+ * until a key. /etc/lcd-hub.conf: rotate=180 (a HAT mounted the other way round), timeout=<seconds> before the screen
+ * goes dark (default 900, 0 = never), tour_after=<seconds> (default 8, 0 = no tour), tour_each=<seconds> (default 15).
  *
  * Tests: LCD_HUB_SIM=1 (no hardware); LCD_HUB_DIR=<folder> for the test hook (default /run/lcd-hub): a file "input"
  * there holds key names (k1 k2 k3 up down left right press, shot), one pressed each tick; shot saves the screen as
@@ -38,7 +40,7 @@
 #include "lcd_draw.h"
 
 static LcdHubServer s_sv[16];
-static int s_n, s_sel, s_top, s_bl = 1, s_rot, s_timeout = 300;
+static int s_n, s_sel, s_top, s_bl = 1, s_rot, s_timeout = 900, s_tour_after = 8, s_tour_each = 15;
 static char s_toast[96], s_dir[256];
 static long s_toast_until;
 
@@ -181,18 +183,36 @@ static unsigned injected(void)
     return 0;
 }
 
+/* the idle tour: the next running server after the one at *at (its index in s_sv), lent the screen; 1 = it took it */
+static char s_tour_id[16];
+static int tour_next(int *at)
+{
+    int i;
+    s_n = lcd_hub_servers(s_sv, 16);
+    for (i = 1; i <= s_n; i++) {
+        int j = (*at + i) % s_n;
+        if (!s_sv[j].running || s_sv[j].self) continue;
+        if (lcd_hub_visit(s_sv[j].id)) { *at = j; snprintf(s_tour_id, sizeof s_tour_id, "%s", s_sv[j].id); return 1; }
+    }
+    return 0;
+}
+
 int lcd_hub_main(int argc, char **argv)
 {
     unsigned was = 0;
     long last_key = lcd_now_ms(), next_draw = 0, next_list = 0, taken = -1, rep_at[8] = { 0 };
-    int dirty = 1, i, held = 0;
+    int dirty = 1, i, held = 0, touring = 0, tour_at = -1;
+    long tour_until = 0, tour_retry = 0;
     const char *d = getenv("LCD_HUB_DIR");
     (void)argc; (void)argv;
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
     snprintf(s_dir, sizeof s_dir, "%s", d && *d ? d : "/run/lcd-hub");
     s_rot = conf_int("rotate", 0) == 180 ? 180 : 0;
-    s_timeout = conf_int("timeout", 300);
+    s_timeout = conf_int("timeout", 900);
+    s_tour_after = conf_int("tour_after", 8);
+    s_tour_each = conf_int("tour_each", 15);
+    if (s_tour_each < 3) s_tour_each = 3;
     if (!lcd_hub_start("hub", "Hub", NULL)) { fprintf(stderr, "lcd-hub: another hub runs here\n"); return 1; }
     printf("lcd-hub: the screen's hub is on (servers registered in /etc/lcd-hub.d)\n");
     for (;;) {
@@ -201,16 +221,32 @@ int lcd_hub_main(int argc, char **argv)
         struct timespec tick = { 0, 40000000 };
         if (!lcd_hub_poll(s_rot)) {             /* a server has the screen */
             held = 0;
+            if (touring && (t >= tour_until || (s_timeout > 0 && t - last_key >= (long)s_timeout * 1000))) {
+                int r = lcd_hub_recall(s_tour_id);
+                if (r == 0) touring = 0;        /* a key was pressed there: it stays, the tour ends */
+                else if (r < 0) touring = 0;    /* it went away: the screen comes back on the next look */
+                if (r == 1) continue;           /* back here: on to the next one (below) */
+            }
             tick.tv_nsec = 100000000;
             nanosleep(&tick, NULL);
             continue;
         }
         if (!held || lcd_hub_taken_ms() != taken) {   /* back from a server (lit, or dark after its timeout) */
             held = 1; taken = lcd_hub_taken_ms();
-            s_bl = !lcd_hub_taken_dark();
-            lcd_backlight(s_bl);
-            last_key = t; dirty = 1; next_list = 0; was = lcd_keys();
-            printf("lcd-hub: the screen is back at the hub%s\n", s_bl ? "" : " (dark)");
+            if (touring && lcd_hub_recalled()) {      /* the tour: the next server, or off after the long timeout */
+                was = lcd_keys(); dirty = 1; next_list = 0;
+                if (s_timeout > 0 && t - last_key >= (long)s_timeout * 1000) {
+                    touring = 0; s_bl = 0; lcd_backlight(0);
+                    printf("lcd-hub: no key for %d s: the screen is off\n", s_timeout);
+                } else if (tour_next(&tour_at)) { tour_until = t + s_tour_each * 1000L; continue; }
+                else { touring = 0; s_bl = 1; lcd_backlight(1); }
+            } else {
+                touring = 0;
+                s_bl = !lcd_hub_taken_dark();
+                lcd_backlight(s_bl);
+                last_key = t; dirty = 1; next_list = 0; was = lcd_keys();
+                printf("lcd-hub: the screen is back at the hub%s\n", s_bl ? "" : " (dark)");
+            }
         }
         if (t >= next_list) { s_n = lcd_hub_servers(s_sv, 16); next_list = t + 2000; dirty = 1; }
         k = lcd_keys();
@@ -230,6 +266,15 @@ int lcd_hub_main(int argc, char **argv)
         if ((ev & LCD_UP) && s_n) { s_sel = (s_sel + s_n - 1) % s_n; dirty = 1; }
         if ((ev & LCD_DOWN) && s_n) { s_sel = (s_sel + 1) % s_n; dirty = 1; }
         if (ev & (LCD_K1 | LCD_PRESS)) { open_sel(); dirty = 1; if (!lcd_hub_holding()) continue; }
+        if (s_bl && !touring && s_tour_after > 0 && t - last_key >= s_tour_after * 1000L && t >= tour_retry) {   /* left alone: the tour */
+            tour_at = -1;
+            if (tour_next(&tour_at)) {
+                touring = 1; tour_until = t + s_tour_each * 1000L;
+                printf("lcd-hub: no key for %d s: touring the servers' screens\n", s_tour_after);
+                continue;
+            }
+            tour_retry = t + 5000;              /* none running: look again in 5 s */
+        }
         if (s_bl && (dirty || t >= next_draw)) {
             draw(); lcd_flush(s_fb);
             dirty = 0; next_draw = t + 1000;

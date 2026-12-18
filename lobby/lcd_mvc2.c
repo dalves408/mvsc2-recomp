@@ -1098,7 +1098,7 @@ static unsigned injected(void)
     {
         const char *k = s_inj[s_inj_at++];
         if (!strcmp(k, "shot")) { draw(); if (lcd_hub_holding()) lcd_flush(s_fb); shot(); return 0; }
-        for (i = 0; i < 8; i++) if (!strcmp(k, names[i])) return 1u << i;
+        for (i = 0; i < 8; i++) if (!strcmp(k, names[i])) { lcd_hub_touch(); return 1u << i; }   /* as a real key: a hub's visit stays */
     }
     return 0;
 }
