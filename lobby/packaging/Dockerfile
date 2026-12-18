@@ -7,7 +7,8 @@ FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake gcc libc6-dev make \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY CMakeLists.txt embed.cmake mvc2_lobby.c lobby_crypto.c lobby_web.c lobby_stats.c lobby_tray_linux.c lobby_qr.c webui.html ./
+COPY CMakeLists.txt embed.cmake mvc2_lobby.c lobby_crypto.c lobby_web.c lobby_stats.c lobby_tray_linux.c lobby_qr.c lcd_mvc2.c webui.html ./
+COPY lcdserverhub/ lcdserverhub/
 COPY packaging/mvc2-server.png packaging/
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && strip build/mvc2_lobby
 

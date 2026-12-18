@@ -44,7 +44,19 @@ else()
     target_link_libraries(mvc2_lobby PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
     target_compile_definitions(mvc2_lobby PRIVATE _GNU_SOURCE)                            # pipe2, accept4
     target_compile_options(mvc2_lobby PRIVATE -Wall -Wextra -O2 $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)   # truncating copies into fixed fields are intended (GCC)
-    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c;${CMAKE_CURRENT_SOURCE_DIR}/lobby_qr.c")
+    # The Pi's LCD HAT: the hub shared with the other game servers (lcdserverhub/, from github.com/dalves408/lcdserverhub;
+    # change it there, then update this copy) and its installer script, built in; the room's own screens are lcd_mvc2.c.
+    include(lcdserverhub/lcdserverhub.cmake)
+    target_sources(mvc2_lobby PRIVATE ${LCDSERVERHUB_SOURCES})
+    target_include_directories(mvc2_lobby PRIVATE ${LCDSERVERHUB_DIR})
+    set(HUBSH ${LCDSERVERHUB_DIR}/install/lcd-hub-install.sh)
+    set(HUBSH_H ${CMAKE_CURRENT_BINARY_DIR}/generated/lcd_hub_install_sh.h)
+    add_custom_command(OUTPUT ${HUBSH_H}
+        COMMAND ${CMAKE_COMMAND} -DIN=${HUBSH} -DOUT=${HUBSH_H} -DNAME=LCD_HUB_INSTALL_SH -P ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
+        DEPENDS ${HUBSH} ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
+        COMMENT "Building the LCD hub's installer into the server")
+    target_sources(mvc2_lobby PRIVATE ${HUBSH_H})
+    set_property(SOURCE mvc2_lobby.c APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/lobby_tray_linux.c;${CMAKE_CURRENT_SOURCE_DIR}/lobby_qr.c;${CMAKE_CURRENT_SOURCE_DIR}/lcd_mvc2.c;${LCDSERVERHUB_DIR}/lcd_hub.h;${LCDSERVERHUB_DIR}/lcd_draw.h;${LCDSERVERHUB_DIR}/lcd_font.h;${HUBSH_H}")
     # the tray's icon, beside the program
     configure_file(packaging/mvc2-server.png ${CMAKE_BINARY_DIR}/mvc2-server.png COPYONLY)
 endif()
