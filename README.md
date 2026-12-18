@@ -1,5 +1,7 @@
 # mvsc2-recomp
 
+[![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU)
+
 A static recompilation of **Marvel vs. Capcom 2 (Original Xbox, NTSC-U)** to a native Windows x64 program.
 
 The game's Xbox executable is disassembled and translated to C, then built with MSVC against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads. It is not an emulator: the game's code runs directly on your CPU.
