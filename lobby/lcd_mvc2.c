@@ -1118,7 +1118,7 @@ static void *lcd_thread(void *arg)
             if (held) { held = 0; home(); s_unlocked = 0; s_has_pending = 0; }
             inj = injected();                   /* the test hook still works, for a shot */
             (void)inj;
-            tick.tv_nsec = 100000000;
+            tick.tv_nsec = 25000000;              /* a hand-off here is served within 25 ms */
             nanosleep(&tick, NULL);
             continue;
         }
