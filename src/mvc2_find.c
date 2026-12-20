@@ -10,6 +10,12 @@
  *     (netbird status --json) when installed. ZeroTier, Hamachi, Radmin and SoftEther also pass the broadcasts.
  * A server heard on several of this PC's networks is listed once (its reply's id=), at the address others can use
  * too. Twice, 700 ms apart, then it listens until 2.2 s have passed. One search at a time, on its own thread.
+ *
+ * The public server is asked too. Its address is built in scrambled (CMakeLists.txt, generated/mvc2_pubsrv.h) and is
+ * never shown or logged: everywhere else it is the word "public" (the address line, settings.ini, --lobby, the
+ * logs), which mvc2_public_resolve turns into the address only where a socket needs it (mvc2_room.c connect_to,
+ * mvc2_netplay.c lob_init). MVC2_PUBLIC_SERVER in the environment stands in for it (a test server), "off" for none.
+ * When it answers it is listed first, so the F1 menu's address line gets it when nothing else was typed.
  */
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -26,7 +32,7 @@
 #define FIND_MAX    16
 #define TARGET_MAX  6000
 
-typedef struct { char addr[64], name[48], id[24]; int players, max, rank; } Found;
+typedef struct { char addr[64], name[48], id[24]; int players, max, rank, pub; } Found;
 
 static CRITICAL_SECTION s_cs;
 static volatile LONG s_init, s_state;          /* 0 never, 1 searching, 2 done */
@@ -35,6 +41,76 @@ static int s_nfound;
 static uint32_t s_targets[TARGET_MAX];         /* IPv4, network order */
 static int s_ntargets;
 static int s_port = 7400;
+static struct sockaddr_in s_pub_to;            /* the public server, looked up at the search's start (0: none) */
+
+#ifdef MVC2_HAVE_PUBSRV
+#include "mvc2_pubsrv.h"
+#endif
+#define PUBLIC_NAME "public"
+
+/* The public server's real address into out; 0 if there is none. */
+static int public_addr(char *out, size_t n)
+{
+    const char *v = getenv("MVC2_PUBLIC_SERVER");
+    if (v) { if (!*v || !_stricmp(v, "off")) return 0; snprintf(out, n, "%s", v); return 1; }
+#ifdef MVC2_HAVE_PUBSRV
+    {
+        size_t i;
+        if (n <= MVC2_PUBSRV_LEN) return 0;
+        for (i = 0; i < MVC2_PUBSRV_LEN; i++) out[i] = (char)(MVC2_PUBSRV_E[i] ^ MVC2_PUBSRV_K[i] ^ ((i * 37 + 11) & 255));
+        out[i] = 0;
+        return 1;
+    }
+#else
+    (void)out; (void)n;
+    return 0;
+#endif
+}
+
+/* The public server as the player sees it: "public", or "" when this build has none. */
+const char *mvc2_public_server(void)
+{
+    char a[64];
+    int ok = public_addr(a, sizeof a);
+    SecureZeroMemory(a, sizeof a);
+    return ok ? PUBLIC_NAME : "";
+}
+
+/* An address as typed into the one a socket uses: "public" (any case, maybe with :port) becomes the public server's
+ * address; anything else is copied. Never log what it gives for "public". */
+void mvc2_public_resolve(const char *addr, char *out, size_t n)
+{
+    size_t k = sizeof PUBLIC_NAME - 1;
+    if (!_strnicmp(addr, PUBLIC_NAME, k) && (addr[k] == 0 || addr[k] == ':') && public_addr(out, n)) {
+        if (addr[k] == ':' && !strchr(out, ':')) snprintf(out + strlen(out), n - strlen(out), "%s", addr + k);
+        return;
+    }
+    snprintf(out, n, "%s", addr);
+}
+
+/* Looks the public server up (IPv4) into s_pub_to; 0 if there is none or it has no address. */
+static int public_lookup(void)
+{
+    char p[64], host[64], port[8] = "7400";
+    const char *c;
+    struct addrinfo hints, *res = NULL;
+    int ok;
+    memset(&s_pub_to, 0, sizeof s_pub_to);
+    if (!public_addr(p, sizeof p)) return 0;
+    c = strrchr(p, ':');
+    if (c && c != p && !strchr(c + 1, ']')) {
+        snprintf(host, sizeof host, "%.*s", (int)(c - p), p);
+        snprintf(port, sizeof port, "%s", c + 1);
+    } else snprintf(host, sizeof host, "%s", p);
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    ok = !getaddrinfo(host, port, &hints, &res) && res;
+    if (ok) { memcpy(&s_pub_to, res->ai_addr, sizeof s_pub_to); freeaddrinfo(res); }
+    else fprintf(stderr, "[FIND] the public server cannot be looked up (no internet?)\n");
+    SecureZeroMemory(p, sizeof p); SecureZeroMemory(host, sizeof host);
+    return ok;
+}
 
 static void add_target(uint32_t ip)
 {
@@ -214,11 +290,15 @@ static void parse_reply(const char *t, const struct sockaddr_in *from)
     if (port == 7400) snprintf(f.addr, sizeof f.addr, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
     else snprintf(f.addr, sizeof f.addr, "%u.%u.%u.%u:%d", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255, port);
     if (!f.name[0]) snprintf(f.name, sizeof f.name, "MvC2 room");
+    if (s_pub_to.sin_family && from->sin_addr.s_addr == s_pub_to.sin_addr.s_addr && from->sin_port == s_pub_to.sin_port) {
+        snprintf(f.addr, sizeof f.addr, "%s", PUBLIC_NAME);   /* never its address */
+        f.pub = 1;
+    }
     /* The address to keep when one server answers on several (this PC's LAN, VPN and virtual adapters): a home
      * network's first, then a VPN's or a public one, then 172.16/12 (Hyper-V's and WSL's switches), this PC last. */
     {
         uint32_t a = ip >> 24, b = ip >> 16 & 255;
-        f.rank = a == 127 ? 0 : (a == 172 && b >= 16 && b < 32) ? 1 : (a == 192 && b == 168) || a == 10 ? 3 : 2;
+        f.rank = f.pub ? 4 : a == 127 ? 0 : (a == 172 && b >= 16 && b < 32) ? 1 : (a == 192 && b == 168) || a == 10 ? 3 : 2;
     }
     EnterCriticalSection(&s_cs);
     for (i = 0; i < s_nfound; i++) {
@@ -229,6 +309,8 @@ static void parse_reply(const char *t, const struct sockaddr_in *from)
         if (same) { if (f.rank > o->rank) *o = f; break; }
     }
     if (i == s_nfound && s_nfound < FIND_MAX) s_found[s_nfound++] = f;
+    for (i = 1; i < s_nfound; i++)                  /* the public server first */
+        if (s_found[i].pub && !s_found[0].pub) { Found t = s_found[0]; s_found[0] = s_found[i]; s_found[i] = t; }
     LeaveCriticalSection(&s_cs);
 }
 
@@ -241,6 +323,7 @@ static DWORD WINAPI find_thread(LPVOID unused)
     DWORD t0, nonce = GetTickCount() ^ (GetCurrentProcessId() << 16);
     (void)unused;
     nb = make_targets(bc, 32);
+    public_lookup();
     memcpy(q, "MVQ1", 4);
     memcpy(q + 4, &nonce, 4);
     s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -261,6 +344,7 @@ static DWORD WINAPI find_thread(LPVOID unused)
         to.sin_addr.s_addr = INADDR_BROADCAST;
         sendto(s, (const char *)q, 8, 0, (struct sockaddr *)&to, sizeof to);
         for (i = 0; i < nb; i++) { to.sin_addr.s_addr = bc[i]; sendto(s, (const char *)q, 8, 0, (struct sockaddr *)&to, sizeof to); }
+        if (s_pub_to.sin_family) sendto(s, (const char *)q, 8, 0, (struct sockaddr *)&s_pub_to, sizeof s_pub_to);
         for (i = 0; i < s_ntargets; i++) {
             to.sin_addr.s_addr = s_targets[i];
             sendto(s, (const char *)q, 8, 0, (struct sockaddr *)&to, sizeof to);
@@ -323,7 +407,9 @@ int mvc2_find_get(int i, char *addr, size_t an, char *desc, size_t dn)
         Found *f = &s_found[i];
         if (addr) snprintf(addr, an, "%s", f->addr);
         if (desc) {
-            if (f->max > 0) snprintf(desc, dn, "%s (%d/%d)", f->name, f->players, f->max);
+            if (f->pub && f->max > 0) snprintf(desc, dn, "Public: %s (%d/%d)", f->name, f->players, f->max);
+            else if (f->pub) snprintf(desc, dn, "Public: %s (%d)", f->name, f->players);
+            else if (f->max > 0) snprintf(desc, dn, "%s (%d/%d)", f->name, f->players, f->max);
             else snprintf(desc, dn, "%s (%d)", f->name, f->players);
         }
         ok = 1;

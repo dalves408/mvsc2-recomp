@@ -123,6 +123,11 @@ typedef int sock_t;
 #define IDLE_MS        20000         /* nothing from a client for this long: gone */
 #define PING_MS        2000
 #define HELLO_MS       10000         /* time to send the hello after connecting */
+#define PER_IP_CONN    8             /* connections from one address at once (a household behind one router; this PC
+                                      * and the load test are not counted) */
+#define FIND_PER_SEC   4             /* "MVQ1" answers to one address a second: the answer is bigger than the
+                                      * question, so a forged sender could otherwise aim it at someone */
+#define RELAY_BPS      (96u << 10)   /* relayed bytes a second from one player (a match needs about 20 KB/s) */
 #define REPORT_WAIT_MS 30000         /* after one player's result, time for the other's */
 #define CHAT_KEEP      100           /* chat lines sent to someone joining */
 #define CHAT_LEN       300
@@ -523,6 +528,7 @@ typedef struct {
     struct sockaddr_in6 udp[2];   /* each player's netplay socket as this server sees it (registered over UDP) */
     int udp_known[2];
     uint64_t relayed[2];      /* bytes relayed from each side */
+    int relay_capped[2];      /* a side sent more than RELAY_BPS (said once in the log) */
     int stage;                /* the stage, 0-16 */
     char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
@@ -1482,6 +1488,19 @@ static void addr_text(const struct sockaddr_storage *ss, char *out, size_t n)
     } else inet_ntop(AF_INET, &((const struct sockaddr_in *)ss)->sin_addr, out, (socklen_t)n);
 }
 
+/* This machine: 127/8 or ::1, as IPv4 or IPv4-mapped. */
+static int addr_is_loopback(const struct sockaddr_storage *ss)
+{
+    static const uint8_t v4map[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+    if (ss->ss_family == AF_INET) return (ntohl(((const struct sockaddr_in *)ss)->sin_addr.s_addr) >> 24) == 127;
+    if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+        if (!memcmp(a6->sin6_addr.s6_addr, v4map, 12)) return a6->sin6_addr.s6_addr[12] == 127;
+        return IN6_IS_ADDR_LOOPBACK(&a6->sin6_addr);
+    }
+    return 0;
+}
+
 /* ---- VPNs --------------------------------------------------------------------------------------------------------
  * The game port answers on every network this machine has (IPv4 and IPv6), so a player reaches the room through any
  * VPN the machine is on. Some VPNs have address ranges of their own, which the web UI's "vpn" access trusts, but
@@ -1616,6 +1635,36 @@ static int udp_same(const struct sockaddr_in6 *a, const struct sockaddr_in6 *b)
 {
     return a->sin6_port == b->sin6_port && !memcmp(&a->sin6_addr, &b->sin6_addr, sizeof a->sin6_addr);
 }
+/* An address may have FIND_PER_SEC answers to "MVQ1" a second (a small table by hash: two addresses sharing a slot
+ * share the allowance, which only slows a search down). */
+static int find_allowed(const struct sockaddr_in6 *from)
+{
+    static struct { uint8_t a[16]; uint64_t sec; int n; } t[512];
+    uint32_t h = 2166136261u;
+    uint64_t sec = now_ms() / 1000;
+    int i;
+    for (i = 0; i < 16; i++) h = (h ^ from->sin6_addr.s6_addr[i]) * 16777619u;
+    h %= 512;
+    if (t[h].sec != sec || memcmp(t[h].a, from->sin6_addr.s6_addr, 16)) {
+        memcpy(t[h].a, from->sin6_addr.s6_addr, 16);
+        t[h].sec = sec;
+        t[h].n = 0;
+    }
+    return ++t[h].n <= FIND_PER_SEC;
+}
+/* A player's relay allowance: RELAY_BPS, saved up for at most a second. */
+static int relay_allowed(int side, int n)
+{
+    static uint64_t t_last[2];
+    static double room[2];
+    uint64_t t = now_ms();
+    room[side] += (double)(t - t_last[side]) * RELAY_BPS / 1000.0;
+    if (room[side] > RELAY_BPS) room[side] = RELAY_BPS;
+    t_last[side] = t;
+    if (room[side] < n) return 0;
+    room[side] -= n;
+    return 1;
+}
 static void udp_drain(void)
 {
     static const uint8_t v4map[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
@@ -1630,6 +1679,7 @@ static void udp_drain(void)
         if (n == 8 && !memcmp(b, "MVQ1", 4)) {          /* a game looking for rooms on its networks (the F1 menu) */
             char t[200];
             int len;
+            if (!find_allowed(&from)) continue;
             memcpy(t, "MVQR", 4);
             memcpy(t + 4, b + 4, 4);                    /* the asker's nonce */
             len = 8 + snprintf(t + 8, sizeof t - 8, "proto=%d\nname=%s\nplayers=%d\nmax=%d\nport=%d\nid=%s\n", PROTO, S.name,
@@ -1683,6 +1733,11 @@ static void udp_drain(void)
         for (side = 0; side < 2; side++) if (g_m.udp_known[side] && udp_same(&g_m.udp[side], &from)) break;
         if (side == 2 || !g_m.udp_known[!side] || n < 8) continue;
         if (!g_m.relayed[0] && !g_m.relayed[1]) logf_("match %u: relaying the players' packets (no direct connection between them)", g_m.id);
+        if (!relay_allowed(side, n)) {
+            if (!g_m.relay_capped[side]) logf_("match %u: player %d sends more than the relay passes on (%u KB/s): the rest dropped", g_m.id, side + 1, RELAY_BPS >> 10);
+            g_m.relay_capped[side] = 1;
+            continue;
+        }
         g_m.relayed[side] += (uint64_t)n;
         sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_m.udp[!side], sizeof g_m.udp[!side]);
     }
@@ -1698,6 +1753,18 @@ static void on_accept(sock_t ls)
         if (s == SOCK_BAD) return;
         for (i = 0; i < MAX_CONN && g_c[i].used; i++) ;
         if (i == MAX_CONN) { sock_close(s); continue; }
+        if (!S.test_unlimited && !addr_is_loopback(&ss)) {
+            char ip[64];
+            int k, same = 0;
+            addr_text(&ss, ip, sizeof ip);
+            for (k = 0; k < MAX_CONN; k++) if (g_c[k].used && !strcmp(g_c[k].ip, ip)) same++;
+            if (same >= PER_IP_CONN) {
+                static uint64_t t_said;
+                if (now_ms() - t_said > 60000) { t_said = now_ms(); logf_("%s has %d connections open already: more refused", ip, same); }
+                sock_close(s);
+                continue;
+            }
+        }
         set_nonblock(s);
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
         memset(&g_c[i], 0, sizeof g_c[i]);

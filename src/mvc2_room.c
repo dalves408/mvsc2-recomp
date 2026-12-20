@@ -197,12 +197,15 @@ static void send_msg(char type, const void *d, size_t n)
 static void send_text(char type, const char *s) { send_msg(type, s, strlen(s)); }
 
 /* ---- the connection thread ---------------------------------------------------------------------------------------- */
-static SOCKET connect_to(const char *addr)
+static SOCKET connect_to(const char *typed)
 {
-    char host[256], port[16] = "7400";
-    const char *c = strrchr(addr, ':');
+    extern void mvc2_public_resolve(const char *addr, char *out, size_t n);
+    char addr[256], host[256], port[16] = "7400";
+    const char *c;
     struct addrinfo hints, *res = NULL, *ai;
     SOCKET s = INVALID_SOCKET;
+    mvc2_public_resolve(typed, addr, sizeof addr);   /* "public": the public server, whose address is never shown */
+    c = strrchr(addr, ':');
     if (c && !strchr(c + 1, ']') && strchr(addr, ':') == c) {      /* host:port (an IPv6 address needs [..]:port) */
         snprintf(host, sizeof host, "%.*s", (int)(c - addr), addr);
         snprintf(port, sizeof port, "%s", c + 1);

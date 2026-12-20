@@ -112,6 +112,37 @@ set(GAME_SOURCES
 #   src/recomp/recomp_types.h        - register model, ICALL macros, MEM helpers
 
 enable_language(RC)
+# The public room server (mvc2_find.c, mvc2_public_resolve): its address is the first line of
+# private/public_server.txt, which git ignores. It goes into the game only scrambled with a key made at each
+# configure (generated/mvc2_pubsrv.h, in the build folder), so it is in neither the source nor the program's strings.
+set(MVC2_PUBSRV_FILE ${CMAKE_CURRENT_SOURCE_DIR}/private/public_server.txt)
+set(MVC2_PUBSRV_H ${CMAKE_CURRENT_BINARY_DIR}/generated/mvc2_pubsrv.h)
+file(REMOVE ${MVC2_PUBSRV_H})
+if(EXISTS ${MVC2_PUBSRV_FILE})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MVC2_PUBSRV_FILE})
+    file(STRINGS ${MVC2_PUBSRV_FILE} _pub LIMIT_COUNT 1)
+    string(STRIP "${_pub}" _pub)
+    string(LENGTH "${_pub}" _n)
+    if(_n GREATER 0 AND _n LESS 64)
+        set(_key "")
+        set(_enc "")
+        math(EXPR _last "${_n} - 1")
+        foreach(_i RANGE ${_last})
+            string(RANDOM LENGTH 2 ALPHABET 0123456789ABCDEF _k)
+            string(SUBSTRING "${_pub}" ${_i} 1 _ch)
+            string(HEX "${_ch}" _c)
+            math(EXPR _e "0x${_c} ^ 0x${_k} ^ ((${_i} * 37 + 11) & 255)" OUTPUT_FORMAT HEXADECIMAL)
+            string(APPEND _key "0x${_k},")
+            string(APPEND _enc "${_e},")
+        endforeach()
+        file(WRITE ${MVC2_PUBSRV_H} "#define MVC2_PUBSRV_LEN ${_n}\nstatic const unsigned char MVC2_PUBSRV_K[] = {${_key}};\nstatic const unsigned char MVC2_PUBSRV_E[] = {${_enc}};\n")
+        add_compile_definitions(MVC2_HAVE_PUBSRV=1)
+        message(STATUS "Public room server: built in (scrambled)")
+    endif()
+else()
+    message(STATUS "Public room server: none (no private/public_server.txt)")
+endif()
+
 add_executable(${PROJECT_NAME} WIN32
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
