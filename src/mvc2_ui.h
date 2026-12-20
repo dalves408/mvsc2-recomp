@@ -73,6 +73,8 @@ void ui_option_row(HDC dc, const UiFonts *f, const RECT *row, const char *label,
 
 /* A button. primary: the red one (Save, Yes). */
 void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int primary, int selected, int hover);
+void ui_pad_glyph(HDC dc, const UiFonts *f, int cx, int cy, int rad, char letter);   /* A, B, X, Y: a face button */
+void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, char letter, int primary, int selected, int hover);
 
 /* A dark box with wrapped text in it (the guide's description boxes). Returns the height used. */
 int  ui_note_box(HDC dc, const UiFonts *f, const RECT *r, const char *text);

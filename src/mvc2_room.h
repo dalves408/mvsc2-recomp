@@ -8,7 +8,7 @@
 #define ROOM_CHAT   200
 
 typedef struct { int num; char name[40]; int ping, streak; char flags[8]; } RoomPerson;   /* flags: P playing, W winner, M muted, A away */
-typedef struct { uint32_t id; int from; char name[40]; char text[320]; int deleted; } RoomChat;
+typedef struct { uint32_t id; int from; char name[40]; char text[320]; int deleted, admin; } RoomChat;   /* admin: the operator's */
 
 typedef struct {
     int connected;
@@ -37,6 +37,7 @@ int  mvc2_room_view_copy(RoomView *out);        /* a copy, any thread; 0 when no
 const char *mvc2_room_name_of(int num);
 int  mvc2_room_line_pos(void);                 /* 1-based, 0 when not in line */
 void mvc2_room_ready(int on);
+int  mvc2_room_game_fight(void);   /* the room's game is in a fight (solo, or an attract demo) */
 void mvc2_room_chat(const char *text);
 uint32_t mvc2_room_build(void);
 

@@ -45,7 +45,7 @@ main { flex:1; padding:14px; max-width:1100px; width:100%; margin:0 auto; }
 .btns { display:flex; gap:8px; flex-wrap:wrap; }
 .chat { display:flex; flex-direction:column; gap:2px; max-height:60vh; overflow:auto; }
 .msg { padding:6px 4px; display:flex; gap:8px; align-items:flex-start; border-bottom:1px solid var(--line); }
-.msg .who { font-weight:600; white-space:nowrap; } .msg .srv { color:var(--warn); }
+.msg .who { font-weight:600; white-space:nowrap; } .msg .srv { color:var(--warn); } .msg .adm { color:#ff5a5a; } .msg.admin .t { color:#ffe0e0; font-weight:600; }
 .msg .t { flex:1; word-break:break-word; }
 .inline { display:flex; gap:8px; margin-top:10px; } .inline input { flex:1; }
 table { width:100%; border-collapse:collapse; font-size:14px; }
@@ -248,9 +248,9 @@ function lineTab(m) {
 }
 
 function chatTab(m) {
-  m.innerHTML = `<div class="card"><h2>Chat</h2><div class="chat">${S.chat.map(c => `<div class="msg"><span class="who ${c.from ? '' : 'srv'}">${esc(c.name)}</span>
+  m.innerHTML = `<div class="card"><h2>Chat</h2><div class="chat">${S.chat.map(c => `<div class="msg${c.admin ? ' admin' : ''}"><span class="who ${c.admin ? 'adm' : c.from ? '' : 'srv'}">${esc(c.name)}</span>
       <span class="t">${esc(c.text)}</span>${c.from ? `<button class="small danger" data-del="${c.id}" title="Remove">✕</button>` : ''}</div>`).join('') || '<div class="sub">No messages yet.</div>'}</div>
-    <form class="inline" id="sayForm"><input id="sayText" maxlength="300" placeholder="Post as Server" autocomplete="off"><button class="primary">Send</button></form></div>`;
+    <form class="inline" id="sayForm"><input id="sayText" maxlength="300" placeholder="Post as Admin" autocomplete="off"><button class="primary">Send</button></form></div>`;
   m.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { if (confirm('Remove this message for everyone?')) act({ a:'delmsg', id:b.dataset.del }); });
   $('sayForm').onsubmit = e => { e.preventDefault(); const t = $('sayText').value.trim(); if (t) { act({ a:'say', text:t }); $('sayText').value = ''; chatStick = true; } };
 }
@@ -397,6 +397,12 @@ function settingsTab(m) {
     <div><label>Matches run with everything unlocked (from the next match)</label><select data-k="unlock_all"><option value="1" ${r.unlock_all ? 'selected' : ''}>On</option><option value="0" ${r.unlock_all ? '' : 'selected'}>Off</option></select></div>
     <div><label>Games go to the character select by themselves (from the next match)</label><select data-k="auto_versus"><option value="1" ${r.auto_versus ? 'selected' : ''}>On</option><option value="0" ${r.auto_versus ? '' : 'selected'}>Off</option></select></div>
     <div><label>Message of the day</label><input data-k="motd" value="${esc(r.motd)}" maxlength="255"></div></div>
+    <h2 style="margin-top:16px">Chat</h2><div class="sub">Against spam, for lines from the game and from phones alike. A refused line is a strike;
+      enough strikes within a minute mute the player for a while (moderators can unmute them early).</div><div class="grid2">
+    ${f('chat_burst', 'Most messages in a row (1-20)', 'number', 'min="1" max="20"')}${f('chat_window', '...within this many seconds', 'number', 'min="1" max="120"')}
+    ${f('chat_repeat_secs', 'Same message again blocked for (s, 0 = allowed)', 'number', 'min="0" max="600"')}${f('chat_max_len', 'Longest message (characters, 10-300)', 'number', 'min="10" max="300"')}
+    ${f('chat_strikes', 'Strikes within a minute before a mute (0 = never)', 'number', 'min="0" max="20"')}${f('chat_mute_mins', 'Spam mute length (min, 0 = never)', 'number', 'min="0" max="1440"')}
+    <div><label>Website links in chat</label><select data-k="chat_no_links"><option value="1" ${r.chat_no_links ? 'selected' : ''}>Blocked</option><option value="0" ${r.chat_no_links ? '' : 'selected'}>Allowed</option></select></div></div>
     <h2 style="margin-top:16px">Stages</h2><div class="grid2">
     <div><label>The stages matches are played on (from the next match)</label><select id="stMode">
       <option value="all" ${stMode === 'all' ? 'selected' : ''}>Random: any stage (the game picks)</option>

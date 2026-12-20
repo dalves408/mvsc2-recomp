@@ -131,6 +131,7 @@ typedef int sock_t;
 #define REPORT_WAIT_MS 30000         /* after one player's result, time for the other's */
 #define CHAT_KEEP      100           /* chat lines sent to someone joining */
 #define CHAT_LEN       300
+#define CHAT_BURST_MAX 20            /* the most the chat_burst setting allows */
 #define NAME_LEN       24
 #define BUTTONS_DEFAULT "012367450"  /* the game's Button Config defaults (the hello's buttons=) */
 
@@ -247,6 +248,12 @@ typedef struct {
     int port;
     int max_players;      /* 2..16 */
     int streak_cap;       /* 0 = off */
+    /* chat, against spam (the game's lines and its phone's alike; the operator's web UI changes them):
+     * at most chat_burst lines in chat_window seconds; the same line again within chat_repeat_secs refused (0 off);
+     * lines cut at chat_max_len characters; chat_strikes refusals within a minute mute the player for chat_mute_mins
+     * (either 0: never) */
+    int chat_burst, chat_window, chat_repeat_secs, chat_max_len, chat_strikes, chat_mute_mins;
+    int chat_no_links;    /* 1: lines with a website link refused (http://, www., example.com) */
     int select_secs;      /* character select time limit */
     int start_secs;       /* time for both players' games to reach the match */
     int match_mins;       /* a match longer than this is void */
@@ -290,6 +297,13 @@ static void settings_defaults(void)
     S.unlock_all = 1;
     S.auto_versus = 1;
     S.resume_secs = 60;
+    S.chat_burst = 5;
+    S.chat_window = 5;
+    S.chat_repeat_secs = 30;
+    S.chat_max_len = CHAT_LEN;
+    S.chat_strikes = 3;
+    S.chat_mute_mins = 5;
+    S.chat_no_links = 1;
 }
 
 static void settings_save(void)
@@ -310,6 +324,11 @@ static void settings_save(void)
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
     fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
     fprintf(f, "stages=%s\n", S.stages);
+    fprintf(f, "# chat against spam: at most chat_burst lines in chat_window seconds; the same line again within chat_repeat_secs\n"
+               "# refused (0 = allowed); lines cut at chat_max_len characters; chat_strikes refused lines within a minute mute\n"
+               "# the player for chat_mute_mins minutes (0 = never); chat_no_links=1 refuses lines with website links\n");
+    fprintf(f, "chat_burst=%d\nchat_window=%d\nchat_repeat_secs=%d\nchat_max_len=%d\nchat_strikes=%d\nchat_mute_mins=%d\nchat_no_links=%d\n",
+            S.chat_burst, S.chat_window, S.chat_repeat_secs, S.chat_max_len, S.chat_strikes, S.chat_mute_mins, S.chat_no_links);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -324,6 +343,13 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "port")) S.port = clampi(atoi(v), 1, 65535);
     else if (!strcmp(k, "max_players")) S.max_players = clampi(atoi(v), 2, ROOM_LIMIT);
     else if (!strcmp(k, "streak_cap")) S.streak_cap = clampi(atoi(v), 0, 20);
+    else if (!strcmp(k, "chat_burst")) S.chat_burst = clampi(atoi(v), 1, CHAT_BURST_MAX);
+    else if (!strcmp(k, "chat_window")) S.chat_window = clampi(atoi(v), 1, 120);
+    else if (!strcmp(k, "chat_repeat_secs")) S.chat_repeat_secs = clampi(atoi(v), 0, 600);
+    else if (!strcmp(k, "chat_max_len")) S.chat_max_len = clampi(atoi(v), 10, CHAT_LEN);
+    else if (!strcmp(k, "chat_strikes")) S.chat_strikes = clampi(atoi(v), 0, 20);
+    else if (!strcmp(k, "chat_mute_mins")) S.chat_mute_mins = clampi(atoi(v), 0, 1440);
+    else if (!strcmp(k, "chat_no_links")) S.chat_no_links = atoi(v) ? 1 : 0;
     else if (!strcmp(k, "select_secs")) S.select_secs = clampi(atoi(v), 10, 120);
     else if (!strcmp(k, "start_secs")) S.start_secs = clampi(atoi(v), 30, 600);
     else if (!strcmp(k, "match_mins")) S.match_mins = clampi(atoi(v), 5, 120);
@@ -492,7 +518,11 @@ typedef struct {
     int ping_ms;
     int streak;
     int muted;
-    uint64_t chat_t[5];      /* when its last 5 messages came: at most 5 in 5 s */
+    uint64_t chat_t[CHAT_BURST_MAX];   /* when its last lines came, the newest last (the chat_burst setting) */
+    char chat_last[CHAT_LEN + 1];      /* its last line and when (chat_repeat_secs) */
+    uint64_t chat_last_t;
+    int strikes;                       /* lines refused since strike_t (chat_strikes within a minute: a mute) */
+    uint64_t strike_t, mute_until;     /* mute_until: muted for spamming until then (the operator's mute is muted) */
     int closing;             /* send what is queued, then close */
     char token[33];          /* lets its game come back after a restart (the hello's resume=) */
     int away;                /* its connection dropped: kept for RESUME_MS (no socket) */
@@ -534,7 +564,9 @@ typedef struct {
 } Match;
 static Match g_m;
 
-typedef struct { uint32_t id; int from; char name[NAME_LEN + 1]; char text[CHAT_LEN + 1]; long long when; int deleted; } ChatLine;
+/* from: the sender's number, 0 for the room itself; admin: an operator's message (the web UI's Chat, the console's say),
+ * shown as "Admin" in its own colour. */
+typedef struct { uint32_t id; int from; char name[NAME_LEN + 1]; char text[CHAT_LEN + 1]; long long when; int deleted, admin; } ChatLine;
 static ChatLine g_chat[CHAT_KEEP];
 static int g_nchat, g_chat_pos;
 static uint32_t g_chat_seq;
@@ -576,15 +608,15 @@ static void send_all(char type, const void *d, size_t n, int except_num)
 static void chat_line_text(Buf *b, const ChatLine *l)
 {
     char h[96];
-    snprintf(h, sizeof h, "id=%u\nfrom=%d\nname=", l->id, l->from);
+    snprintf(h, sizeof h, "id=%u\nfrom=%d\n%sname=", l->id, l->from, l->admin ? "admin=1\n" : "");
     buf_add(b, h, strlen(h));
     buf_add(b, l->name, strlen(l->name));
     buf_add(b, "\ntext=", 6);
     buf_add(b, l->text, strlen(l->text));
 }
 
-/* A chat line from someone (from = their number) or the server (from = 0), to everyone. */
-static void chat_post(int from, const char *name, const char *text)
+/* A chat line from someone (from = their number), the server (from = 0) or an operator (admin), to everyone. */
+static void chat_post_as(int from, const char *name, const char *text, int admin)
 {
     ChatLine *l = &g_chat[g_chat_pos];
     Buf b = { 0 };
@@ -592,6 +624,7 @@ static void chat_post(int from, const char *name, const char *text)
     l->from = from;
     l->when = (long long)time(NULL);
     l->deleted = 0;
+    l->admin = admin;
     snprintf(l->name, sizeof l->name, "%s", name);
     snprintf(l->text, sizeof l->text, "%s", text);
     g_chat_pos = (g_chat_pos + 1) % CHAT_KEEP;
@@ -599,7 +632,22 @@ static void chat_post(int from, const char *name, const char *text)
     chat_line_text(&b, l);
     send_all('C', b.p, b.n, -1);
     buf_free(&b);
-    logf_("chat %s: %s", from ? name : "[server]", text);
+    logf_("chat %s: %s", from ? name : admin ? "[admin]" : "[server]", text);
+}
+static void chat_post(int from, const char *name, const char *text) { chat_post_as(from, name, text, 0); }
+static void chat_admin(const char *text) { chat_post_as(0, "Admin", text, 1); }
+
+/* Names kept for the room's own lines, so nobody can pass for them: Admin, Server (any case, spaces and brackets around). */
+static int name_reserved(const char *name)
+{
+    static const char *const kept[] = { "admin", "server", "administrator", "moderator", "operator" };
+    char t[NAME_LEN + 1];
+    size_t i, n = 0;
+    for (i = 0; name[i] && n < NAME_LEN; i++)
+        if (isalnum((unsigned char)name[i])) t[n++] = (char)tolower((unsigned char)name[i]);
+    t[n] = 0;
+    for (i = 0; i < sizeof kept / sizeof kept[0]; i++) if (!strcmp(t, kept[i])) return 1;
+    return 0;
 }
 
 static void server_say(const char *fmt, ...)
@@ -666,7 +714,7 @@ static void send_room(void)
         if (++k > 32) continue;                    /* only the load test has more (test_unlimited) */
         if (in_match(c->num)) fl[f++] = 'P';
         if (g_champ == c->num) fl[f++] = 'W';
-        if (c->muted) fl[f++] = 'M';
+        if (c->muted || c->mute_until) fl[f++] = 'M';
         if (c->away) fl[f++] = 'A';
         fl[f] = 0;
         snprintf(t, sizeof t, "p=%d\t%s\t%d\t%d\t%s\n", c->num, c->name, c->ping_ms, c->streak, fl);
@@ -931,6 +979,7 @@ static int act_mute(int num, int on, const char *by)
     Client *c = by_num(num);
     if (!c) return 0;
     c->muted = on;
+    if (!on) c->mute_until = 0;                         /* an unmute ends a spam mute too */
     action_log(by, "%s %s (%s)", on ? "muted" : "unmuted", c->name, c->install);
     g_dirty = 1;
     return 1;
@@ -1171,6 +1220,7 @@ static void on_hello(Client *c, const char *text)
     if (!kv_get(text, "name", name, sizeof name)) name[0] = 0;
     clean_text(name, sizeof name);
     if (!name[0]) { refuse(c, "no name"); return; }
+    if (name_reserved(name)) { refuse(c, "that name is kept for the room's own messages: pick another (F1, ONLINE, Your name)"); return; }
     if (kv_get(text, "port", v, sizeof v)) c->netport = clampi(atoi(v), 1, 65535); else c->netport = 7000;
     if (!kv_get(text, "build", v, sizeof v) || !v[0]) { refuse(c, "no game build"); return; }
     if ((ban = ban_find(c->install, c->ip)) != NULL) {
@@ -1196,6 +1246,9 @@ static void on_hello(Client *c, const char *text)
             c->streak = o->streak;
             c->muted = o->muted;
             memcpy(c->chat_t, o->chat_t, sizeof c->chat_t);
+            memcpy(c->chat_last, o->chat_last, sizeof c->chat_last);
+            c->chat_last_t = o->chat_last_t;
+            c->strikes = o->strikes; c->strike_t = o->strike_t; c->mute_until = o->mute_until;
             memset(o, 0, sizeof *o);
             send_welcome(c, 0);
             buttons_hello(c, text, name);
@@ -1234,17 +1287,105 @@ static void on_hello(Client *c, const char *text)
     g_dirty = 1;
 }
 
+/* A line only this player sees, from the room. */
+static void chat_tell(Client *c, const char *fmt, ...)
+{
+    char t[CHAT_LEN + 1], m[CHAT_LEN + 64];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    snprintf(m, sizeof m, "id=0\nfrom=0\nname=Server\ntext=%s", t);
+    send_text(c, 'C', m);
+}
+
+/* A refused line counts against the player: chat_strikes of them within a minute, a mute for chat_mute_mins. */
+static void chat_strike(Client *c, const char *why)
+{
+    uint64_t now = now_ms();
+    if (now - c->strike_t > 60000) { c->strikes = 0; c->strike_t = now; }
+    if (S.chat_strikes && S.chat_mute_mins && ++c->strikes >= S.chat_strikes) {
+        c->mute_until = now + (uint64_t)S.chat_mute_mins * 60000u;
+        c->strikes = 0;
+        server_say("%s is muted for %d minute%s for spamming the chat", c->name, S.chat_mute_mins, S.chat_mute_mins == 1 ? "" : "s");
+        action_log("server", "muted %s (%s) for %d min for spamming the chat", c->name, c->install, S.chat_mute_mins);
+        g_dirty = 1;
+        return;
+    }
+    chat_tell(c, "%s", why);
+}
+
+static int same_text(const char *a, const char *b)       /* the same line, whatever the case and the spaces */
+{
+    for (;;) {
+        while (*a == ' ') a++;
+        while (*b == ' ') b++;
+        if (!*a || !*b) return !*a && !*b;
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+}
+
+/* A website link in a line: http:// or https:// or www., or a name ending in a known top-level domain
+ * (example.com, discord.gg/x); "1.5", "lol...ok" and "e.g." are not. */
+static int has_link(const char *t)
+{
+    static const char *tld[] = { "com", "net", "org", "io", "gg", "tv", "me", "co", "us", "uk", "de", "ru", "cn", "jp", "br",
+        "fr", "it", "nl", "eu", "ca", "au", "in", "es", "pl", "info", "biz", "xyz", "app", "dev", "ly", "be", "to", "link",
+        "site", "online", "live", "club", "shop", "store", "top", "gl", "cc", "ws", "su", "pw", "tk", "ml", "ga", "cf",
+        "gq", "zip", "mov", "click", "win", "vip", "bet", "fun", "games", "chat", "lol", "pro", "mobi", "tech", "page", "ai", "sh" };
+    char l[CHAT_LEN + 1];
+    size_t i, n;
+    for (n = 0; t[n] && n < CHAT_LEN; n++) l[n] = (char)tolower((unsigned char)t[n]);
+    l[n] = 0;
+    if (strstr(l, "http://") || strstr(l, "https://") || strstr(l, "www.") || strstr(l, "://")) return 1;
+    for (i = 1; i + 1 < n; i++) {
+        size_t k, j, e;
+        if (l[i] != '.' || !isalnum((unsigned char)l[i - 1])) continue;
+        for (e = i + 1; e < n && isalpha((unsigned char)l[e]); e++) {}
+        if (e < n && (isalnum((unsigned char)l[e]) || l[e] == '-')) continue;   /* the part after the dot goes on: not a name */
+        for (j = 0; j < sizeof tld / sizeof tld[0]; j++) {
+            k = strlen(tld[j]);
+            if (e - (i + 1) == k && !memcmp(l + i + 1, tld[j], k)) return 1;
+        }
+    }
+    return 0;
+}
+
 static void on_chat(Client *c, const char *text)
 {
-    char t[CHAT_LEN + 1];
+    char t[CHAT_LEN + 1], why[120];
     uint64_t now = now_ms();
-    if (c->muted) { send_text(c, 'C', "id=0\nfrom=0\nname=Server\ntext=You are muted"); return; }
-    if (c->chat_t[0] && now - c->chat_t[0] < 5000) { send_text(c, 'C', "id=0\nfrom=0\nname=Server\ntext=Slow down: at most 5 messages in 5 seconds"); return; }
-    memmove(&c->chat_t[0], &c->chat_t[1], 4 * sizeof c->chat_t[0]);
-    c->chat_t[4] = now;
+    int first = CHAT_BURST_MAX - S.chat_burst;           /* the oldest of the last chat_burst lines */
+    if (c->muted) { chat_tell(c, "You are muted"); return; }
+    if (c->mute_until > now) {
+        unsigned left = (unsigned)((c->mute_until - now + 59999) / 60000);
+        chat_tell(c, "You are muted for spamming: %u more minute%s", left, left == 1 ? "" : "s");
+        return;
+    }
     snprintf(t, sizeof t, "%s", text);
     clean_text(t, sizeof t);
-    if (t[0]) chat_post(c->num, c->name, t);
+    if ((int)strlen(t) > S.chat_max_len) t[S.chat_max_len] = 0;   /* cut (a UTF-8 letter cut in two shows as one mark) */
+    if (!t[0]) return;
+    if (c->chat_t[first] && now - c->chat_t[first] < (uint64_t)S.chat_window * 1000u) {
+        snprintf(why, sizeof why, "Slow down: at most %d message%s in %d second%s", S.chat_burst, S.chat_burst == 1 ? "" : "s",
+                 S.chat_window, S.chat_window == 1 ? "" : "s");
+        chat_strike(c, why);
+        return;
+    }
+    if (S.chat_no_links && has_link(t)) {
+        chat_strike(c, "Links aren't allowed in chat");
+        return;
+    }
+    if (S.chat_repeat_secs && c->chat_last_t && now - c->chat_last_t < (uint64_t)S.chat_repeat_secs * 1000u && same_text(t, c->chat_last)) {
+        chat_strike(c, "You just said that");
+        return;
+    }
+    memmove(&c->chat_t[0], &c->chat_t[1], (CHAT_BURST_MAX - 1) * sizeof c->chat_t[0]);
+    c->chat_t[CHAT_BURST_MAX - 1] = now;
+    snprintf(c->chat_last, sizeof c->chat_last, "%s", t);
+    c->chat_last_t = now;
+    chat_post(c->num, c->name, t);
 }
 
 static void on_status(Client *c, const char *text)
@@ -1415,7 +1556,7 @@ static void console_cmd(char *line)
                "accounts | passwd <account> <new password> (the web UI's accounts) | quit\n"
                "(<n> is the person's number in status)\n");
     } else if (!strcmp(line, "status")) console_status();
-    else if (!strcmp(line, "say")) { if (*arg) chat_post(0, "Server", arg); }
+    else if (!strcmp(line, "say")) { if (*arg) chat_admin(arg); }
     else if (!strcmp(line, "kick")) printf("%s\n", act_kick(num, rest, "console") ? "kicked" : "no such person");
     else if (!strcmp(line, "ban")) {
         char *why = strchr(rest, ' ');
@@ -1814,6 +1955,11 @@ static void tick(void)
     for (i = 0; i < MAX_CONN; i++) {
         Client *c = &g_c[i];
         if (!c->used) continue;
+        if (c->mute_until && now >= c->mute_until && c->num) {   /* a spam mute over */
+            c->mute_until = 0;
+            chat_tell(c, "You can chat again");
+            g_dirty = 1;
+        }
         if (c->away) {
             if (now - c->t_away > (uint64_t)S.resume_secs * 1000u) { logf_("%s did not come back", c->name); room_leave(c, "left"); client_close(c, 0); }
             continue;

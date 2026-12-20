@@ -95,6 +95,7 @@ set(GAME_SOURCES
     src/mvc2_room.c
     src/mvc2_art.c
     src/mvc2_panel.c
+    src/mvc2_phone.c
     src/mvc2_find.c
     src/mvc2_fighters.c
     src/mvc2_bot_moves.c
@@ -143,7 +144,16 @@ else()
     message(STATUS "Public room server: none (no private/public_server.txt)")
 endif()
 
+# The phone chat page the room's window serves to phones on this PC's network (src/mvc2_phone.c).
+set(PHONE_CHAT_H ${CMAKE_CURRENT_BINARY_DIR}/generated/phone_chat_html.h)
+add_custom_command(OUTPUT ${PHONE_CHAT_H}
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/resources/phone_chat.html -DOUT=${PHONE_CHAT_H} -DNAME=PHONE_HTML
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/lobby/embed.cmake
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/resources/phone_chat.html ${CMAKE_CURRENT_SOURCE_DIR}/lobby/embed.cmake
+    COMMENT "Building the phone chat page into the game")
+
 add_executable(${PROJECT_NAME} WIN32
+    ${PHONE_CHAT_H}
     ${GAME_SOURCES}
     ${RECOMP_GEN_SOURCES}
     resources/mvc2.rc
