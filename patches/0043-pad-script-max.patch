@@ -1,0 +1,18 @@
+diff --git a/src/usb/usb_gamepad.c b/src/usb/usb_gamepad.c
+--- a/src/usb/usb_gamepad.c
++++ b/src/usb/usb_gamepad.c
+@@ -305,8 +305,12 @@ static uint8_t synthetic_buttons(void)
+  * how long a screen takes to appear depends on how much the software
+  * rasteriser has to draw.
+  *
+- * Like RECOMP_PAD_PRESS this is a bring-up tool, off unless set. */
+-#define PAD_SCRIPT_MAX 256
++ * Like RECOMP_PAD_PRESS this is a bring-up tool, off unless set.
++ *
++ * Long enough for a half-hour soak (a press every 1.5 s is 1,200 steps); 256
++ * dropped everything after the first few minutes, silently, and the title then
++ * sat on whatever screen it had reached. */
++#define PAD_SCRIPT_MAX 16384
+ 
+ typedef struct {
+     unsigned long at_ms, hold_ms;

@@ -542,6 +542,41 @@ void mvc2_music_resend(void)
     }
 }
 
+/* ---- the music streams' fatal error (sub_00200F20) ------------------------------------------------------------------
+ * The music is CRI ADX streams fed through ring buffers. Handing a chunk back to a ring (sub_002011D0: ring, side 0 or 1,
+ * chunk {address, size}) checks that the chunk is the one the ring expects next; when it is not, or the side is neither,
+ * the ring's error handler is called with -3. The game leaves the library's default handler there, sub_00200F20, which
+ * is `jmp $`: the game stops for good (players' "freezes"; docs/STATUS.md had it as a decompression error). On the
+ * console's one CPU it never fires, so it is a sign of two threads at one ring. This records what the handler was
+ * given, the ring and the chunk, so the next report says which ring and how far off; then it stops as the original
+ * does (asleep, not spinning). The freeze report repeats the record (mvc2_ring_error_line). */
+static char s_ringerr[1024];
+const char *mvc2_ring_error_line(void) { return s_ringerr[0] ? s_ringerr : NULL; }
+static void ring_error_trap(void)
+{
+    uint32_t sp = g_esp, ring = KM32(sp + 0x1C), side = KM32(sp + 0x20), chunk = KM32(sp + 0x24);
+    uint32_t r[16] = {0}, c[2] = {0}, cap, exp = 0, got = 0;
+    int n, k;
+    __try {
+        for (k = 0; k < 16; k++) r[k] = KM32(ring + 4u * k);
+        c[0] = KM32(chunk); c[1] = KM32(chunk + 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    cap = r[8];                                              /* ring +0x20: its size; +0x1C its start */
+    if (cap && (side == 0 || side == 1)) {
+        exp = (uint32_t)(((int32_t)(cap - c[1] + r[side ? 6 : 5])) % (int32_t)cap);
+        got = (uint32_t)(((int32_t)(c[0] - r[7])) % (int32_t)cap);
+    }
+    n = snprintf(s_ringerr, sizeof s_ringerr,
+                 "[RINGERR] music stream ring %08X side %u: chunk %08X+%X (at %X, expected %X), code %d, from %08X, "
+                 "host thread %lu | ring:", ring, side, c[0], c[1], got, exp, (int)KM32(sp + 8), KM32(sp + 0x18),
+                 GetCurrentThreadId());
+    for (k = 0; k < 16 && n > 0 && n < (int)sizeof s_ringerr - 10; k++)
+        n += snprintf(s_ringerr + n, sizeof s_ringerr - n, " %08X", r[k]);
+    fprintf(stderr, "%s\n", s_ringerr);
+    fflush(stderr);
+    for (;;) Sleep(1000);                                    /* the original: jmp $ */
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*
@@ -557,6 +592,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
      * spin steals ~half the core from the real guest threads. Sleep instead. */
     if (xbox_va == 0x001FFFF0u && !getenv("RECOMP_IDLE_SPIN")) return idle_thread_nospin;
     if (xbox_va == 0x00207770u) return music_setvol;
+    if (xbox_va == 0x00200F20u) return ring_error_trap;
     { static int no_jt = -1; if (no_jt < 0) no_jt = getenv("RECOMP_NO_JT") != NULL; if (no_jt) return (recomp_func_t)0; }
     switch (xbox_va) {
     case 0x000281A0u: return jt_000281A0;
