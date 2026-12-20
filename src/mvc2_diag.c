@@ -420,6 +420,7 @@ static void guest_state(int verbose)
     __except (EXCEPTION_EXECUTE_HANDLER) { memset(a, 0xEE, sizeof a); }
     putf("[FREEZE] streaming 593BA8..593BDC: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n",
          a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    { extern const char *mvc2_ring_error_line(void); const char *e = mvc2_ring_error_line(); if (e) putf("%s\n", e); }
     if (!verbose) return;
     { /* [STALLD3D]: the D3D pushbuffer-space wait (sub_002895C0: KeWait on device+0x1964) */
         extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
