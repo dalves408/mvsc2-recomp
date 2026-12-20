@@ -297,12 +297,12 @@ static void settings_defaults(void)
     S.unlock_all = 1;
     S.auto_versus = 1;
     S.resume_secs = 60;
-    S.chat_burst = 5;
-    S.chat_window = 5;
-    S.chat_repeat_secs = 30;
+    S.chat_burst = 8;
+    S.chat_window = 10;
+    S.chat_repeat_secs = 10;
     S.chat_max_len = CHAT_LEN;
-    S.chat_strikes = 3;
-    S.chat_mute_mins = 5;
+    S.chat_strikes = 6;
+    S.chat_mute_mins = 2;
     S.chat_no_links = 1;
 }
 
