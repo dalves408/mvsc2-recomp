@@ -1267,6 +1267,7 @@ int mvc2_room_game_pad(uint32_t b, int playing)
     static uint32_t lb = ~0u;
     static int lp = -1;
     playing = (playing != 0) | (mvc2_match_on() ? 2 : 0);    /* bit 1: a fight is on (solo too): X and Y are the game's */
+    playing |= (mvc2_prompt_style() + 1) << 2 | (mvc2_prompt_pad_style() + 1) << 5;   /* bits 2-4, 5-7: the devices (prompts) */
     if (b != lb || playing != lp) {
         uint8_t d[5];
         memcpy(d, &b, 4); d[4] = (uint8_t)playing;
@@ -1460,7 +1461,22 @@ static void lobby_from_game(Msg *m)
         if (m->n && m->d[0] == '2') { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
         else if (m->n && m->d[0] == 'T') { extern int mvc2_panel_chat_key(void); mvc2_panel_chat_key(); }
         break;
-    case 'p': if (m->n >= 5) { memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4] & 1; s_gfight = m->d[4] >> 1 & 1; } break;
+    case 'p':
+        if (m->n >= 5) {
+            uint32_t old = s_gpad;
+            memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4] & 1; s_gfight = m->d[4] >> 1 & 1;
+            {   /* the game's device in use, for the prompts: when it changes, or at a press in the game (this window's
+                 * own keys count too, in between) */
+                static int last = -1;
+                int st = m->d[4] >> 2 & 7, pst = m->d[4] >> 5 & 7;
+                if (st * 8 + pst != last || (s_gpad & ~old)) {
+                    if (pst) mvc2_prompt_set(pst - 1);      /* the pad (and its kind)... */
+                    if (st) mvc2_prompt_set(st - 1);        /* ...then what is in use, maybe the keyboard */
+                    last = st * 8 + pst;
+                }
+            }
+        }
+        break;
     case 'L':                                               /* the F1 menu: another room, or none */
         snprintf(s_switch, sizeof s_switch, "%.*s", (int)m->n, (const char *)m->d);
         s_switch_set = 1;
@@ -2411,6 +2427,7 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         toggle_fullscreen();
         return 0;
     case WM_KEYDOWN:                                          /* only while the game's window does not have the keyboard */
+        mvc2_prompt_key();
         if (w == VK_F11 && !(l & (1 << 30))) toggle_fullscreen();
         else if (w == VK_F2 && !(l & (1 << 30))) { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
         return 0;

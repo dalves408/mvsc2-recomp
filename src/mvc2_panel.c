@@ -13,8 +13,8 @@
  *
  * Chat with only a controller (the letter dial, after NHL Hitz Pro's lobby): Back opens it when this game is not
  * playing in the match (watching, or waiting in the room). The d-pad or stick points at one of 8 slices of 4 letters,
- * and A, B, X, Y type the letter drawn where that button sits; White deletes (held: again and again), Black adds a
- * space, LT switches capitals, RT takes the suggested word, Start sends, Back closes it. The pads do nothing in the
+ * and A, B, X, Y type the letter drawn where that button sits; LB (the Xbox's Black) deletes (held: again and again),
+ * RB (White) adds a space, LT switches capitals, RT takes the suggested word, Start sends, Back closes it. The pads do nothing in the
  * game while it is open (mvc2_panel_pad, from the pad hook).
  */
 #include <windows.h>
@@ -138,6 +138,11 @@ int mvc2_panel_pad(uint32_t b, int playing)
     if (IN_GAME()) return mvc2_room_game_pad(b, playing);
     s_dprev = b;
     if (!s_wnd) return 0;
+    {   /* the prompts follow the device in use (the game tells which with the pads: mvc2_room.c 'p') */
+        static int last = -1;
+        int st = mvc2_prompt_style() * 8 + mvc2_prompt_pad_style();
+        if (st != last) { last = st; InvalidateRect(s_wnd, NULL, FALSE); }
+    }
     if (!s_dial) {
         if (s_drelease) { if (!(b & 0xFFFFu)) InterlockedExchange(&s_drelease, 0); return 1; }
         if ((press & (PAD_X | PAD_Y)) && !playing && !s_typing && !mvc2_room_game_fight()) {
@@ -181,11 +186,11 @@ int mvc2_panel_pad(uint32_t b, int playing)
         dial_put(c);
         changed = 1;
     }
-    if (press & PAD_WHITE) { size_t n = strlen(s_dtext); if (n) s_dtext[n - 1] = 0; s_drep = GetTickCount() + 400; changed = 1; }
-    else if ((b & PAD_WHITE) && (LONG)(GetTickCount() - s_drep) >= 0) {
+    if (press & PAD_BLACK) { size_t n = strlen(s_dtext); if (n) s_dtext[n - 1] = 0; s_drep = GetTickCount() + 400; changed = 1; }
+    else if ((b & PAD_BLACK) && (LONG)(GetTickCount() - s_drep) >= 0) {   /* LB held: deletes again and again */
         size_t n = strlen(s_dtext); if (n) s_dtext[n - 1] = 0; s_drep = GetTickCount() + 70; changed = 1;
     }
-    if (press & PAD_BLACK) { dial_put(" "); changed = 1; }
+    if (press & PAD_WHITE) { dial_put(" "); changed = 1; }                  /* RB: a space */
     if (press & PAD_LT) { s_dcaps ^= 1; changed = 1; }
     if (press & PAD_RT) {
         const char *w = dial_word(s_dtext);
@@ -219,7 +224,11 @@ int mvc2_panel_pad(uint32_t b, int playing)
 /* The dial in a square of side d at (x, y), and the keys under it. */
 static void draw_dial(HDC dc, int x, int y, int d)
 {
-    static const COLORREF KEYC[4] = { RGB(64, 176, 72), RGB(214, 52, 52), RGB(44, 112, 226), RGB(236, 196, 28) };
+    static const COLORREF XBC[4] = { RGB(64, 176, 72), RGB(214, 52, 52), RGB(44, 112, 226), RGB(236, 196, 28) };
+    static const COLORREF PSC[4] = { RGB(84, 140, 214), RGB(224, 72, 72), RGB(214, 76, 196), RGB(40, 180, 140) };
+    static const COLORREF NIC[4] = { RGB(90, 96, 120), RGB(90, 96, 120), RGB(90, 96, 120), RGB(90, 96, 120) };
+    int pst = mvc2_prompt_pad_style();
+    const COLORREF *KEYC = pst == PR_PS4 || pst == PR_PS5 ? PSC : pst == PR_NINTENDO ? NIC : XBC;   /* by the pad's colours */
     static const int DX[4] = { 0, 1, -1, 0 }, DY[4] = { 1, 0, 0, -1 };    /* A bottom, B right, X left, Y top */
     const double PI = 3.14159265358979;
     double cx = x + d / 2.0, cy = y + d / 2.0, R = d / 2.0 - 2, r0 = d * 0.15;
@@ -252,15 +261,16 @@ static void draw_dial(HDC dc, int x, int y, int d)
         double off = (i == sel ? 0.17 : 0.12) * R;
         for (k = 0; k < 4; k++) {
             char t[2] = { DIAL[i][k], 0 };
-            int lx = (int)(mx + DX[k] * off), ly = (int)(my + DY[k] * off), rr = (int)(R * 0.085);
+            int q = (ui_face_swap & 1) && k < 2 ? k ^ 1 : (ui_face_swap & 2) && k >= 2 ? 5 - k : k;   /* where its button is */
+            int lx = (int)(mx + DX[q] * off), ly = (int)(my + DY[q] * off), rr = (int)(R * 0.085);
             RECT r = { lx - rr - 4, ly - rr - 4, lx + rr + 4, ly + rr + 4 };
             if (caps && t[0] >= 'a' && t[0] <= 'z') t[0] = (char)(t[0] - 32);
             if (i == sel) {
-                HBRUSH br = CreateSolidBrush(KEYC[k]), ob = (HBRUSH)SelectObject(dc, br);
+                HBRUSH br = CreateSolidBrush(KEYC[q]), ob = (HBRUSH)SelectObject(dc, br);
                 HPEN np = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
                 Ellipse(dc, lx - rr - 2, ly - rr - 2, lx + rr + 3, ly + rr + 3);
                 SelectObject(dc, np); SelectObject(dc, ob); DeleteObject(br);
-                SetTextColor(dc, k == 3 ? UI_BOX : UI_WHITE);
+                SetTextColor(dc, q == 3 && KEYC == XBC ? UI_BOX : UI_WHITE);
             } else
                 SetTextColor(dc, i % 2 ? UI_WHITE : UI_TEXT);
             DrawTextA(dc, t, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -462,7 +472,7 @@ static void paint(HDC dc, int w, int h)
     else if (pos) snprintf(t, sizeof t, "Leave the line (you're %d%s)", pos, pos == 1 ? "st" : pos == 2 ? "nd" : pos == 3 ? "rd" : "th");
     else snprintf(t, sizeof t, "Ready: get in line");
     if (playing) ui_button(dc, &s_f, &s_btn, t, 0, 0, 0);
-    else ui_button_glyph(dc, &s_f, &s_btn, t, pos ? 'X' : 'Y', !pos, 0, s_hover_btn);   /* the pad's button for it */
+    else ui_button_glyph(dc, &s_f, &s_btn, t, pos ? "X" : "Y", mvc2_prompt_style(), !pos, 0, s_hover_btn);   /* the pad's button */
     if (playing) SetRectEmpty(&s_btn);
     y += ui_px(&s_f, 40) + pad;
     /* the line */
@@ -518,18 +528,19 @@ static void paint(HDC dc, int w, int h)
         }
         if (d > 60) draw_dial(dc, (w - d) / 2, top, d);
         kr.left = pad; kr.right = w - pad; kr.top = top + d + ui_px(&s_f, 4); kr.bottom = kr.top + fl;
-        snprintf(t, sizeof t, "A B X Y: type    White: delete");
-        ui_text(dc, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        kr.top += fl; kr.bottom += fl;
-        snprintf(t, sizeof t, "Black: space    LT: %s", s_dcaps ? "small letters" : "capitals");
-        ui_text(dc, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        kr.top += fl; kr.bottom += fl;
-        snprintf(t, sizeof t, "Start: send    Back: close");
-        ui_text(dc, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        kr.top += fl; kr.bottom += fl;
-        if (word) {
-            snprintf(t, sizeof t, "RT: %s", word);
-            ui_text(dc, s_f.fine, UI_YELLOW, &kr, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        {   /* the pad's own buttons: the dial is for a pad only */
+            int ps = mvc2_prompt_pad_style();
+            ui_prompt_text(dc, &s_f, s_f.fine, UI_DIM, &kr, "{A} {B} {X} {Y} type    {LB} delete", DT_CENTER | DT_VCENTER, ps);
+            kr.top += fl; kr.bottom += fl;
+            snprintf(t, sizeof t, "{RB} space    {LT} %s", s_dcaps ? "small letters" : "capitals");
+            ui_prompt_text(dc, &s_f, s_f.fine, UI_DIM, &kr, t, DT_CENTER | DT_VCENTER, ps);
+            kr.top += fl; kr.bottom += fl;
+            ui_prompt_text(dc, &s_f, s_f.fine, UI_DIM, &kr, "{START} send    {BACK} close", DT_CENTER | DT_VCENTER, ps);
+            kr.top += fl; kr.bottom += fl;
+            if (word) {
+                snprintf(t, sizeof t, "{RT} %s", word);
+                ui_prompt_text(dc, &s_f, s_f.fine, UI_YELLOW, &kr, t, DT_CENTER | DT_VCENTER, ps);
+            }
         }
         {
             RECT eb = { pad - ui_px(&s_f, 4), boxt, w - pad + ui_px(&s_f, 4), h - ui_px(&s_f, 30) }, tr;
@@ -544,7 +555,8 @@ static void paint(HDC dc, int w, int h)
             }
         }
         row.top = h - ui_px(&s_f, 30); row.bottom = h - ui_px(&s_f, 6);
-        ui_text(dc, s_f.fine, UI_DIM, &row, "Stick or d-pad: point at the letters", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        ui_prompt_text(dc, &s_f, s_f.fine, UI_DIM, &row, "Stick or {DPAD} point at the letters", DT_LEFT | DT_VCENTER,
+                       mvc2_prompt_pad_style());
         return;
     }
     {
@@ -557,13 +569,17 @@ static void paint(HDC dc, int w, int h)
         ui_round(dc, &eb, ui_px(&s_f, 6), UI_BOX, s_typing ? UI_YELLOW : UI_BOX_EDGE, s_typing ? 2 : 1);
     }
     row.top = h - ui_px(&s_f, 30); row.bottom = h - ui_px(&s_f, 6);
-    ui_text(dc, s_f.fine, UI_DIM, &row, s_typing ? "Enter sends, Esc goes back to the game" :
-            playing ? "T: chat    F2: hide this panel" : "T or Back on a pad: chat    F2: hide this panel",
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    {   /* the device in use: its keys, or the pad's button (the pad cannot chat while it plays) */
+        int st = mvc2_prompt_style();
+        ui_prompt_text(dc, &s_f, s_f.fine, UI_DIM, &row, s_typing ? "{k:Enter} send    {k:Esc} back to the game"
+                       : playing || st == PR_KEYS ? "{k:T} chat    {k:F2} hide this panel" : "{BACK} chat",
+                       DT_LEFT | DT_VCENTER, st);
+    }
 }
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_KEYDOWN || m == WM_LBUTTONDOWN) mvc2_prompt_key();   /* typing: the keyboard's prompts */
     if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
         if (w == VK_RETURN) {
             char t[400];
@@ -634,6 +650,7 @@ static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        mvc2_prompt_key();
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
         if (PtInRect(&s_btn, p)) mvc2_room_ready(!line_pos(&s_v));
         else if (PtInRect(&s_phone_btn, p) || (s_phone_show && PtInRect(&s_qr_box, p))) {

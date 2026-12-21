@@ -173,12 +173,13 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
        /* ROOM (IT_SEARCH: the search's state, when there is no list; IT_SRV0..: the servers found; IT_FIND: the button) */
        IT_FW,                                                     /* ROOM and DIRECT: open Windows Firewall for the game */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
-       IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_BDEF,       /* CONTROLS: the 12 moves, COMMAND, the defaults */
+       IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_SWAP, IT_BDEF,   /* CONTROLS: the 12 moves, COMMAND, the face buttons'
+                                                                         * swap (mvc2_prompt.c), the defaults */
        IT_DELAY,
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
-#define LAYOUT_ROWS 14                   /* the most lines a tab has; the buttons go under them */
+#define LAYOUT_ROWS 15                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
     "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
@@ -186,7 +187,7 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "Open the firewall",
     "Netplay", "Host's address", "Start",
     "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
-    "HP + HK", "Partner A + B", "Taunt", "Command", "DEFAULT SETTINGS",
+    "HP + HK", "Partner A + B", "Taunt", "Command", "Swap buttons", "DEFAULT SETTINGS",
     "Input delay",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
@@ -340,6 +341,7 @@ static int set_count(int i)
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
     case IT_BCMD: return 2;
+    case IT_SWAP: return 4;
     case IT_MUSIC: case IT_SFX: return 21;                              /* 0-100 % in steps of 5 */
     case IT_NMODE: return mvc2_net_session() ? 0 : 2;                  /* Host, Join */
     }
@@ -359,6 +361,7 @@ static int set_get(int i)
     case IT_STRETCH: return s_stretch;
     case IT_VSYNC: return s_vsync;
     case IT_RUMBLE: return mvc2_rumble_strong_setting();
+    case IT_SWAP: return mvc2_face_swap();
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
     case IT_MUSIC: return (mvc2_music_volume() + 2) / 5;
@@ -388,7 +391,7 @@ static const char *set_text(int i)
         mvc2_buttons_mine(c);
         t[0] = 0;
         for (k = 0; k < 8; k++)
-            if (c[k] == i - IT_ACT0) snprintf(t + strlen(t), sizeof t - strlen(t), "%s%s", t[0] ? " + " : "", BTN_NAME[k]);
+            if (c[k] == i - IT_ACT0) snprintf(t + strlen(t), sizeof t - strlen(t), "%s{%s}", t[0] ? " + " : "", BTN_NAME[k]);
         return t[0] ? t : "None";
     }
     switch (i) {
@@ -481,6 +484,7 @@ static const char *set_text(int i)
         return t;
     }
     case IT_BCMD: return BTN_CMD[v & 1];
+    case IT_SWAP: { static const char *const SW[4] = { "Off", "A and B", "X and Y", "A and B, X and Y" }; return SW[v & 3]; }
     case IT_NSTART: {
         static char t[96];
         char a[64];
@@ -510,6 +514,7 @@ static void set_put(int i, int v)
     case IT_VSYNC: s_vsync = v; cfg_put("vsync", v); gpu_present_set_vsync(v); break;
     case IT_HIRES: s_hires = v; cfg_put("hires_textures", v); break;
     case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
+    case IT_SWAP: mvc2_face_swap_set(v); break;
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
     case IT_MUSIC: mvc2_music_volume_set(v * 5); break;
@@ -636,7 +641,7 @@ static void canvas_end(Canvas *c, int dx, int dy, int dw, int dh)
  * size and scaled to the game window, so every line fits a 640x480 window too. */
 #define SET_BASE_W 790                   /* 600 of settings, the art column to their right */
 #define SET_CONTENT_W 600
-#define SET_BASE_H 667
+#define SET_BASE_H 698
 #define ROW_PITCH 31                     /* a settings line and the gap under it */
 #define QUIT_BASE_W 640
 #define QUIT_CONTENT_W 470
@@ -723,23 +728,27 @@ static void settings_hint(char *msg, size_t n)
 {
     char who[340];
     const char *here = room_now();
-    int port = net_get("port", 7000);
+    int port = net_get("port", 7000), kb = mvc2_prompt_style() == PR_KEYS;
+    const char *ok = kb ? "{k:Enter}" : "{A}", *tabs = kb ? "{k:Tab}" : "{LB} {RB}";
     if (here) snprintf(who, sizeof who, "You are in the room at %s. ", here); else who[0] = 0;
     if (s_osk) {
-        snprintf(msg, n, "On-screen keyboard: A types, B deletes, X space, Y shift, Start done. The keyboard and mouse work too.");
+        snprintf(msg, n, kb ? "On-screen keyboard: click the keys, or type. {k:Enter} done."
+                            : "On-screen keyboard: {A} types, {B} deletes, {X} space, {Y} shift, {START} done.");
         return;
     }
     switch (s_sel) {
     case IT_NAME:
-        snprintf(msg, n, "%sThe name others see in a room. Type it (Backspace deletes), or press A for the on-screen keyboard.", who);
+        snprintf(msg, n, kb ? "%sThe name others see in a room. Type it ({k:Backspace} deletes); click it again for the on-screen "
+                              "keyboard." : "%sThe name others see in a room. {A}: the on-screen keyboard.", who);
         return;
     case IT_ADDR:
-        snprintf(msg, n, "%sThe server's address: an IP address or a name, with :port if it is not 7400. Type it (A: on-screen "
-                 "keyboard), or let Search fill it in.", who);
+        snprintf(msg, n, kb ? "%sThe server's address: an IP address or a name, with :port if it is not 7400. Type it, or let "
+                              "Search fill it in." : "%sThe server's address: an IP address or a name, with :port if it is not "
+                              "7400. {A}: the on-screen keyboard; or let Search fill it in.", who);
         return;
     case IT_SEARCH: case IT_FIND: case IT_SRV0: case IT_SRV0 + 1: case IT_SRV0 + 2: case IT_SRV_LAST:
         if (is_srv_row(s_sel))
-            snprintf(msg, n, "%sA, Enter or a click puts this server in the address line; then Join now.%s", who,
+            snprintf(msg, n, "%s%s or a click puts this server in the address line; then Join now.%s", who, ok,
                      mvc2_find_count() > SRV_ROWS ? " Left/Right: more servers." : "");
         else if (mvc2_find_state() == 2 && !mvc2_find_count())
             snprintf(msg, n, "%sNo server answered. One on the internet, or behind a firewall that blocks UDP port 7400, is not "
@@ -749,7 +758,7 @@ static void settings_hint(char *msg, size_t n)
                      "in the address. Pick another server from the list under the address.", who);
         return;
     case IT_JOIN:
-        snprintf(msg, n, "%sPress twice to join: the game starts again in the server's room. LB/RB or Tab: the other tabs.", who);
+        snprintf(msg, n, "%s%s twice to join: the game starts again in the server's room. %s the other tabs.", who, ok, tabs);
         return;
     case IT_FW:
         switch (mvc2_fw_state()) {
@@ -766,7 +775,7 @@ static void settings_hint(char *msg, size_t n)
         }
         return;
     case IT_LEAVE:
-        snprintf(msg, n, "%sPress twice to leave the room; the game starts again on its own.", who);
+        snprintf(msg, n, "%s%s twice to leave the room; the game starts again on its own.", who, ok);
         return;
     case IT_MUSIC:
         snprintf(msg, n, "How loud the game's music is, from off to full; sound effects and voices stay as they are. "
@@ -778,25 +787,31 @@ static void settings_hint(char *msg, size_t n)
                  "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
                  : "The game is paused while this menu is open: you hear the change when it closes.");
         return;
+    case IT_SWAP:
+        snprintf(msg, n, "For a controller whose buttons are the other way round: A and B (the bottom and right buttons) trade "
+                 "places, and/or X and Y (left and top), everywhere: in the game, this menu and the room's chat. The button "
+                 "icons follow. Left/Right changes it.");
+        return;
     case IT_BCMD:
         snprintf(msg, n, "COMMAND, the game's own option: Long gives you more time to finish a special move's motion "
                  "(about 10 frames more). Left/Right changes it.");
         return;
     case IT_BDEF:
-        snprintf(msg, n, "Puts the game's own buttons back: X Light Punch, Y Heavy Punch, A Light Kick, B Heavy Kick, RB LP + HP, "
-                 "LB LK + HK, LT Partner A, RT Partner B; Command Normal.");
+        snprintf(msg, n, "Puts the game's own buttons back: {X} Light Punch, {Y} Heavy Punch, {A} Light Kick, {B} Heavy Kick, "
+                 "{RB} LP + HP, {LB} LK + HK, {LT} Partner A, {RT} Partner B; Command Normal.");
         return;
     default:
         if (!is_act_row(s_sel)) break;
         if (s_capture == s_sel)
-            snprintf(msg, n, "Press the button for %s on your controller (or its key on the keyboard). Start, Back or Esc "
-                     "cancels. A button that already had a move swaps with it.", SET_LABEL[s_sel]);
+            snprintf(msg, n, kb ? "Press the key for %s. {k:Esc} cancels. A button that already had a move swaps with it."
+                              : "Press the button for %s. {START} or {BACK} cancels. A button that already had a move swaps "
+                                "with it.", SET_LABEL[s_sel]);
         else if (mvc2_room_active())
-            snprintf(msg, n, "%sA or Enter, then press the button for this move. The room's server keeps yours: it is used "
-                     "from your next match, as player 1 or player 2, on any PC you join from.", who);
+            snprintf(msg, n, "%s%s, then press the button for this move. The room's server keeps yours: it is used from your next "
+                     "match, as player 1 or player 2, on any PC you join from.", who, ok);
         else
-            snprintf(msg, n, "A or Enter, then press the button for this move (Left/Right also steps through them). As the game's "
-                     "Button Config (player 1's: it changes there too); in a room it is yours as player 1 or player 2.");
+            snprintf(msg, n, "%s, then press the button for this move (Left/Right also steps through them). As the game's Button "
+                     "Config (player 1's: it changes there too); in a room it is yours as player 1 or player 2.", ok);
         return;
     case IT_DELAY:
         snprintf(msg, n, "Frames between pressing a button and the move, in a netplay match. Auto picks it from the ping (1 on "
@@ -817,12 +832,12 @@ static void settings_hint(char *msg, size_t n)
         return;
     }
     if (mvc2_net_session())
-        snprintf(msg, n, "Netplay: the game keeps running while this menu is open, and your player stands still. F1, Esc or B "
-                 "closes.");
+        snprintf(msg, n, "Netplay: the game keeps running while this menu is open, and your player stands still. %s closes.",
+                 kb ? "{k:F1} or {k:Esc}" : "{B}");
     else
-        snprintf(msg, n, "Up/Down choose, Left/Right change, Enter or A confirms; the mouse works too. Saved at once. Render "
-                 "scale, sprite filters and hi-res textures apply when you close this. Tab or LB/RB: the other tabs. F1, Esc or "
-                 "B closes.");
+        snprintf(msg, n, "%s Saved at once. Render scale, sprite filters and hi-res textures apply when you close this. %s the "
+                 "other tabs. %s closes.", kb ? "Up/Down choose, Left/Right change, {k:Enter} confirms; the mouse works too."
+                 : "{DPAD} choose and change, {A} confirms.", tabs, kb ? "{k:F1} or {k:Esc}" : "{B}");
 }
 
 /* A volume line (music, effects): its level, set, bar. */
@@ -978,9 +993,14 @@ static void draw_settings(void)
             }
             SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
             y += rp; lines++;
-            ui_option_row(c.mdc, &f, &row, SET_LABEL[it], set_text(it), it == s_sel, it == s_hover && it != s_sel,
-                          row_disabled(it), &h->l, &h->rr);
+            ui_option_row(c.mdc, &f, &row, SET_LABEL[it], is_act_row(it) ? "" : set_text(it), it == s_sel,
+                          it == s_hover && it != s_sel, row_disabled(it), &h->l, &h->rr);
             h->r = row; h->it = it;
+            if (is_act_row(it)) {                   /* the pad's buttons for the move, as the pad shows them */
+                RECT v;
+                SetRect(&v, h->l.right, h->l.top, h->rr.left, h->l.bottom);
+                ui_prompt_text(c.mdc, &f, f.key, UI_WHITE, &v, set_text(it), DT_CENTER | DT_VCENTER, mvc2_prompt_pad_style());
+            }
             if (it == IT_MUSIC || it == IT_SFX) music_bar(&c, &f, h, it == s_sel || it == s_hover);
             if (is_text_row(it)) {                  /* typed, not stepped: no arrows */
                 HBRUSH br = CreateSolidBrush(it == s_sel || it == s_hover ? UI_PANEL_HOT : UI_PANEL);
@@ -1010,19 +1030,21 @@ static void draw_settings(void)
     }
     if (s_sel == IT_HIRES && !pack_ok()) {
         char line[200], msg[400];
-        int st = tj_state();
+        int st = tj_state(), ps = mvc2_prompt_style();
+        const char *ok = ps == PR_KEYS ? "{k:Enter}" : "{A}";
         tj_text(line, sizeof line);
-        snprintf(msg, sizeof msg, st == TJ_IDLE
-                 ? "The hi-res texture pack is not installed. Enter or A downloads it (635 MB) and installs it while you "
-                   "play; the game uses it from the next stage or menu."
-                 : st == TJ_RUNNING ? "Hi-res texture pack: %s. It carries on while you play; Enter or A stops it (the "
-                                      "download so far is kept)."
-                                    : "Hi-res texture pack: %s", line);
-        ui_text(c.mdc, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+        if (st == TJ_IDLE)
+            snprintf(msg, sizeof msg, "The hi-res texture pack is not installed. %s downloads it (635 MB) and installs it "
+                     "while you play; the game uses it from the next stage or menu.", ok);
+        else if (st == TJ_RUNNING)
+            snprintf(msg, sizeof msg, "Hi-res texture pack: %s. It carries on while you play; %s stops it (the download so "
+                     "far is kept).", line, ok);
+        else snprintf(msg, sizeof msg, "Hi-res texture pack: %s", line);
+        ui_prompt_text(c.mdc, &f, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK, ps);
     } else {
         char msg[640];
         settings_hint(msg, sizeof msg);
-        ui_text(c.mdc, f.fine, UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+        ui_prompt_text(c.mdc, &f, f.fine, UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK, mvc2_prompt_style());
     }
     art_column(&c, &f, dx + ui_px(&f, SET_CONTENT_W - 14), dy, dx + dw, dy + dh, 1);
     {   /* the box's frame */
@@ -1110,6 +1132,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         mouse_move(-1, -1);
         return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        mvc2_prompt_key();
         mouse_click(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         return 0;
     }
@@ -1521,6 +1544,8 @@ static int key_hook(unsigned w, long l, int down)
 {
     int repeat = (l & (1L << 30)) != 0;
 
+    if (down && !s_from_pad) mvc2_prompt_key();     /* a key: the keyboard's prompts */
+
     if (w == VK_F10) {                              /* the bot (mvc2_bot.c) */
         extern void mvc2_bot_toggle(void);
         if (down && !repeat) mvc2_bot_toggle();
@@ -1799,11 +1824,17 @@ static void tick(void)
     }
     mvc2_fighters_tick();
     tex_job_watch();
+    mvc2_prompt_poll();                             /* the pad in use, for the prompts (mvc2_prompt.c) */
     if (s_active) {
         HWND game = xbox_fb_window();
         RECT cr;
         POINT o = { 0, 0 };
+        static int drawn_style = -1;
         pad_overlay_poll();
+        if (s_active && mvc2_prompt_style() * 8 + mvc2_prompt_pad_style() != drawn_style) {   /* another device: redraw */
+            drawn_style = mvc2_prompt_style() * 8 + mvc2_prompt_pad_style();
+            draw();
+        }
         if (!s_active || !game || IsIconic(game))
             return;
         if (s_win && !IsWindowVisible(s_win)) {     /* hidden behind our back: show it again, on top */
