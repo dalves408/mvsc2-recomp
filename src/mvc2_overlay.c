@@ -105,6 +105,7 @@ static int s_join_armed;                            /* the line Enter was presse
 static int s_nmode;                                 /* DIRECT: 0 host, 1 join */
 static char s_name_txt[25], s_addr_txt[64], s_naddr_txt[64];   /* the text lines: name, server, the host to join */
 static int s_found_pick, s_search_user, s_find_seen; /* the server found that is in the address; a search asked for */
+static int s_srv_top;                               /* the first server found in the list's lines (pages of SRV_ROWS) */
 static int s_from_pad;                              /* the key being handled came from controller 1 */
 static int s_osk, s_osk_r, s_osk_c, s_osk_shift;    /* the on-screen keyboard and its key */
 static HWND s_win;
@@ -165,8 +166,11 @@ static int ini_delay(void)
 
 /* ---- the menu's lines ---------------------------------------------------- */
 
+#define SRV_ROWS 4                       /* ONLINE: the servers found, a line each (Left/Right: the next ones) */
+
 enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
-       IT_NAME, IT_ADDR, IT_SEARCH, IT_FIND, IT_JOIN, IT_LEAVE,   /* ROOM (IT_SEARCH: the servers found; IT_FIND: the button) */
+       IT_NAME, IT_ADDR, IT_SEARCH, IT_SRV0, IT_SRV_LAST = IT_SRV0 + SRV_ROWS - 1, IT_FIND, IT_JOIN, IT_LEAVE,
+       /* ROOM (IT_SEARCH: the search's state, when there is no list; IT_SRV0..: the servers found; IT_FIND: the button) */
        IT_FW,                                                     /* ROOM and DIRECT: open Windows Firewall for the game */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
        IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_BDEF,       /* CONTROLS: the 12 moves, COMMAND, the defaults */
@@ -178,7 +182,7 @@ enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
 
 static const char *const SET_LABEL[SET_ITEMS] = {
     "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
-    "Your name", "Server address", "Servers found", "Search for servers", "Join the server", "Leave the room",
+    "Your name", "Server address", "Servers found", "", "", "", "", "Search for servers", "Join the server", "Leave the room",
     "Open the firewall",
     "Netplay", "Host's address", "Start",
     "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
@@ -188,6 +192,7 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
 static int is_section_row(int i) { return i >= IT_SEC_SOUND && i <= IT_SEC_SERVER; }
+static int is_srv_row(int i) { return i >= IT_SRV0 && i <= IT_SRV_LAST; }
 
 /* CONTROLS: a config is what each pad button does (X, Y, A, B, White, Black, L, R: the game's menu order), the move's
  * number being its line here (IT_ACT0 + move); then COMMAND. */
@@ -261,7 +266,11 @@ static int tab_rows(int *out)
         out[n++] = IT_DELAY;
         out[n++] = IT_SEC_SERVER;
         out[n++] = IT_ADDR;
-        out[n++] = IT_SEARCH;
+        if (mvc2_find_state() == 2 && mvc2_find_count() && !s_osk) {   /* the servers found, a line each */
+            int c = mvc2_find_count();
+            if (s_srv_top >= c) s_srv_top = 0;
+            for (i = 0; i < SRV_ROWS && s_srv_top + i < c; i++) out[n++] = IT_SRV0 + i;
+        } else out[n++] = IT_SEARCH;                /* its state (or, with the keyboard open, how many) */
         out[n++] = IT_FIND;                         /* the buttons, under the settings */
         out[n++] = IT_JOIN;
         if (mvc2_room_active()) out[n++] = IT_LEAVE;
@@ -428,13 +437,11 @@ static const char *set_text(int i)
         static char t[96];
         char desc[64];
         int st = mvc2_find_state(), n = mvc2_find_count();
+        (void)desc;
         if (st == 1) return "Searching...";
         if (st == 0) return "Not searched yet";
         if (!n) return "None found";
-        if (s_found_pick >= n) s_found_pick = 0;
-        if (!mvc2_find_get(s_found_pick, NULL, 0, desc, sizeof desc)) return "";
-        if (n == 1) snprintf(t, sizeof t, "%s", desc);
-        else snprintf(t, sizeof t, "%d of %d: %s", s_found_pick + 1, n, desc);
+        snprintf(t, sizeof t, "%d found", n);
         return t;
     }
     case IT_FIND: return mvc2_find_state() == 1 ? "Searching..." : "Search for servers";
@@ -730,13 +737,16 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "%sThe server's address: an IP address or a name, with :port if it is not 7400. Type it (A: on-screen "
                  "keyboard), or let Search fill it in.", who);
         return;
-    case IT_SEARCH: case IT_FIND:
-        if (mvc2_find_state() == 2 && !mvc2_find_count())
+    case IT_SEARCH: case IT_FIND: case IT_SRV0: case IT_SRV0 + 1: case IT_SRV0 + 2: case IT_SRV_LAST:
+        if (is_srv_row(s_sel))
+            snprintf(msg, n, "%sA, Enter or a click puts this server in the address line; then Join now.%s", who,
+                     mvc2_find_count() > SRV_ROWS ? " Left/Right: more servers." : "");
+        else if (mvc2_find_state() == 2 && !mvc2_find_count())
             snprintf(msg, n, "%sNo server answered. One on the internet, or behind a firewall that blocks UDP port 7400, is not "
                      "found: type its address above.", who);
         else
             snprintf(msg, n, "%sLooks for servers on your home network and VPNs (Tailscale, ZeroTier, Hamachi, Radmin) and fills "
-                     "in the address. Left/Right: the other servers found.", who);
+                     "in the address. Pick another server from the list under the address.", who);
         return;
     case IT_JOIN:
         snprintf(msg, n, "%sPress twice to join: the game starts again in the server's room. LB/RB or Tab: the other tabs.", who);
@@ -917,6 +927,55 @@ static void draw_settings(void)
                 if (bi % 2 == 1 || bi + 1 == nbtn) { y += rp; lines++; }
                 continue;
             }
+            if (is_srv_row(it)) {                   /* a server found: its whole name, players at the right */
+                int idx = s_srv_top + it - IT_SRV0, sel = it == s_sel, hov = it == s_hover && !sel, pk = idx == s_found_pick;
+                char a[64], d[112], name[112], pl[32];
+                char *open;
+                RECT nr, pr;
+                SetRect(&row, x0 + ui_px(&f, 18), y, x1, y + ui_px(&f, ROW_PITCH - 4));
+                y += rp; lines++;
+                if (!mvc2_find_get(idx, a, sizeof a, d, sizeof d)) d[0] = 0;
+                snprintf(name, sizeof name, "%s", d);    /* "Name (n/max)": the name, and the count apart */
+                pl[0] = 0;
+                if ((open = strrchr(name, '(')) != NULL && open > name) {
+                    snprintf(pl, sizeof pl, "%s", open + 1);
+                    if (pl[0] && pl[strlen(pl) - 1] == ')') pl[strlen(pl) - 1] = 0;
+                    open[-1] = 0;
+                    if (strchr(pl, '/')) strncat(pl, " players", sizeof pl - strlen(pl) - 1);
+                }
+                ui_round(c.mdc, &row, ui_px(&f, 9), sel ? UI_BOX_HOT : hov ? RGB(11, 15, 42) : UI_BOX,
+                         sel ? UI_YELLOW : pk ? UI_EDGE : hov ? UI_EDGE : UI_BOX_EDGE, sel || pk ? ui_px(&f, 2) : 1);
+                if (pk) {                           /* the one in the address line: a mark at its left */
+                    RECT m;
+                    int r0 = ui_px(&f, 5), cy = (row.top + row.bottom) / 2, cx = row.left + ui_px(&f, 14);
+                    SetRect(&m, cx - r0, cy - r0, cx + r0, cy + r0);
+                    ui_round(c.mdc, &m, r0, UI_YELLOW, UI_YELLOW, 1);
+                }
+                SetRect(&pr, row.right - ui_px(&f, 116), row.top, row.right - ui_px(&f, 12), row.bottom);
+                SetRect(&nr, row.left + ui_px(&f, 28), row.top, pr.left - ui_px(&f, 6), row.bottom);
+                {   /* a long name in the smaller letters, so all of it shows */
+                    SIZE sz;
+                    HGDIOBJ of = SelectObject(c.mdc, f.body);
+                    GetTextExtentPoint32A(c.mdc, name, (int)strlen(name), &sz);
+                    SelectObject(c.mdc, of);
+                    ui_text(c.mdc, sz.cx > nr.right - nr.left ? f.fine : f.body, sel ? UI_WHITE : UI_TEXT, &nr, name,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+                ui_text(c.mdc, f.fine, UI_DIM, &pr, pl, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                if (it == IT_SRV_LAST || idx + 1 >= mvc2_find_count()) {   /* more than fit: which page */
+                    int cnt = mvc2_find_count();
+                    if (cnt > SRV_ROWS) {
+                        char pg[48];
+                        RECT t2;
+                        snprintf(pg, sizeof pg, "%d-%d of %d  (Left/Right: more)", s_srv_top + 1, idx + 1, cnt);
+                        SetRect(&t2, x0, row.bottom, x1, row.bottom + ui_px(&f, 16));
+                        ui_text(c.mdc, f.fine, UI_DIM, &t2, pg, DT_RIGHT | DT_TOP | DT_SINGLELINE);
+                    }
+                }
+                h->r = row; h->it = it;
+                SetRectEmpty(&h->l); SetRectEmpty(&h->rr);
+                continue;
+            }
             SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
             y += rp; lines++;
             ui_option_row(c.mdc, &f, &row, SET_LABEL[it], set_text(it), it == s_sel, it == s_hover && it != s_sel,
@@ -1090,6 +1149,10 @@ static void open_overlay(int settings)
         GetPrivateProfileStringA("lobby", "name", "", s_name_txt, sizeof s_name_txt, path);
         if (room_now()) snprintf(s_addr_txt, sizeof s_addr_txt, "%s", room_now());
         else GetPrivateProfileStringA("lobby", "server", "", s_addr_txt, sizeof s_addr_txt, path);
+        if (!_stricmp(s_addr_txt, "public")) {           /* the public server: by its name once it has told it */
+            extern const char *mvc2_public_server(void);
+            snprintf(s_addr_txt, sizeof s_addr_txt, "%s", mvc2_public_server());
+        }
         if (!s_addr_txt[0]) { extern const char *mvc2_public_server(void); snprintf(s_addr_txt, sizeof s_addr_txt, "%s", mvc2_public_server()); }
         GetPrivateProfileStringA("netplay", "address", "", s_naddr_txt, sizeof s_naddr_txt, path);
         GetPrivateProfileStringA("netplay", "role", "", role, sizeof role, path);
@@ -1307,7 +1370,16 @@ static void settings_change(int i, int dir)
     int n = set_count(i);
     if (i == IT_SEARCH || i == IT_FIND) {
         if (dir == 0) search_start(1);
-        else if (mvc2_find_count() > 1) found_fill((s_found_pick + dir + mvc2_find_count()) % mvc2_find_count());
+        draw();
+        return;
+    }
+    if (is_srv_row(i)) {                            /* A / Enter / a click: this server into the address line */
+        int c = mvc2_find_count();
+        if (dir == 0) { if (s_srv_top + i - IT_SRV0 < c) found_fill(s_srv_top + i - IT_SRV0); }
+        else if (c > SRV_ROWS) {                    /* Left/Right: the page before or after */
+            int pages = (c + SRV_ROWS - 1) / SRV_ROWS;
+            s_srv_top = (s_srv_top / SRV_ROWS + (dir > 0 ? 1 : pages - 1)) % pages * SRV_ROWS;
+        }
         draw();
         return;
     }
@@ -1745,7 +1817,8 @@ static void tick(void)
             static int last_n = -1;
             int st = mvc2_find_state(), n = mvc2_find_count();
             if (st != s_find_seen || n != last_n) {
-                if (s_find_seen == 1 && st == 2 && n && (s_search_user || !s_addr_txt[0])) found_fill(0);
+                if (s_find_seen == 1 && st == 2 && n && (s_search_user || !s_addr_txt[0] || !_stricmp(s_addr_txt, "public")))
+                    found_fill(0);                      /* "public": the public server, by its name once it answers */
                 if (st == 2) s_search_user = 0;
                 s_find_seen = st; last_n = n;
                 draw();
