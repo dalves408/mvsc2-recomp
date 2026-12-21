@@ -370,6 +370,13 @@ static void state_json(Buf *b, const Account *a)
     jkv_str(b, "name", S.name, 0);
     jkv_int(b, "max_players", S.max_players, 1);
     jkv_int(b, "streak_cap", S.streak_cap, 1);
+    jkv_int(b, "chat_burst", S.chat_burst, 1);
+    jkv_int(b, "chat_window", S.chat_window, 1);
+    jkv_int(b, "chat_repeat_secs", S.chat_repeat_secs, 1);
+    jkv_int(b, "chat_max_len", S.chat_max_len, 1);
+    jkv_int(b, "chat_strikes", S.chat_strikes, 1);
+    jkv_int(b, "chat_mute_mins", S.chat_mute_mins, 1);
+    jkv_int(b, "chat_no_links", S.chat_no_links, 1);
     jkv_int(b, "select_secs", S.select_secs, 1);
     jkv_int(b, "start_secs", S.start_secs, 1);
     jkv_int(b, "match_mins", S.match_mins, 1);
@@ -434,6 +441,7 @@ static void state_json(Buf *b, const Account *a)
         jkv_str(b, "name", l->name, 1);
         jkv_str(b, "text", l->text, 1);
         jkv_int(b, "time", l->when, 1);
+        if (l->admin) jkv_int(b, "admin", 1, 1);
         buf_add(b, "}", 1);
     }
     buf_add(b, "],\"bans\":[", 10);
@@ -503,7 +511,7 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
     form_get(body, "a", act, sizeof act);
     form_get(body, "num", v1, sizeof v1);
     num = atoi(v1);
-    if (!strcmp(act, "say")) { form_get(body, "text", v1, sizeof v1); clean_text(v1, CHAT_LEN + 1); if (v1[0]) chat_post(0, "Server", v1); return NULL; }
+    if (!strcmp(act, "say")) { form_get(body, "text", v1, sizeof v1); clean_text(v1, CHAT_LEN + 1); if (v1[0]) chat_admin(v1); return NULL; }
     if (!strcmp(act, "kick")) { form_get(body, "reason", v2, sizeof v2); clean_text(v2, 120); return act_kick(num, v2, a->name) ? NULL : "that person has left"; }
     if (!strcmp(act, "ban")) {
         long mins;
@@ -523,7 +531,8 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
     if (!strcmp(act, "void")) { if (g_m.state == MS_NONE) return "no match is on"; act_void(a->name); return NULL; }
     if (!strcmp(act, "set")) {
         static const char *allowed[] = { "name", "max_players", "streak_cap", "select_secs", "start_secs", "match_mins", "motd",
-                                         "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "auto_versus", "stages" };
+                                         "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "auto_versus", "stages",
+                                         "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links" };
         size_t i;
         if (!is_op(a)) return "only the operator can change settings";
         form_get(body, "key", v2, sizeof v2);

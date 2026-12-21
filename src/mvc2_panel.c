@@ -27,6 +27,7 @@
 #include "mvc2_ui.h"
 #include "mvc2_room.h"
 #include "video/gpu_present.h"
+#include "../lobby/lobby_qr.c"      /* the QR code encoder the server's tray uses: the phone chat link */
 
 extern HWND xbox_fb_window(void);
 extern const char *mvc2_data_dir(void);
@@ -38,6 +39,8 @@ extern int  mvc2_room_game_typing(void);
 extern void mvc2_room_game_key(char k);
 #define IN_GAME() (mvc2_room_role() == 2)
 
+#define ADMIN_NAME RGB(255, 64, 64)     /* the operator's chat lines (RoomChat.admin) */
+#define ADMIN_TEXT RGB(255, 150, 150)
 #define ID_EDIT  101
 #define MIN_W    300
 #define MAX_W    560
@@ -51,6 +54,12 @@ static uint32_t s_seq_drawn = ~0u, s_chat_drawn = ~0u;
 static UiFonts s_f;
 static float s_scale;
 static RECT s_btn;                      /* Ready / Leave line */
+static RECT s_phone_btn, s_qr_box;      /* Chat on your phone, and its QR code (over the chat) */
+static int  s_phone_show, s_hover_phone;
+extern int mvc2_phone_open(void);       /* mvc2_phone.c: the page's server, a new code */
+extern int mvc2_phone_url(char *out, size_t n);
+extern int mvc2_fw_state(void);         /* mvc2_firewall.c: 1, the game's rule is there */
+extern void mvc2_fw_check(void);
 static HBRUSH s_edit_bg;
 static int s_hover_btn;
 
@@ -117,6 +126,9 @@ static void dial_put(const char *t)
     if (n + m <= DIAL_MAX) memcpy(s_dtext + n, t, m + 1);
 }
 
+static int line_pos(const RoomView *v);
+static const RoomPerson *person(const RoomView *v, int num);
+
 /* From the pad hook, every frame: b the pads' buttons (the game's bits, all pads together). 1: the pads must do
  * nothing in the game this frame. */
 int mvc2_panel_pad(uint32_t b, int playing)
@@ -128,6 +140,18 @@ int mvc2_panel_pad(uint32_t b, int playing)
     if (!s_wnd) return 0;
     if (!s_dial) {
         if (s_drelease) { if (!(b & 0xFFFFu)) InterlockedExchange(&s_drelease, 0); return 1; }
+        if ((press & (PAD_X | PAD_Y)) && !playing && !s_typing && !mvc2_room_game_fight()) {
+            /* Y: into the line; X: out of it. Not in a fight (solo, or an attract demo), where they are the game's
+             * buttons, nor for the two players of the match (the button is off then too). The press stays the panel's
+             * until let go, so the game's menus do not take it as well. */
+            const RoomPerson *me = person(&s_v, s_v.you);
+            int pos = line_pos(&s_v), mine = 0;
+            if (!(me && strpbrk(me->flags, "PW"))) {
+                if ((press & PAD_Y) && !pos) { mvc2_room_ready(1); mine = 1; }
+                else if ((press & PAD_X) && pos) { mvc2_room_ready(0); mine = 1; }
+            }
+            if (mine) { InterlockedExchange(&s_drelease, 1); return 1; }
+        }
         if (!(press & PAD_BACK) || playing || s_typing) return 0;
         EnterCriticalSection(&s_dlock);
         s_dslice = -1;
@@ -305,6 +329,58 @@ static void layout(void)
 }
 
 /* Chat lines from the newest up, wrapped, until the space runs out. */
+/* The phone chat link's QR code (mvc2_phone.c: a page on this PC, which passes the lines on) in the chat's place:
+ * a white square, the words under it. */
+static void draw_phone_qr(HDC dc, const RECT *area)
+{
+    static QrCode q;
+    static char made_for[160];
+    char url[160];
+    int lh = ui_px(&s_f, 22), avail_w = area->right - area->left, avail_h = area->bottom - area->top - 3 * lh - ui_px(&s_f, 8);
+    int side, mod, x0, y0, x, y, ok;
+    RECT t;
+    ok = mvc2_phone_url(url, sizeof url);
+    if (ok && strcmp(made_for, url)) {
+        if (qr_encode(url, &q)) snprintf(made_for, sizeof made_for, "%s", url);
+        else made_for[0] = 0;
+    }
+    SecureZeroMemory(url, sizeof url);
+    if (!ok || !made_for[0]) {
+        SetRectEmpty(&s_qr_box);
+        t = *area; t.bottom = t.top + lh * 2;
+        ui_text(dc, s_f.body, UI_DIM, &t, "No network for a phone to reach this PC", DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        return;
+    }
+    side = avail_w < avail_h ? avail_w : avail_h;
+    if (side > ui_px(&s_f, 300)) side = ui_px(&s_f, 300);
+    mod = side / (q.size + 8);                                 /* 4 modules of quiet zone each side */
+    if (mod < 2) mod = 2;
+    side = mod * (q.size + 8);
+    x0 = (area->left + area->right - side) / 2;
+    y0 = area->top + ui_px(&s_f, 4);
+    SetRect(&s_qr_box, x0, y0, x0 + side, y0 + side);
+    {
+        HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255)), kb = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect(dc, &s_qr_box, wb);
+        for (y = 0; y < q.size; y++)
+            for (x = 0; x < q.size; x++)
+                if (q.m[y][x]) {
+                    RECT m = { x0 + (x + 4) * mod, y0 + (y + 4) * mod, x0 + (x + 5) * mod, y0 + (y + 5) * mod };
+                    FillRect(dc, &m, kb);
+                }
+        DeleteObject(wb); DeleteObject(kb);
+    }
+    t.left = area->left; t.right = area->right; t.top = y0 + side + ui_px(&s_f, 6); t.bottom = t.top + lh;
+    ui_text(dc, s_f.body, UI_YELLOW, &t, "Scan with your phone's camera to chat", DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    t.top += lh; t.bottom += lh;
+    ui_text(dc, s_f.fine, UI_DIM, &t, "Your phone on this PC's Wi-Fi; the game sends for it", DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    t.top += lh; t.bottom += lh;
+    if (mvc2_fw_state() >= 2)                                   /* closed, or the player said no */
+        ui_text(dc, s_f.fine, UI_RED_HOT, &t, "Allow the game through the firewall: F1, ONLINE", DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    else
+        ui_text(dc, s_f.fine, UI_DIM, &t, "Your own link, as you: a new code ends the old one", DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
 static void draw_chat(HDC dc, const RECT *area)
 {
     int y = area->bottom, k;
@@ -328,11 +404,13 @@ static void draw_chat(HDC dc, const RECT *area)
             snprintf(nm, sizeof nm, "%s: ", c->name);
             nw = ui_text_w(dc, s_f.body, nm);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, c->from ? UI_WHITE : UI_YELLOW);
-            DrawTextA(dc, line, -1, &r, DT_WORDBREAK | DT_NOPREFIX);     /* whole line white (server yellow) */
+            /* players white (their names blue-grey), the room's lines yellow, the operator's (Admin) a light red with a
+             * strong red name, so they stand out from both */
+            SetTextColor(dc, c->admin ? ADMIN_TEXT : c->from ? UI_WHITE : UI_YELLOW);
+            DrawTextA(dc, line, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
             nr.right = nr.left + nw;
             nr.bottom = nr.top + (r.bottom - r.top > 0 ? ui_px(&s_f, 22) : 0);
-            SetTextColor(dc, c->from ? UI_EDGE : UI_YELLOW);
+            SetTextColor(dc, c->admin ? ADMIN_NAME : c->from ? UI_EDGE : UI_YELLOW);
             DrawTextA(dc, nm, -1, &nr, DT_SINGLELINE | DT_NOPREFIX | DT_TOP);
         }
     }
@@ -383,7 +461,8 @@ static void paint(HDC dc, int w, int h)
     if (playing) snprintf(t, sizeof t, me && strchr(me->flags, 'P') ? "You're playing" : "You won: waiting for a challenger");
     else if (pos) snprintf(t, sizeof t, "Leave the line (you're %d%s)", pos, pos == 1 ? "st" : pos == 2 ? "nd" : pos == 3 ? "rd" : "th");
     else snprintf(t, sizeof t, "Ready: get in line");
-    ui_button(dc, &s_f, &s_btn, t, !playing && !pos, 0, s_hover_btn && !playing);
+    if (playing) ui_button(dc, &s_f, &s_btn, t, 0, 0, 0);
+    else ui_button_glyph(dc, &s_f, &s_btn, t, pos ? 'X' : 'Y', !pos, 0, s_hover_btn);   /* the pad's button for it */
     if (playing) SetRectEmpty(&s_btn);
     y += ui_px(&s_f, 40) + pad;
     /* the line */
@@ -409,9 +488,17 @@ static void paint(HDC dc, int w, int h)
         y = row.bottom;
     }
     y += pad / 2;
-    /* chat, down to the box */
+    /* chat, down to the box; at the heading's right, Chat on your phone */
     row.top = y; row.bottom = y + ui_px(&s_f, 30);
     ui_section(dc, &s_f, &row, "CHAT");
+    s_phone_btn.right = w - pad; s_phone_btn.left = s_phone_btn.right - ui_px(&s_f, 150);
+    s_phone_btn.top = row.top + ui_px(&s_f, 1); s_phone_btn.bottom = row.bottom - ui_px(&s_f, 1);
+    if (s_phone_btn.left < pad + ui_px(&s_f, 110)) SetRectEmpty(&s_phone_btn);   /* too narrow */
+    else {
+        ui_round(dc, &s_phone_btn, ui_px(&s_f, 8), s_hover_phone || s_phone_show ? UI_PANEL_HOT : UI_PANEL, s_phone_show ? UI_YELLOW : UI_EDGE, ui_px(&s_f, 2));
+        ui_text(dc, s_f.fine, s_phone_show ? UI_YELLOW : UI_WHITE, &s_phone_btn, s_phone_show ? "Close the QR code" : "Chat on your phone",
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
     y = row.bottom + pad / 3;
     if (s_dial) {                                                /* the letter dial, the keys, the word, above the box */
         int fl = ui_px(&s_f, 20), boxt = h - ui_px(&s_f, 68), d = w - 2 * pad, top;
@@ -462,7 +549,8 @@ static void paint(HDC dc, int w, int h)
     }
     {
         RECT ca = { pad, y, w - pad, h - ui_px(&s_f, 92) };
-        draw_chat(dc, &ca);
+        if (s_phone_show) draw_phone_qr(dc, &ca);
+        else { SetRectEmpty(&s_qr_box); draw_chat(dc, &ca); }
     }
     {   /* the chat box's frame (the edit control sits inside it) */
         RECT eb = { pad - ui_px(&s_f, 4), h - ui_px(&s_f, 68), w - pad + ui_px(&s_f, 4), h - ui_px(&s_f, 30) };
@@ -540,13 +628,19 @@ static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return (LRESULT)s_edit_bg;
     case WM_MOUSEMOVE: {
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
-        int hv = PtInRect(&s_btn, p);
+        int hv = PtInRect(&s_btn, p), hp = PtInRect(&s_phone_btn, p);
         if (hv != s_hover_btn) { s_hover_btn = hv; InvalidateRect(h, &s_btn, FALSE); }
+        if (hp != s_hover_phone) { s_hover_phone = hp; InvalidateRect(h, &s_phone_btn, FALSE); }
         return 0;
     }
     case WM_LBUTTONDOWN: {
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
         if (PtInRect(&s_btn, p)) mvc2_room_ready(!line_pos(&s_v));
+        else if (PtInRect(&s_phone_btn, p) || (s_phone_show && PtInRect(&s_qr_box, p))) {
+            s_phone_show = !s_phone_show;                       /* each opening: a new code, the old one ends */
+            if (s_phone_show) { mvc2_phone_open(); mvc2_fw_check(); }
+            InvalidateRect(h, NULL, FALSE);
+        }
         SetFocus(s_parent);                                      /* a click anywhere else: back to the game */
         return 0;
     }

@@ -509,6 +509,36 @@ void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int pr
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, ex);
 }
 
+/* A controller's face button: a dark disc with a ring and its letter in the button's colour (A green, B red, X blue,
+ * Y yellow), centred on cx, cy. */
+void ui_pad_glyph(HDC dc, const UiFonts *f, int cx, int cy, int rad, char letter)
+{
+    COLORREF c = letter == 'A' ? RGB(96, 200, 72) : letter == 'B' ? RGB(236, 64, 56) : letter == 'X' ? RGB(64, 150, 255)
+               : letter == 'Y' ? RGB(255, 206, 36) : UI_WHITE;
+    HBRUSH br = CreateSolidBrush(RGB(14, 14, 22));
+    HPEN pen = CreatePen(PS_SOLID, ui_px(f, 2) > 1 ? ui_px(f, 2) : 1, c);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+    RECT t;
+    char s[2] = { letter, 0 };
+    Ellipse(dc, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
+    SetRect(&t, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
+    ui_text(dc, f->head, c, &t, s, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+/* ui_button with a controller button's glyph (ui_pad_glyph) before its text, the two centred together. */
+void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, char letter, int primary, int selected, int hover)
+{
+    int ex = ui_px(f, 2), rad = (r->bottom - r->top) * 3 / 10, gap = ui_px(f, 10);
+    int tw = spaced_w(dc, f->head, text, ex), w = rad * 2 + gap + tw, x = (r->left + r->right - w) / 2;
+    RECT t = *r;
+    ui_button(dc, f, r, "", primary, selected, hover);
+    ui_pad_glyph(dc, f, x + rad, (r->top + r->bottom) / 2, rad, letter);
+    t.left = x + rad * 2 + gap;
+    spaced(dc, f->head, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), &t, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ex);
+}
+
 void ui_progress(HDC dc, const UiFonts *f, const RECT *r, int permille, const char *text)
 {
     RECT fill_r = *r, t = *r;

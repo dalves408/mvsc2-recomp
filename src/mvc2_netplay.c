@@ -807,10 +807,12 @@ static int same_addr(const struct sockaddr_in *a, const struct sockaddr_in *b)
 static void lob_init(void)
 {
     extern int mvc2_room_match_info(char *server, size_t n, char *token, size_t tn, uint32_t *match);
-    char srv[256], host[256], port[16] = "7400";
+    extern void mvc2_public_resolve(const char *addr, char *out, size_t n);
+    char typed[256], srv[256], host[256], port[16] = "7400";
     const char *c;
     struct addrinfo hints, *res = NULL;
-    if (!mvc2_room_match_info(srv, sizeof srv, s_lob_token, sizeof s_lob_token, &s_lob_match)) return;
+    if (!mvc2_room_match_info(typed, sizeof typed, s_lob_token, sizeof s_lob_token, &s_lob_match)) return;
+    mvc2_public_resolve(typed, srv, sizeof srv);   /* "public": the public server (never logged) */
     c = strrchr(srv, ':');
     if (c && !strchr(c + 1, ']')) {
         snprintf(host, sizeof host, "%.*s", (int)(c - srv), srv);
@@ -818,7 +820,7 @@ static void lob_init(void)
     } else snprintf(host, sizeof host, "%s", srv);
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
-    if (getaddrinfo(host, port, &hints, &res) || !res) { logf_("lobby: cannot resolve %s for the UDP help", host); return; }
+    if (getaddrinfo(host, port, &hints, &res) || !res) { logf_("lobby: cannot resolve %s for the UDP help", typed); return; }
     memcpy(&s_lob, res->ai_addr, sizeof s_lob);
     freeaddrinfo(res);
     s_lob_on = 1;
@@ -930,7 +932,7 @@ static void net_poll(void)
             }
             s_peer = from; s_have_peer = 1;
             stage_take(k.flags, 0);                       /* before the welcome, which carries the stage settled on */
-            if (!s_connected) { logf_("peer %s joined", inet_ntoa(from.sin_addr)); note("Netplay: player 1, connected (input delay %d)", s_delay); }
+            if (!s_connected) { logf_("peer %s joined", s_lob_on && same_addr(&from, &s_lob) ? "(through the lobby server's relay)" : inet_ntoa(from.sin_addr)); note("Netplay: player 1, connected (input delay %d)", s_delay); }
             s_connected = 1;
             net_send(P_WELCOME);
             continue;
@@ -943,9 +945,10 @@ static void net_poll(void)
             }
             if (!s_connected) {
                 uint32_t g;
-                if (!same_addr(&from, &s_peer))
-                    logf_("connected through %s:%u%s", inet_ntoa(from.sin_addr), ntohs(from.sin_port),
-                          s_lob_on && same_addr(&from, &s_lob) ? " (the lobby server relays)" : "");
+                if (!same_addr(&from, &s_peer)) {
+                    if (s_lob_on && same_addr(&from, &s_lob)) logf_("connected through the lobby server (it relays)");
+                    else logf_("connected through %s:%u", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+                }
                 s_peer = from;
                 logf_("connected to host, delay %u", k.delay);
                 note("Netplay: player 2, connected (input delay %u)", k.delay);

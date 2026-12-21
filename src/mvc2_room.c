@@ -197,12 +197,15 @@ static void send_msg(char type, const void *d, size_t n)
 static void send_text(char type, const char *s) { send_msg(type, s, strlen(s)); }
 
 /* ---- the connection thread ---------------------------------------------------------------------------------------- */
-static SOCKET connect_to(const char *addr)
+static SOCKET connect_to(const char *typed)
 {
-    char host[256], port[16] = "7400";
-    const char *c = strrchr(addr, ':');
+    extern void mvc2_public_resolve(const char *addr, char *out, size_t n);
+    char addr[256], host[256], port[16] = "7400";
+    const char *c;
     struct addrinfo hints, *res = NULL, *ai;
     SOCKET s = INVALID_SOCKET;
+    mvc2_public_resolve(typed, addr, sizeof addr);   /* "public": the public server, whose address is never shown */
+    c = strrchr(addr, ':');
     if (c && !strchr(c + 1, ']') && strchr(addr, ':') == c) {      /* host:port (an IPv6 address needs [..]:port) */
         snprintf(host, sizeof host, "%.*s", (int)(c - addr), addr);
         snprintf(port, sizeof port, "%s", c + 1);
@@ -489,7 +492,7 @@ void mvc2_room_switch(const char *addr)
 const char *mvc2_room_server(void) { return s_on ? s_server : NULL; }
 
 /* ---- the room as the panel shows it ----------------------------------------------------------------------------- */
-static void chat_add(uint32_t id, int from, const char *name, const char *text)
+static void chat_add(uint32_t id, int from, const char *name, const char *text, int admin)
 {
     RoomChat *c;
     if (id) {
@@ -502,6 +505,7 @@ static void chat_add(uint32_t id, int from, const char *name, const char *text)
     memset(c, 0, sizeof *c);
     c->id = id;
     c->from = from;
+    c->admin = admin;
     snprintf(c->name, sizeof c->name, "%s", name);
     snprintf(c->text, sizeof c->text, "%s", text);
     s_view.chat_seq++;
@@ -572,6 +576,7 @@ int mvc2_room_line_pos(void)
 
 void mvc2_room_ready(int on) { if (s_on) send_text(on ? 'R' : 'U', ""); }
 void mvc2_room_chat(const char *text) { if (s_on && text[0]) send_text('C', text); }
+
 
 /* ---- a player's match ------------------------------------------------------------------------------------------- */
 static int      s_running_sent, s_result_sent, s_res_winner, s_res_hold;
@@ -957,7 +962,7 @@ static void on_message(Msg *m)
         int from = kv_get(t, "from", v, sizeof v) ? atoi(v) : 0;
         kv_get(t, "name", name, sizeof name);
         kv_get(t, "text", text, sizeof text);
-        chat_add(id, from, name, text);
+        chat_add(id, from, name, text, kv_get(t, "admin", v, sizeof v) && atoi(v));
         break;
     }
     case 'D': {
@@ -1258,11 +1263,13 @@ static DWORD WINAPI game_watch_thread(LPVOID unused)
 /* For the panel's calls in a game (mvc2_panel.c): the pads go to the lobby's letter dial, F2 and T to its panel. */
 int mvc2_room_game_pad(uint32_t b, int playing)
 {
+    extern int mvc2_match_on(void);
     static uint32_t lb = ~0u;
     static int lp = -1;
+    playing = (playing != 0) | (mvc2_match_on() ? 2 : 0);    /* bit 1: a fight is on (solo too): X and Y are the game's */
     if (b != lb || playing != lp) {
         uint8_t d[5];
-        memcpy(d, &b, 4); d[4] = (uint8_t)(playing != 0);
+        memcpy(d, &b, 4); d[4] = (uint8_t)playing;
         send_msg('p', d, 5);
         lb = b; lp = playing;
     }
@@ -1282,7 +1289,8 @@ static DWORD  s_game_t;                                      /* when the game wa
 static char   s_next[700];  static int s_next_set;          /* the game is done ('z', with what it would start next) */
 static char   s_fallback[700]; static int s_fallback_play;  /* the server's next match, if the game does not say */
 static DWORD  s_fallback_t;
-static uint32_t s_gpad; static int s_gplay, s_typing_sent = -1;
+static uint32_t s_gpad; static int s_gplay, s_gfight, s_typing_sent = -1;   /* the game's pads, netplay, a fight on */
+int mvc2_room_game_fight(void) { return s_gfight; }
 static int    s_closing, s_full;
 static RECT   s_saved; static LONG_PTR s_saved_style;
 
@@ -1452,7 +1460,7 @@ static void lobby_from_game(Msg *m)
         if (m->n && m->d[0] == '2') { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
         else if (m->n && m->d[0] == 'T') { extern int mvc2_panel_chat_key(void); mvc2_panel_chat_key(); }
         break;
-    case 'p': if (m->n >= 5) { memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4]; } break;
+    case 'p': if (m->n >= 5) { memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4] & 1; s_gfight = m->d[4] >> 1 & 1; } break;
     case 'L':                                               /* the F1 menu: another room, or none */
         snprintf(s_switch, sizeof s_switch, "%.*s", (int)m->n, (const char *)m->d);
         s_switch_set = 1;

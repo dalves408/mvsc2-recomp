@@ -221,6 +221,10 @@ def main():
         set_rc_version(ROOT / 'resources' / rc, args.version)
     set_rc_version(ROOT / 'lobby' / 'server.rc', args.version)   # mvc2_server.exe, mvc2_server_cli.exe
     if not args.skip_build:
+        # The public room server the game lists first comes from private/public_server.txt (CMakeLists.txt), which
+        # git ignores; a release without it has none, so say so (never the address itself).
+        if not (ROOT / 'private' / 'public_server.txt').exists():
+            print('WARNING: private/public_server.txt is missing: this build has no public server', flush=True)
         run('cmake', '-S', ROOT, '-B', BUILD, '-DMVC2_RELEASE=ON')
         run('cmake', '--build', BUILD, '--config', 'Release', '-j', '12', '--target', 'mvc2_recomp', 'mvc2_import', 'mvc2_config',
             'mvc2_texture_download', 'mvc2_server', 'mvc2_server_cli')

@@ -97,3 +97,6 @@ build_release.log
 !/resources/mvc2.png
 texture_pack/
 installer/borders/
+
+# the public room server's address (scripts/build_installer.py)
+private/

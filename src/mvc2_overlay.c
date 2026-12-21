@@ -23,7 +23,8 @@
  *    it is yours from your next match, in whichever seat you play.
  *  - ONLINE, a lobby server's room (mvc2_room.c): your name, the server's address, the servers found (Left/Right: the
  *    others; one fills the address in) and the input delay; under them the buttons: Search for servers (mvc2_find.c:
- *    this PC's networks and VPNs), Join, and Leave when in a room. Joining starts the game again in the
+ *    this PC's networks and VPNs, and the public server, listed first), Join, and Leave when in a room. An address
+ *    never typed starts as the public server's. Joining starts the game again in the
  *    room's window (mvc2_room_switch). [lobby] name and server, saved as typed.
  *  - DIRECT, netplay straight to another PC (mvc2_netplay.c): host or join, the host's address, and Start, which starts
  *    the game again as host or joined ([netplay] role, address, port). During a session it shows the session's state and
@@ -1089,6 +1090,7 @@ static void open_overlay(int settings)
         GetPrivateProfileStringA("lobby", "name", "", s_name_txt, sizeof s_name_txt, path);
         if (room_now()) snprintf(s_addr_txt, sizeof s_addr_txt, "%s", room_now());
         else GetPrivateProfileStringA("lobby", "server", "", s_addr_txt, sizeof s_addr_txt, path);
+        if (!s_addr_txt[0]) { extern const char *mvc2_public_server(void); snprintf(s_addr_txt, sizeof s_addr_txt, "%s", mvc2_public_server()); }
         GetPrivateProfileStringA("netplay", "address", "", s_naddr_txt, sizeof s_naddr_txt, path);
         GetPrivateProfileStringA("netplay", "role", "", role, sizeof role, path);
         s_nmode = role[0] ? !_stricmp(role, "join") : s_naddr_txt[0] != 0;
