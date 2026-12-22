@@ -182,6 +182,50 @@ static void thick_line(HDC dc, int x0, int y0, int x1, int y1, int t, COLORREF c
 }
 
 /* Outlined comic type: a thick black outline, a colour fill, a red drop shadow. */
+int ui_trouble_icons(HDC dc, int x, int cy, int h, int flags, int draw)
+{
+    const COLORREF RED = RGB(255, 72, 56), AMBER = RGB(255, 176, 32), OFF = RGB(96, 104, 130), DARK = RGB(12, 14, 28);
+    int x0 = x, i, y0 = cy - h / 2, y1 = y0 + h, gap = h / 5 > 2 ? h / 5 : 2, m = h / 8 > 1 ? h / 8 : 1;
+    HGDIOBJ op, ob;
+    if (flags & UI_WEAK_NET) {
+        int bw = h / 6 > 2 ? h / 6 : 2, sp = bw / 2 > 1 ? bw / 2 : 1, w = 4 * bw + 3 * sp + 2 * m;
+        if (draw) {
+            RECT r;
+            HBRUSH dk = CreateSolidBrush(DARK), on = CreateSolidBrush(RED), of = CreateSolidBrush(OFF);
+            SetRect(&r, x, y0, x + w, y1);
+            FillRect(dc, &r, dk);
+            for (i = 0; i < 4; i++) {
+                int bh = (h - 2 * m) * (i + 1) / 4;
+                r.left = x + m + i * (bw + sp); r.right = r.left + bw; r.bottom = y1 - m; r.top = r.bottom - bh;
+                FillRect(dc, &r, i ? of : on);
+            }
+            DeleteObject(dk); DeleteObject(on); DeleteObject(of);
+        }
+        x += w + gap;
+    }
+    if (flags & UI_SLOW_PC) {
+        int w = h * 5 / 4, cx = x + w / 2, by = y1 - m - m / 2, rad = w / 2 - m, t = h / 7 > 2 ? h / 7 : 2;
+        if (draw) {
+            RECT r;
+            HBRUSH dk = CreateSolidBrush(DARK);
+            HPEN p1 = CreatePen(PS_SOLID, t, OFF), p2 = CreatePen(PS_SOLID, t, AMBER);
+            SetRect(&r, x, y0, x + w, y1);
+            FillRect(dc, &r, dk);
+            op = SelectObject(dc, p1);
+            ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Arc(dc, cx - rad, by - rad, cx + rad, by + rad, cx + rad, by, cx - rad, by);                       /* the dial */
+            SelectObject(dc, p2);
+            Arc(dc, cx - rad, by - rad, cx + rad, by + rad, cx - rad / 2, by - rad * 87 / 100, cx - rad, by);   /* its low third */
+            MoveToEx(dc, cx, by, NULL);
+            LineTo(dc, cx - rad * 62 / 100, by - rad * 36 / 100);                                              /* the needle */
+            SelectObject(dc, op); SelectObject(dc, ob);
+            DeleteObject(p1); DeleteObject(p2); DeleteObject(dk);
+        }
+        x += w + gap;
+    }
+    return x > x0 ? x - x0 - gap : 0;
+}
+
 void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const char *s, UINT fmt, int outline)
 {
     SIZE sz;
@@ -667,17 +711,37 @@ void ui_prompt_text(HDC dc, const UiFonts *f, HFONT font, COLORREF color, const 
     SelectObject(dc, of);
 }
 
-/* ui_button with a pad button's icon before its text, the two centred together; the keyboard: none. */
+/* One button's icon, or two held together ("BACK+Y") with a plus between them: the width, and drawn if draw. */
+static int combo_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw)
+{
+    const char *plus = strchr(tok, '+');
+    char a[12];
+    int w, gap = h / 5 > 2 ? h / 5 : 2, arm = h / 6 > 2 ? h / 6 : 2, t = h / 12 > 1 ? h / 12 : 1;
+    if (!plus) return ui_prompt_icon(dc, f, x, cy, h, tok, style, draw);
+    snprintf(a, sizeof a, "%.*s", (int)(plus - tok), tok);
+    w = ui_prompt_icon(dc, f, x, cy, h, a, style, draw) + gap;
+    if (draw) {
+        RECT r;
+        HBRUSH br = CreateSolidBrush(UI_WHITE);
+        SetRect(&r, x + w, cy - t, x + w + 2 * arm, cy + t); FillRect(dc, &r, br);
+        SetRect(&r, x + w + arm - t, cy - arm, x + w + arm + t, cy + arm); FillRect(dc, &r, br);
+        DeleteObject(br);
+    }
+    w += 2 * arm + gap;
+    return w + ui_prompt_icon(dc, f, x + w, cy, h, plus + 1, style, draw);
+}
+
+/* ui_button with a pad button's icon (or two, "BACK+Y") before its text, centred together; the keyboard: none. */
 void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, const char *tok, int style, int primary,
                      int selected, int hover)
 {
     int ex = ui_px(f, 2), h = (r->bottom - r->top) * 6 / 10, gap = ui_px(f, 10), iw, tw, w, x;
     RECT t = *r;
     if (style == PR_KEYS || !tok || !tok[0]) { ui_button(dc, f, r, text, primary, selected, hover); return; }
-    iw = ui_prompt_icon(dc, f, 0, 0, h, tok, style, 0);
+    iw = combo_icon(dc, f, 0, 0, h, tok, style, 0);
     tw = spaced_w(dc, f->head, text, ex); w = iw + gap + tw; x = (r->left + r->right - w) / 2;
     ui_button(dc, f, r, "", primary, selected, hover);
-    ui_prompt_icon(dc, f, x, (r->top + r->bottom) / 2, h, tok, style, 1);
+    combo_icon(dc, f, x, (r->top + r->bottom) / 2, h, tok, style, 1);
     t.left = x + iw + gap;
     spaced(dc, f->head, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), &t, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ex);
 }

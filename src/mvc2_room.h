@@ -37,9 +37,12 @@ int  mvc2_room_active(void);
 const RoomView *mvc2_room_view(void);          /* NULL when not in a room; the main thread's */
 int  mvc2_room_view_copy(RoomView *out);        /* a copy, any thread; 0 when not in a room */
 const char *mvc2_room_name_of(int num);
+int  mvc2_room_trouble(const RoomPerson *p);   /* a weak connection or a slow PC: the signs beside the name (ui_trouble_icons) */
 int  mvc2_room_line_pos(void);                 /* 1-based, 0 when not in line */
 void mvc2_room_ready(int on);
 int  mvc2_room_game_fight(void);   /* the room's game is in a fight (solo, or an attract demo) */
+int  mvc2_room_game_playing(void); /* it is in a match, up to the end of its finish: the pads are the game's */
+int  mvc2_room_solo(void);         /* the player's own game is on screen, in no match: its buttons are the game's */
 void mvc2_room_chat(const char *text);
 uint32_t mvc2_room_build(void);
 

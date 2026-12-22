@@ -157,6 +157,16 @@ Edit-Sub 'sub_001EC420' 'mvc2_net_local_time' {
   param($c)
   return (Sub1 $c '    PUSH32\(esp, 0x001EC42Du\); RECOMP_ABI_CALL\(0x0020D465u, sub_0020D465\);[^\r\n]*' '    { extern void mvc2_net_local_time(void); mvc2_net_local_time(); } /* mvc2: GetLocalTime, from the frame in netplay */' 'local time')
 }
+# The pause menu in a session (src/mvc2_netplay.c, pause_rule): closing it (Continue or Start: sub_001DBE80) waits for the
+# 3 seconds counted on both screens; MODE MENU (the last item of sub_001DDF60), the way out of the match, does nothing.
+Edit-Sub 'sub_001DBE80' 'mvc2_net_pause_close' {
+  param($c)
+  return (Sub1 $c '(loc_001DBE80: ;\r?\n)' ('$1    { extern int mvc2_net_pause_close(void); if (mvc2_net_pause_close()) { esp += 4; return; } } /* mvc2: netplay counts to 3 first */' + "`n") 'pause close')
+}
+Edit-Sub 'sub_001DDF60' 'mvc2_net_no_mode_menu' {
+  param($c)
+  return (Sub1 $c '(loc_001DE05D: ;\r?\n)' ('$1    { extern int mvc2_net_no_mode_menu(void); if (mvc2_net_no_mode_menu()) goto loc_001DE064; } /* mvc2: not out of a netplay match */' + "`n") 'mode menu')
+}
 # MODE SELECT (src/mvc2_netplay.c, mvc2_net_mode_normal): after the third pick (sub_00170B10) the game asks Normal or Easy,
 # except in two modes; a netplay session takes their way, with both players on Normal.
 Edit-Sub 'sub_00170B10' 'mvc2_net_mode_normal' {

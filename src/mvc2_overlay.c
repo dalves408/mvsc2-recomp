@@ -234,13 +234,22 @@ void mvc2_auto_frame(double ms)          /* once for each frame of a session tha
         if (s_auto_level && auto_day() - cfg_get("online_day", 0) >= 7) { s_auto_level--; auto_save(); }
         if (s_auto && s_auto_level) { video_send(); auto_log("as in the last match"); settle = 60; }
     }
-    if (!s_auto || s_active || done) { n = late = slow = 0; return; }
+    if (s_active) { n = late = slow = 0; return; }
     if (settle > 0) { settle--; return; }
     n++;
     if (ms > 25.0) late++;
     if (n < AUTO_WINDOW) return;
     if (getenv("MVC2_AUTODBG")) fprintf(stderr, "[VIDEO] online 60 fps: step %d, %d of %d frames late\n", s_auto_level, late, n);
     slow = late >= AUTO_LATE ? slow + 1 : 0;
+    {   /* the room's sign beside this player's name: after two slow windows (or a very slow one), gone after two good */
+        extern void mvc2_room_perf(int slow);
+        static int good, shown;
+        good = late >= AUTO_LATE ? 0 : good + 1;
+        if (slow >= 2 || late >= AUTO_WINDOW / 3) shown = 1;
+        else if (good >= 2) shown = 0;
+        mvc2_room_perf(shown);
+    }
+    if (!s_auto || done) { n = late = 0; return; }
     if (slow >= 2 || late >= AUTO_WINDOW / 3) {        /* twice in a row, or far too slow */
         Vid v;
         int most = vid_at(0, &v), by = late >= AUTO_WINDOW / 3 ? 2 : 1;
@@ -1917,6 +1926,108 @@ static void draw_wait(int mode, const char *status)
     canvas_end(&c, 0, 0, c.cw, c.ch);               /* all of it opaque: the game has drawn nothing yet */
 }
 
+/* A pause in a session (mvc2_netplay.c, pause_rule). The menu is the player's who paused, so a banner along the foot of
+ * the picture says who and counts the seconds until play goes on by itself; then 3, 2, 1, large, in the middle over
+ * the menu. Its own window, so F1 can open over it. */
+static HWND s_pzw;
+static void pause_draw(int x, int y, int w, int h, int phase, int by, int secs, int mine)
+{
+    HDC sdc = GetDC(NULL), dc = CreateCompatibleDC(sdc);
+    BITMAPINFO bi;
+    void *bits = NULL;
+    HBITMAP bm;
+    HGDIOBJ ob;
+    UiFonts f, big;
+    RECT r;
+    char t[80], who[40];
+    uint32_t *px;
+    int i, hot = phase == 2 || secs <= 5;
+    extern int mvc2_room_player_name(int side, char *out, size_t n);
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bm || !bits) { if (bm) DeleteObject(bm); DeleteDC(dc); ReleaseDC(NULL, sdc); return; }
+    ob = SelectObject(dc, bm);
+    px = (uint32_t *)bits;
+    if (!mvc2_room_player_name(by, who, sizeof who)) snprintf(who, sizeof who, "Player %d", by + 1);
+    ui_fonts_make(&f, phase == 1 ? (float)h / 52.0f : (float)h / 290.0f);
+    ui_fonts_make(&big, phase == 1 ? (float)h / 62.0f : (float)h / 130.0f);
+    SetRect(&r, 0, 0, w, h);
+    ui_background(dc, &r);
+    { int pw = phase == 1 ? h / 26 : h / 60;
+      HPEN pen = CreatePen(PS_INSIDEFRAME, pw > 2 ? pw : 2, phase == 2 ? UI_RED_HOT : UI_YELLOW);
+      HGDIOBJ op = SelectObject(dc, pen), on = SelectObject(dc, GetStockObject(NULL_BRUSH));
+      Rectangle(dc, 0, 0, w, h); SelectObject(dc, op); SelectObject(dc, on); DeleteObject(pen); }
+    if (phase == 2) {
+        SetRect(&r, 0, h * 4 / 100, w, h * 22 / 100);
+        ui_comic_text(dc, f.title, UI_YELLOW, &r, "GET READY", DT_CENTER, ui_px(&f, 3));
+        SetRect(&r, w / 20, h * 22 / 100, w - w / 20, h * 32 / 100);
+        ui_text(dc, f.head, UI_WHITE, &r, "Play goes on in", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetRect(&r, 0, h * 34 / 100, w, h * 92 / 100);
+        snprintf(t, sizeof t, "%d", secs);
+        ui_comic_text(dc, big.title, UI_RED_HOT, &r, t, DT_CENTER, ui_px(&big, 3));
+    } else {
+        SetRect(&r, h / 3, 0, w * 27 / 100, h);
+        ui_comic_text(dc, big.title, UI_YELLOW, &r, "PAUSED", DT_LEFT, ui_px(&f, 3));
+        SetRect(&r, w * 30 / 100, h * 8 / 100, w * 84 / 100, h * 52 / 100);
+        snprintf(t, sizeof t, "by %s", mine ? "you" : who);
+        ui_text(dc, f.head, UI_WHITE, &r, t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SetRect(&r, w * 30 / 100, h * 50 / 100, w * 84 / 100, h * 94 / 100);
+        if (mine) ui_prompt_text(dc, &f, f.key, UI_TEXT, &r, mvc2_prompt_style() == PR_KEYS ? "Continue or your Start key to resume"
+                                 : "Continue or {START} to resume", DT_LEFT | DT_VCENTER, mvc2_prompt_style());
+        else ui_text(dc, f.key, UI_TEXT, &r, "Play resumes at 0", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetRect(&r, w * 84 / 100, 0, w - h / 6, h);
+        snprintf(t, sizeof t, secs >= 60 ? "%d:%02d" : "%d", secs >= 60 ? secs / 60 : secs, secs % 60);
+        ui_comic_text(dc, big.title, hot ? UI_RED_HOT : UI_WHITE, &r, t, DT_CENTER, ui_px(&big, 3));
+    }
+    ui_fonts_free(&f); ui_fonts_free(&big);
+    GdiFlush();
+    for (i = 0; i < w * h; i++) px[i] |= 0xFF000000u;
+    {
+        POINT pt = { x, y }, src = { 0, 0 };
+        SIZE sz = { w, h };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(s_pzw, sdc, &pt, &sz, dc, &src, 0, &bf, ULW_ALPHA);
+    }
+    SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); ReleaseDC(NULL, sdc);
+}
+static void pause_tick(void)
+{
+    extern int mvc2_net_pause(int *by, int *secs);
+    extern int mvc2_net_pause_mine(int by);
+    static char last[80];
+    char key[80];
+    HWND game = xbox_fb_window();
+    int by = 0, secs = 0, phase = mvc2_net_pause(&by, &secs), gw, gh, x, y, w, h;
+    RECT cr;
+    POINT o = { 0, 0 };
+    if (!phase || !game || IsIconic(game)) {
+        if (last[0]) { last[0] = 0; if (s_pzw) ShowWindow(s_pzw, SW_HIDE); }
+        return;
+    }
+    GetClientRect(game, &cr);
+    game_origin(game, &o);
+    gh = cr.bottom; gw = gh * 4 / 3 > cr.right ? cr.right : gh * 4 / 3;       /* the 4:3 picture */
+    if (gw < 100) return;
+    w = phase == 1 ? gw : gw * 38 / 100; h = phase == 1 ? gh * 11 / 100 : gh * 50 / 100;
+    x = o.x + (cr.right - w) / 2; y = o.y + (phase == 1 ? gh - h : gh * 25 / 100);
+    snprintf(key, sizeof key, "%d|%d|%d|%d|%d|%d|%d|%d", phase, by, secs, x, y, w, h, mvc2_prompt_style());
+    if (!strcmp(key, last)) return;
+    if (!s_pzw) {
+        WNDCLASSA wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Mvc2Pause";
+        RegisterClassA(&wc);
+        s_pzw = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "Mvc2Pause", "", WS_POPUP,
+                                x, y, w, h, game, NULL, wc.hInstance, NULL);
+        if (!s_pzw) return;
+    }
+    pause_draw(x, y, w, h, phase, by, secs, mvc2_net_pause_mine(by));
+    if (!last[0]) ShowWindow(s_pzw, SW_SHOWNOACTIVATE);
+    snprintf(last, sizeof last, "%s", key);
+}
+
 /* The waiting card on while a direct session waits (not in a room: the room's window shows its own state), off once
  * the match runs. The F1 menu and the quit prompt draw over it in the same window. */
 static void wait_tick(void)
@@ -2012,6 +2123,7 @@ static void tick(void)
         return;
     }
     wait_tick();
+    pause_tick();
     if (s_unblock_wait) {                           /* the press that closed it is not also a press in the game */
         XINPUT_STATE st;
         if (xbox_InputHostState(0, &st) != ERROR_SUCCESS

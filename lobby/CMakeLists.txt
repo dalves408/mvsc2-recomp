@@ -11,6 +11,15 @@ add_custom_command(OUTPUT ${WEBUI_H}
     DEPENDS ${WEBUI_HTML} ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
     COMMENT "Building the web UI page into the server")
 
+# The chat's word list (chat_words.txt), built in the same way: the server's first copy of the file.
+set(CHAT_WORDS ${CMAKE_CURRENT_SOURCE_DIR}/chat_words.txt)
+set(CHAT_WORDS_H ${CMAKE_CURRENT_BINARY_DIR}/generated/chat_words.h)
+add_custom_command(OUTPUT ${CHAT_WORDS_H}
+    COMMAND ${CMAKE_COMMAND} -DIN=${CHAT_WORDS} -DOUT=${CHAT_WORDS_H} -DNAME=CHAT_WORDS -P ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
+    DEPENDS ${CHAT_WORDS} ${CMAKE_CURRENT_SOURCE_DIR}/embed.cmake
+    COMMENT "Building the chat's word list into the server")
+list(APPEND WEBUI_H ${CHAT_WORDS_H})
+
 add_executable(mvc2_lobby mvc2_lobby.c ${WEBUI_H})
 target_include_directories(mvc2_lobby PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WIN32)

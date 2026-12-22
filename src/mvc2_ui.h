@@ -53,6 +53,10 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
 
 /* Outlined comic type: black outline (outline px), colour fill, a red drop shadow. fmt: DT_LEFT / DT_CENTER / DT_RIGHT,
  * centred vertically. */
+/* Signs beside a player's name who holds a match back: a weak connection (one bar of four), a slow PC (a gauge, its
+ * needle low). flags UI_WEAK_NET | UI_SLOW_PC; from x, centred on cy, h high. The width, and drawn if draw. */
+enum { UI_WEAK_NET = 1, UI_SLOW_PC = 2 };
+int  ui_trouble_icons(HDC dc, int x, int cy, int h, int flags, int draw);
 void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const char *s, UINT fmt, int outline);
 
 /* The art column: the front cover's colour panels with halftone dots around a dark diamond with the back cover's

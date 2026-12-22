@@ -69,6 +69,7 @@
 #include <time.h>
 #include <errno.h>
 #include <ctype.h>
+#include <sys/stat.h>
 #include <math.h>
 
 #ifdef _WIN32
@@ -253,6 +254,7 @@ typedef struct {
      * lines cut at chat_max_len characters; chat_strikes refusals within a minute mute the player for chat_mute_mins
      * (either 0: never) */
     int chat_burst, chat_window, chat_repeat_secs, chat_max_len, chat_strikes, chat_mute_mins;
+    int chat_filter;      /* 1: bad words hidden (chat_words.txt): d*** */
     int chat_no_links;    /* 1: lines with a website link refused (http://, www., example.com) */
     int select_secs;      /* character select time limit */
     int start_secs;       /* time for both players' games to reach the match */
@@ -269,6 +271,7 @@ typedef struct {
     int unlock_all;       /* matches run with everything unlocked (characters, stages) */
     int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
     int winner_secs;      /* after a match the winner may leave the queue: the next match waits this long, or for their word */
+    int pause_secs;       /* the longest a player may pause a match; then play goes on by itself */
     int early_leave_secs; /* leaving a match before the fight, or this long into it, does not count for either player */
     int resume_secs;      /* a dropped game (restarting for a match, or a network hiccup) keeps its place this long */
     char stages[64];      /* the stages matches are played on: empty, any stage at random; one stage number (0-16),
@@ -300,7 +303,8 @@ static void settings_defaults(void)
     S.auto_versus = 1;
     S.resume_secs = 60;
     S.early_leave_secs = 30;
-    S.winner_secs = 15;
+    S.pause_secs = 30;
+    S.winner_secs = 25;               /* 5 s of the finish, then 20 on the winner's screen */
     S.chat_burst = 8;
     S.chat_window = 10;
     S.chat_repeat_secs = 10;
@@ -308,6 +312,7 @@ static void settings_defaults(void)
     S.chat_strikes = 6;
     S.chat_mute_mins = 2;
     S.chat_no_links = 1;
+    S.chat_filter = 1;
 }
 
 static void settings_save(void)
@@ -326,15 +331,17 @@ static void settings_save(void)
                "# vpn or lan+vpn; this PC always; vpn: Tailscale, NetBird, Hamachi, Radmin; ZeroTier and SoftEther are lan),\n"
                "# the longest ban a moderator can give (minutes)\n");
     fprintf(f, "# a player who leaves before the fight starts, or within this many seconds of it, does not lose: the match does not count\nearly_leave_secs=%d\n"
-               "# how long the next match waits for the winner to stay or leave the queue (0: not)\nwinner_secs=%d\n", S.early_leave_secs, S.winner_secs);
+               "# how long the next match waits for the winner to stay or leave the queue (0: not)\nwinner_secs=%d\n"
+               "# the longest pause in a match (5-300): then play goes on by itself\npause_secs=%d\n", S.early_leave_secs, S.winner_secs, S.pause_secs);
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
     fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
     fprintf(f, "stages=%s\n", S.stages);
     fprintf(f, "# chat against spam: at most chat_burst lines in chat_window seconds; the same line again within chat_repeat_secs\n"
                "# refused (0 = allowed); lines cut at chat_max_len characters; chat_strikes refused lines within a minute mute\n"
-               "# the player for chat_mute_mins minutes (0 = never); chat_no_links=1 refuses lines with website links\n");
-    fprintf(f, "chat_burst=%d\nchat_window=%d\nchat_repeat_secs=%d\nchat_max_len=%d\nchat_strikes=%d\nchat_mute_mins=%d\nchat_no_links=%d\n",
-            S.chat_burst, S.chat_window, S.chat_repeat_secs, S.chat_max_len, S.chat_strikes, S.chat_mute_mins, S.chat_no_links);
+               "# the player for chat_mute_mins minutes (0 = never); chat_no_links=1 refuses lines with website links;\n"
+               "# chat_filter=1 hides the words of chat_words.txt (beside this file)\n");
+    fprintf(f, "chat_burst=%d\nchat_window=%d\nchat_repeat_secs=%d\nchat_max_len=%d\nchat_strikes=%d\nchat_mute_mins=%d\nchat_no_links=%d\nchat_filter=%d\n",
+            S.chat_burst, S.chat_window, S.chat_repeat_secs, S.chat_max_len, S.chat_strikes, S.chat_mute_mins, S.chat_no_links, S.chat_filter);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -355,6 +362,7 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "chat_max_len")) S.chat_max_len = clampi(atoi(v), 10, CHAT_LEN);
     else if (!strcmp(k, "chat_strikes")) S.chat_strikes = clampi(atoi(v), 0, 20);
     else if (!strcmp(k, "chat_mute_mins")) S.chat_mute_mins = clampi(atoi(v), 0, 1440);
+    else if (!strcmp(k, "chat_filter")) S.chat_filter = atoi(v) ? 1 : 0;
     else if (!strcmp(k, "chat_no_links")) S.chat_no_links = atoi(v) ? 1 : 0;
     else if (!strcmp(k, "select_secs")) S.select_secs = clampi(atoi(v), 10, 120);
     else if (!strcmp(k, "start_secs")) S.start_secs = clampi(atoi(v), 30, 600);
@@ -384,6 +392,7 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "auto_versus")) S.auto_versus = atoi(v) != 0;
     else if (!strcmp(k, "resume_secs")) S.resume_secs = clampi(atoi(v), 2, 300);
     else if (!strcmp(k, "winner_secs")) S.winner_secs = clampi(atoi(v), 0, 60);
+    else if (!strcmp(k, "pause_secs")) S.pause_secs = clampi(atoi(v), 5, 300);
     else if (!strcmp(k, "early_leave_secs")) S.early_leave_secs = clampi(atoi(v), 0, 600);
     else if (!strcmp(k, "stages")) {             /* stage numbers, each once, in order; every stage or none: the default */
         int mask = 0, i, n = 0;
@@ -524,6 +533,9 @@ typedef struct {
     int ping_wait;                   /* that ping is not answered yet */
     uint8_t ping_tok[8];
     int ping_ms;
+    int pings[8], npings;            /* the last ones (a lost or very late one counts as 2000) */
+    int weak;                        /* its connection is slow or unsteady (ping_note): shown beside its name */
+    int slow_pc;                     /* its game cannot hold 60 frames a second (it says so, 'S' perf=1): the same */
     int streak;
     int muted;
     uint64_t chat_t[CHAT_BURST_MAX];   /* when its last lines came, the newest last (the chat_burst setting) */
@@ -729,6 +741,8 @@ static void send_room(void)
         if (g_champ == c->num) fl[f++] = 'W';
         if (c->muted || c->mute_until) fl[f++] = 'M';
         if (c->away) fl[f++] = 'A';
+        if (c->slow_pc) fl[f++] = 'S';
+        if (c->weak) fl[f++] = 'N';
         fl[f] = 0;
         snprintf(t, sizeof t, "p=%d\t%s\t%d\t%d\t%s\n", c->num, c->name, c->ping_ms, c->streak, fl);
         buf_add(&b, t, strlen(t));
@@ -751,6 +765,8 @@ static int g_board_dirty = 1;
 static uint32_t g_fin_id;
 static int      g_fin_host;
 static uint64_t g_fin_until;
+static struct sockaddr_in6 g_fin_udp[2];   /* and, relayed, the two games go on being relayed to each other for it */
+static int      g_fin_known;
 
 static void match_end(int winner_side, const char *result)
 {
@@ -759,6 +775,8 @@ static void match_end(int winner_side, const char *result)
     g_fin_id = g_m.id;
     g_fin_host = g_m.num[0];
     g_fin_until = now_ms() + 30000;
+    g_fin_known = g_m.udp_known[0] && g_m.udp_known[1] && (g_m.relayed[0] || g_m.relayed[1]);
+    memcpy(g_fin_udp, g_m.udp, sizeof g_fin_udp);
     snprintf(t, sizeof t, "match=%u\nwinner=%d\nresult=%s\np1=%s\np2=%s", g_m.id, winner_side + 1, result, g_m.name[0], g_m.name[1]);
     if (!strcmp(result, "ok")) {   /* how it was won (the players' games say the same): ko or time, each team's life % */
         const char *rp = g_m.report[0] ? g_m.report[0] : g_m.report[1];
@@ -792,6 +810,7 @@ static void match_end(int winner_side, const char *result)
         if (strcmp(result, "void-left-early")) server_say("Match %u does not count (%s)", g_m.id, result);
     }
     for (k = 0; k < 2; k++) { free(g_m.report[k]); g_m.report[k] = NULL; }
+    for (k = 0; k < 2; k++) { Client *c = by_num(g_m.num[k]); if (c) c->slow_pc = 0; }   /* measured in a match only */
     buf_free(&g_m.inputs);
     memset(&g_m, 0, sizeof g_m);
     g_dirty = 1;
@@ -829,8 +848,8 @@ static void send_view(Client *c, int catchup)
 {
     char t[512];
     uint32_t f = 0;
-    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d\nb1=%s\nb2=%s", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
-             g_m.num[1], S.unlock_all, g_m.stage, g_m.buttons[0], g_m.buttons[1]);
+    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
+             g_m.num[1], S.unlock_all, g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
     send_text(c, 'V', t);
     while (catchup && f < g_m.frames) {
         uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
@@ -880,9 +899,9 @@ static void match_try_start(void)
     g_m.t_start = now_ms();
     for (k = 0; k < 2; k++) {
         if (k == 0)
-            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, g_m.buttons[0], g_m.buttons[1]);
+            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
         else
-            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, g_m.buttons[0], g_m.buttons[1]);
+            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
         send_text(pc[k], 'G', t);
     }
     for (k = 0; k < MAX_CONN; k++)
@@ -941,6 +960,7 @@ static void client_drop(Client *c, const char *why)
     c->away = 1;
     c->t_away = now_ms();
     c->ping_wait = 0;
+    c->npings = c->weak = c->slow_pc = 0;
     logf_("%s's connection dropped (%s): keeping their place for %d s", c->name, why, S.resume_secs);
     g_dirty = 1;
 }
@@ -1380,6 +1400,164 @@ static int has_link(const char *t)
     return 0;
 }
 
+/* ---- the word filter: chat_words.txt in the data folder (the built-in list the first time), read again when it
+ * changes. A bad word keeps its first letter, a * for each one after it. */
+#include "chat_words.h"
+#define WORDS_MAX 1000
+static struct { char w[32]; int more, allow; } g_words[WORDS_MAX];   /* more: longer words that start so too; allow: never hidden */
+static int g_nwords;
+static void words_parse(const char *t)
+{
+    g_nwords = 0;
+    while (*t && g_nwords < WORDS_MAX) {
+        char w[34];
+        size_t n = strcspn(t, "\r\n"), i, k = 0;
+        int allow = 0, more = 0;
+        const char *p = t;
+        size_t left = n;
+        while (left && (*p == ' ' || *p == '\t')) { p++; left--; }
+        if (left && *p == '-') { allow = 1; p++; left--; }
+        if (left && *p != '#')
+            for (i = 0; i < left && k < 31; i++) {
+                if (p[i] == '*') { more = 1; break; }
+                if (!isalpha((unsigned char)p[i])) break;
+                w[k++] = (char)tolower((unsigned char)p[i]);
+            }
+        w[k] = 0;
+        if (k >= 2) { memcpy(g_words[g_nwords].w, w, k + 1); g_words[g_nwords].more = more; g_words[g_nwords++].allow = allow; }
+        t += n;
+        while (*t == '\r' || *t == '\n') t++;
+    }
+}
+static void words_load(void)
+{
+    static time_t seen;
+    static int loaded;
+    char path[600];
+    struct stat st;
+    FILE *f;
+    path_of(path, sizeof path, "chat_words.txt");
+    if (stat(path, &st)) {                                 /* the first time: the built-in list, for the operator to edit */
+        if (!loaded) words_parse((const char *)CHAT_WORDS);
+        if (!loaded && (f = fopen(path, "wb")) != NULL) {
+            fwrite(CHAT_WORDS, 1, CHAT_WORDS_LEN, f);
+            fclose(f);
+            if (!stat(path, &st)) seen = st.st_mtime;
+        }
+        loaded = 1;
+        return;
+    }
+    if (loaded && st.st_mtime == seen) return;
+    seen = st.st_mtime;
+    if ((f = fopen(path, "rb")) != NULL) {
+        char *t = (char *)malloc(65536);
+        if (t) { size_t n = fread(t, 1, 65535, f); t[n] = 0; words_parse(t); free(t); logf_("chat: %d words in chat_words.txt", g_nwords); }
+        fclose(f);
+    }
+    loaded = 1;
+}
+static char *words_text(void)                             /* the file, for the web UI's editor; free it */
+{
+    char path[600];
+    FILE *f;
+    char *t = (char *)calloc(1, 65536);
+    words_load();
+    path_of(path, sizeof path, "chat_words.txt");
+    if (t && (f = fopen(path, "rb")) != NULL) { t[fread(t, 1, 65535, f)] = 0; fclose(f); }
+    else if (t) memcpy(t, CHAT_WORDS, CHAT_WORDS_LEN < 65535 ? CHAT_WORDS_LEN : 65535);
+    return t;
+}
+static int words_save(const char *t)                      /* and in use at once; an empty text: the built-in list again */
+{
+    char path[600], tmp[620];
+    FILE *f;
+    size_t i;
+    int ok;
+    path_of(path, sizeof path, "chat_words.txt");
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    if (!t[strspn(t, " \t\r\n")]) t = (const char *)CHAT_WORDS;
+    if (!(f = fopen(tmp, "wb"))) return 0;
+    for (i = 0; t[i]; i++) if (t[i] != '\r') fputc(t[i], f);
+    ok = !ferror(f);
+    if (fclose(f)) ok = 0;
+#ifdef _WIN32
+    if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    if (ok) ok = !rename(tmp, path);
+#endif
+    if (ok) words_parse(t);
+    else remove(tmp);
+    return ok;
+}
+static int looks_like(char p, char c)                     /* the letter p, as people write it to get past a filter */
+{
+    if (tolower((unsigned char)c) == p) return 1;
+    switch (c) {
+    case '0': return p == 'o';
+    case '1': case '!': return p == 'i' || p == 'l';
+    case '3': return p == 'e';
+    case '4': case '@': return p == 'a';
+    case '5': case '$': return p == 's';
+    case '7': return p == 't';
+    }
+    return 0;
+}
+static int word_is(const char *w, int more, const char *t, size_t n)    /* t[0..n): w, its letters as often or more often */
+{
+    size_t i = 0;
+    while (*w) {
+        char p = *w;
+        int want = 0, got = 0;
+        while (*w == p) { want++; w++; }
+        while (i < n && looks_like(p, t[i])) { got++; i++; }
+        if (got < want) return 0;
+    }
+    return more || i == n;
+}
+static int word_bad(const char *t, size_t n)
+{
+    int k, bad = 0;
+    for (k = 0; k < g_nwords; k++) {
+        if (g_words[k].allow ? 0 : bad) continue;
+        if (word_is(g_words[k].w, g_words[k].more, t, n)) { if (g_words[k].allow) return 0; bad = 1; }
+    }
+    return bad;
+}
+static int word_char(char c) { return isalnum((unsigned char)c) || c == '@' || c == '$' || c == '!' || (unsigned char)c >= 0x80; }
+static void words_hide(char *t)
+{
+    size_t i = 0, k;
+    words_load();
+    while (t[i]) {
+        size_t a = i, b;
+        if (!word_char(t[i])) { i++; continue; }
+        while (word_char(t[i])) i++;
+        b = i;
+        if (b - a == 1) {                                  /* spelled out: f u c k, f.u.c.k */
+            char w[40];
+            size_t at[40], n = 0, j = a;
+            while (n < 39 && t[j] && isalnum((unsigned char)t[j]) && !word_char(t[j + 1])) {
+                at[n] = j; w[n++] = t[j];
+                if (!t[j + 1] || !t[j + 2]) break;
+                j += 2;
+            }
+            if (n >= 3 && word_bad(w, n)) {
+                for (k = 1; k < n; k++) t[at[k]] = '*';
+                i = at[n - 1] + 1;
+            }
+            continue;
+        }
+        {                                                  /* "word!" and "@word": without the marks first, then as it is */
+            size_t a1 = a, b1 = b;
+            while (b1 > a1 && t[b1 - 1] == '!') b1--;
+            while (a1 < b1 && (t[a1] == '@' || t[a1] == '!')) a1++;
+            if (b1 - a1 >= 2 && word_bad(t + a1, b1 - a1)) { a = a1; b = b1; }
+            else if (!word_bad(t + a, b - a)) continue;
+        }
+        for (k = a + 1; k < b; k++) t[k] = '*';
+    }
+}
+
 static void on_chat(Client *c, const char *text)
 {
     char t[CHAT_LEN + 1], why[120];
@@ -1413,6 +1591,7 @@ static void on_chat(Client *c, const char *text)
     c->chat_t[CHAT_BURST_MAX - 1] = now;
     snprintf(c->chat_last, sizeof c->chat_last, "%s", t);
     c->chat_last_t = now;
+    if (S.chat_filter) words_hide(t);
     chat_post(c->num, c->name, t);
 }
 
@@ -1425,6 +1604,11 @@ static void on_status(Client *c, const char *text)
     if (kv_get(text, "state", v, sizeof v) && !strcmp(v, "running") && !g_m.running[side]) {
         g_m.running[side] = 1;
         if (g_m.running[0] && g_m.running[1]) { g_m.state = MS_RUNNING; g_m.t_fight = now_ms(); g_dirty = 1; }
+    }
+    if (kv_get(text, "perf", v, sizeof v) && c->slow_pc != (atoi(v) != 0)) {   /* perf=1: this game cannot hold 60 */
+        c->slow_pc = atoi(v) != 0;
+        g_dirty = 1;
+        logf_("%s's PC is %s", c->name, c->slow_pc ? "too slow for 60 frames a second" : "fast enough again");
     }
     if (kv_get(text, "ping", v, sizeof v)) { g_m.p2p_ping = atoi(v); g_dirty = 1; }
 }
@@ -1481,12 +1665,37 @@ static void on_inputs(Client *c, const uint8_t *d, size_t n)
         if (g_c[k].used && g_c[k].num && !g_c[k].closing && !in_match(g_c[k].num)) send_msg(&g_c[k], 'I', d, n);
 }
 
+/* A connection that holds a match back: over 150 ms at best, or unsteady (three of the last eight pings 80 ms or more
+ * over its usual). Taken back only when it is clearly better, so the sign does not flicker. */
+static void ping_note(Client *c, int ms)
+{
+    int s[8], n, i, j, usual, late = 0, weak;
+    memmove(c->pings + 1, c->pings, sizeof c->pings[0] * 7);
+    c->pings[0] = ms;
+    if (c->npings < 8) c->npings++;
+    n = c->npings;
+    if (n < 4) return;
+    memcpy(s, c->pings, sizeof s);
+    for (i = 1; i < n; i++) { int v = s[i]; for (j = i; j > 0 && s[j - 1] > v; j--) s[j] = s[j - 1]; s[j] = v; }
+    usual = s[n / 4];                                     /* the lower quarter: what it is when all is well */
+    for (i = 0; i < n; i++) late += c->pings[i] >= usual + 80;
+    weak = c->weak ? usual > 130 || late >= 1 : usual > 150 || late >= 3;
+    if (weak != c->weak) {
+        c->weak = weak;
+        g_dirty = 1;
+        logf_("%s's connection is %s (ping %d ms, %d of the last %d late)", c->name, weak ? "weak" : "good again", usual, late, n);
+    }
+}
+
 static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
 {
     char *text;
     if (type == 'I') { if (c->num) on_inputs(c, d, n); return; }
     if (type == 'P') {
-        if (n == 8 && c->ping_wait && !memcmp(d, c->ping_tok, 8)) { c->ping_ms = (int)(now_ms() - c->t_ping); c->ping_wait = 0; }
+        if (n == 8 && c->ping_wait && !memcmp(d, c->ping_tok, 8)) {
+            c->ping_ms = (int)(now_ms() - c->t_ping); c->ping_wait = 0;
+            ping_note(c, c->ping_ms);
+        }
         return;
     }
     text = (char *)malloc(n + 1);
@@ -1858,6 +2067,12 @@ static void udp_drain(void)
             sendto(g_us, t, len, 0, (struct sockaddr *)&from, fl);
             continue;
         }
+        if (g_fin_known && n >= 8 && now_ms() < g_fin_until &&
+            (udp_same(&g_fin_udp[0], &from) || udp_same(&g_fin_udp[1], &from))) {      /* the match just over: its finish */
+            side = udp_same(&g_fin_udp[0], &from) ? 0 : 1;
+            if (relay_allowed(side, n)) sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_fin_udp[!side], sizeof g_fin_udp[!side]);
+            continue;
+        }
         if (g_m.state == MS_NONE) continue;
         if (n == 40 && !memcmp(b, "MVP1", 4)) {
             char tok[33];
@@ -1999,6 +2214,7 @@ static void tick(void)
         if (now - c->t_rx > IDLE_MS) { client_drop(c, "timed out"); continue; }
         if (c->num && now - c->t_ping >= PING_MS) {
             int k;
+            if (c->ping_wait) ping_note(c, 2000);              /* the last one is not back yet */
             for (k = 0; k < 8; k++) c->ping_tok[k] = (uint8_t)rand();
             c->t_ping = now;
             c->ping_wait = 1;

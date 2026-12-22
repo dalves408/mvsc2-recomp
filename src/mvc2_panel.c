@@ -94,6 +94,7 @@ static const char *const WORDS[] = {   /* the more common first */
     "where", "all", "any", "some", "sure", "cool", "okay", "ok", "can", "can't", "don't", "it's", "i'm", "that's",
 };
 static CRITICAL_SECTION s_dlock;
+static volatile LONG s_back;              /* solo play: Back is held (1), or was, with X or Y (2) */
 static volatile LONG s_dial, s_drelease;  /* open; closed but buttons still held (kept from the game) */
 static char s_dtext[DIAL_MAX + 1];
 static int s_dslice = -1, s_dcaps;
@@ -101,7 +102,7 @@ static uint32_t s_dprev;
 static DWORD s_drep;
 static int s_dtest;                       /* MVC2_PANEL_DIAL_TEST: the slice stays where the test put it */
 
-int mvc2_panel_typing(void) { return IN_GAME() ? mvc2_room_game_typing() : (s_typing || s_dial || s_drelease); }
+int mvc2_panel_typing(void) { return IN_GAME() ? mvc2_room_game_typing() : (s_typing || s_dial || s_drelease || s_back); }
 int mvc2_panel_width_now(void) { return s_wnd && IsWindowVisible(s_wnd) ? s_w : 0; }
 
 /* The suggested word for what is being typed (or NULL). */
@@ -140,15 +141,28 @@ int mvc2_panel_pad(uint32_t b, int playing)
     if (!s_wnd) return 0;
     {   /* the prompts follow the device in use (the game tells which with the pads: mvc2_room.c 'p') */
         static int last = -1;
-        int st = mvc2_prompt_style() * 8 + mvc2_prompt_pad_style();
+        int st = mvc2_prompt_style() * 8 + mvc2_prompt_pad_style() + 64 * mvc2_room_solo();
         if (st != last) { last = st; InvalidateRect(s_wnd, NULL, FALSE); }
     }
     if (!s_dial) {
         if (s_drelease) { if (!(b & 0xFFFFu)) InterlockedExchange(&s_drelease, 0); return 1; }
-        if ((press & (PAD_X | PAD_Y)) && !playing && !s_typing && !mvc2_room_game_fight()) {
-            /* Y: into the line; X: out of it. Not in a fight (solo, or an attract demo), where they are the game's
-             * buttons, nor for the two players of the match (the button is off then too). The press stays the panel's
-             * until let go, so the game's menus do not take it as well. */
+        /* Solo play: X and Y are the game's, in its menus and fights. With Back held they are the room's (the game gets
+         * nothing meanwhile); Back alone, let go within half a second, is the chat. Elsewhere (the winner's screen, the
+         * board, a match being watched) there is no game to play: X and Y by themselves, Back at once. */
+        int solo = mvc2_room_solo();
+        static DWORD back_t;
+        if (s_back && (playing || s_typing)) InterlockedExchange(&s_back, 0);
+        if (solo && !s_back && (press & PAD_BACK) && !playing && !s_typing) { back_t = GetTickCount(); InterlockedExchange(&s_back, 1); return 1; }
+        if (s_back && !(b & PAD_BACK)) {
+            int tap = s_back == 1 && GetTickCount() - back_t < 500;
+            InterlockedExchange(&s_back, 0);
+            if (!tap) { InterlockedExchange(&s_drelease, 1); return 1; }
+            press |= PAD_BACK;                                /* the chat, below */
+            solo = 0;
+        }
+        if ((press & (PAD_X | PAD_Y)) && !playing && !s_typing && (s_back || !solo)) {
+            /* Y: into the line; X: out of it. Not for the two players of the match (the button is off then too). The
+             * press stays the panel's until let go, so the game does not take it as well. */
             const RoomPerson *me = person(&s_v, s_v.you);
             int pos = line_pos(&s_v), mine = 0;
             if (me && strchr(me->flags, 'W')) {              /* the winner: X leaves the queue, Y plays on at once */
@@ -158,8 +172,10 @@ int mvc2_panel_pad(uint32_t b, int playing)
                 if ((press & PAD_Y) && !pos) { mvc2_room_ready(1); mine = 1; }
                 else if ((press & PAD_X) && pos) { mvc2_room_ready(0); mine = 1; }
             }
+            if (s_back) { InterlockedExchange(&s_back, 2); return 1; }
             if (mine) { InterlockedExchange(&s_drelease, 1); return 1; }
         }
+        if (s_back) return 1;
         if (!(press & PAD_BACK) || playing || s_typing) return 0;
         EnterCriticalSection(&s_dlock);
         s_dslice = -1;
@@ -458,6 +474,24 @@ static void paint(HDC dc, int w, int h)
         const RoomPerson *a = person(&s_v, s_v.match_p[0]), *b = person(&s_v, s_v.match_p[1]);
         snprintf(t, sizeof t, "%s  vs  %s", a ? a->name : "?", b ? b->name : "?");
         ui_comic_text(dc, s_f.head, UI_WHITE, &row, t, DT_CENTER, 2);
+        {   /* a player who holds the match back: a sign beside the name, and which it is */
+            int ta = mvc2_room_trouble(a), tb = mvc2_room_trouble(b), ih = ui_px(&s_f, 18), cy = (row.top + row.bottom) / 2, gap = ui_px(&s_f, 8);
+            SIZE sz;
+            HGDIOBJ of = SelectObject(dc, s_f.head);
+            GetTextExtentPoint32A(dc, t, (int)strlen(t), &sz);
+            SelectObject(dc, of);
+            if (ta) ui_trouble_icons(dc, (row.left + row.right - sz.cx) / 2 - gap - ui_trouble_icons(dc, 0, 0, ih, ta, 0), cy, ih, ta, 1);
+            if (tb) ui_trouble_icons(dc, (row.left + row.right + sz.cx) / 2 + gap, cy, ih, tb, 1);
+            if (ta || tb) {
+                const RoomPerson *who = ta ? a : b;
+                y = row.bottom;
+                row.top = y; row.bottom = y + lh;
+                if (ta && tb) snprintf(t, sizeof t, "Both players are slowing the match down");
+                else snprintf(t, sizeof t, "%s has %s", who->name, (ta | tb) == (UI_WEAK_NET | UI_SLOW_PC) ? "a weak connection and a slow PC"
+                              : (ta | tb) & UI_WEAK_NET ? "a weak connection" : "a PC that is too slow for 60 fps");
+                ui_text(dc, s_f.fine, UI_YELLOW, &row, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            }
+        }
         y = row.bottom;
         row.top = y; row.bottom = y + lh;
         snprintf(t, sizeof t, "%s%s", s_v.match_running ? "Fighting" : "Getting ready", a && a->streak ? "" : "");
@@ -477,7 +511,8 @@ static void paint(HDC dc, int w, int h)
     else if (pos) snprintf(t, sizeof t, "Leave the line (you're %d%s)", pos, pos == 1 ? "st" : pos == 2 ? "nd" : pos == 3 ? "rd" : "th");
     else snprintf(t, sizeof t, "Ready: get in line");
     if (playing) ui_button(dc, &s_f, &s_btn, t, 0, 0, 0);
-    else ui_button_glyph(dc, &s_f, &s_btn, t, pos || champ ? "X" : "Y", mvc2_prompt_style(), !pos && !champ, 0, s_hover_btn);   /* the pad's button */
+    else ui_button_glyph(dc, &s_f, &s_btn, t, pos || champ ? (mvc2_room_solo() ? "BACK+X" : "X") : mvc2_room_solo() ? "BACK+Y" : "Y",
+                              mvc2_room_game_playing() ? PR_KEYS : mvc2_prompt_style(), !pos && (!champ || s_v.choosing), 0, s_hover_btn);   /* the pad's button */
     if (playing) SetRectEmpty(&s_btn);
     y += ui_px(&s_f, 40) + pad;
     /* the line */
@@ -489,6 +524,10 @@ static void paint(HDC dc, int w, int h)
         row.top = y; row.bottom = y + lh;
         snprintf(t, sizeof t, "%d.  %s", i + 1, name_of(&s_v, s_v.line[i]));
         ui_text(dc, s_f.body, s_v.line[i] == s_v.you ? UI_YELLOW : UI_TEXT, &row, t, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        {
+            int tr = mvc2_room_trouble(person(&s_v, s_v.line[i])), ih = ui_px(&s_f, 15);
+            if (tr) ui_trouble_icons(dc, row.right - ui_trouble_icons(dc, 0, 0, ih, tr, 0), (row.top + row.bottom) / 2, ih, tr, 1);
+        }
         y = row.bottom;
     }
     if (s_v.nline > 5) {
