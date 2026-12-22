@@ -151,7 +151,10 @@ int mvc2_panel_pad(uint32_t b, int playing)
              * until let go, so the game's menus do not take it as well. */
             const RoomPerson *me = person(&s_v, s_v.you);
             int pos = line_pos(&s_v), mine = 0;
-            if (!(me && strpbrk(me->flags, "PW"))) {
+            if (me && strchr(me->flags, 'W')) {              /* the winner: X leaves the queue, Y plays on at once */
+                if (press & PAD_X) { mvc2_room_ready(0); mine = 1; }
+                else if (s_v.choosing) { mvc2_room_ready(1); mine = 1; }
+            } else if (!(me && strchr(me->flags, 'P'))) {
                 if ((press & PAD_Y) && !pos) { mvc2_room_ready(1); mine = 1; }
                 else if ((press & PAD_X) && pos) { mvc2_room_ready(0); mine = 1; }
             }
@@ -430,12 +433,12 @@ static void draw_chat(HDC dc, const RECT *area)
 static void paint(HDC dc, int w, int h)
 {
     RECT r, row;
-    int pad = ui_px(&s_f, 14), y = pad, lh = ui_px(&s_f, 26), pos = line_pos(&s_v), playing = 0, i;
+    int pad = ui_px(&s_f, 14), y = pad, lh = ui_px(&s_f, 26), pos = line_pos(&s_v), playing = 0, champ, i;
     const RoomPerson *me = person(&s_v, s_v.you);
     char t[300];
     r.left = 0; r.top = 0; r.right = w; r.bottom = h;
     ui_background(dc, &r);
-    if (me && strpbrk(me->flags, "PW")) playing = 1;
+    if (me && strchr(me->flags, 'P')) playing = 1;
     /* the room */
     row.left = pad; row.right = w - pad; row.top = y; row.bottom = y + ui_px(&s_f, 34);
     ui_heading(dc, s_f.head, UI_YELLOW, &row, s_v.room[0] ? s_v.room : "Room", DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS, 1);
@@ -462,17 +465,19 @@ static void paint(HDC dc, int w, int h)
         else if (b && b->streak) snprintf(t + strlen(t), sizeof t - strlen(t), "  -  %s has won %d in a row", b->name, b->streak);
         ui_text(dc, s_f.fine, UI_DIM, &row, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     } else {
-        ui_text(dc, s_f.body, UI_DIM, &row, s_v.nline >= 2 || s_v.paused ? "Next match coming up" : "Waiting for two players in line",
+        ui_text(dc, s_f.body, UI_DIM, &row, s_v.nline >= 2 || s_v.paused ? "Next match coming up" : s_v.choosing && s_v.nline ? "The winner is deciding" : "Waiting for two players in line",
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     }
     y = row.bottom + pad;
-    /* you: Ready / Leave line */
+    champ = me && strchr(me->flags, 'W');
+    /* you: Ready / Leave line, or the winner leaving the queue */
     s_btn.left = pad; s_btn.right = w - pad; s_btn.top = y; s_btn.bottom = y + ui_px(&s_f, 40);
-    if (playing) snprintf(t, sizeof t, me && strchr(me->flags, 'P') ? "You're playing" : "You won: waiting for a challenger");
+    if (playing) snprintf(t, sizeof t, "You're playing");
+    else if (me && strchr(me->flags, 'W')) snprintf(t, sizeof t, "You won: leave the queue");
     else if (pos) snprintf(t, sizeof t, "Leave the line (you're %d%s)", pos, pos == 1 ? "st" : pos == 2 ? "nd" : pos == 3 ? "rd" : "th");
     else snprintf(t, sizeof t, "Ready: get in line");
     if (playing) ui_button(dc, &s_f, &s_btn, t, 0, 0, 0);
-    else ui_button_glyph(dc, &s_f, &s_btn, t, pos ? "X" : "Y", mvc2_prompt_style(), !pos, 0, s_hover_btn);   /* the pad's button */
+    else ui_button_glyph(dc, &s_f, &s_btn, t, pos || champ ? "X" : "Y", mvc2_prompt_style(), !pos && !champ, 0, s_hover_btn);   /* the pad's button */
     if (playing) SetRectEmpty(&s_btn);
     y += ui_px(&s_f, 40) + pad;
     /* the line */
@@ -652,7 +657,10 @@ static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_LBUTTONDOWN: {
         mvc2_prompt_key();
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
-        if (PtInRect(&s_btn, p)) mvc2_room_ready(!line_pos(&s_v));
+        if (PtInRect(&s_btn, p)) {
+            const RoomPerson *me = person(&s_v, s_v.you);
+            mvc2_room_ready(!line_pos(&s_v) && !(me && strchr(me->flags, 'W')));
+        }
         else if (PtInRect(&s_phone_btn, p) || (s_phone_show && PtInRect(&s_qr_box, p))) {
             s_phone_show = !s_phone_show;                       /* each opening: a new code, the old one ends */
             if (s_phone_show) { mvc2_phone_open(); mvc2_fw_check(); }

@@ -394,6 +394,8 @@ function settingsTab(m) {
     ${f('start_secs', 'Time for both games to reach the match (s)', 'number', 'min="30" max="600"')}${f('match_mins', 'Longest match (min)', 'number', 'min="5" max="120"')}
     ${f('mod_ban_mins', 'Longest ban a moderator can give (min)', 'number', 'min="10" max="10080"')}
     ${f('resume_secs', 'Time a restarting or dropped game keeps its place (s)', 'number', 'min="2" max="300"')}
+    ${f('early_leave_secs', 'Leaving before the fight or this soon into it does not count (s)', 'number', 'min="0" max="600"')}
+    ${f('winner_secs', 'Time the winner has to leave the queue before the next match (s)', 'number', 'min="0" max="60"')}
     <div><label>Matches run with everything unlocked (from the next match)</label><select data-k="unlock_all"><option value="1" ${r.unlock_all ? 'selected' : ''}>On</option><option value="0" ${r.unlock_all ? '' : 'selected'}>Off</option></select></div>
     <div><label>Games go to the character select by themselves (from the next match)</label><select data-k="auto_versus"><option value="1" ${r.auto_versus ? 'selected' : ''}>On</option><option value="0" ${r.auto_versus ? '' : 'selected'}>Off</option></select></div>
     <div><label>Message of the day</label><input data-k="motd" value="${esc(r.motd)}" maxlength="255"></div></div>

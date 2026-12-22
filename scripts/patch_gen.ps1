@@ -157,6 +157,19 @@ Edit-Sub 'sub_001EC420' 'mvc2_net_local_time' {
   param($c)
   return (Sub1 $c '    PUSH32\(esp, 0x001EC42Du\); RECOMP_ABI_CALL\(0x0020D465u, sub_0020D465\);[^\r\n]*' '    { extern void mvc2_net_local_time(void); mvc2_net_local_time(); } /* mvc2: GetLocalTime, from the frame in netplay */' 'local time')
 }
+# MODE SELECT (src/mvc2_netplay.c, mvc2_net_mode_normal): after the third pick (sub_00170B10) the game asks Normal or Easy,
+# except in two modes; a netplay session takes their way, with both players on Normal.
+Edit-Sub 'sub_00170B10' 'mvc2_net_mode_normal' {
+  param($c)
+  return (Sub1 $c '(loc_00170B91: ;\r?\n)' ('$1    { extern int mvc2_net_mode_normal(uint32_t); if (mvc2_net_mode_normal(eax)) goto loc_00170BBD; } /* mvc2: always Normal in netplay */' + "`n") 'mode select')
+}
+# The save screens' timer (sub_001E72A0, through sub_001EC470: GetTickCount, used for nothing else): the boot's "checking
+# the save" message stays up 3.2 s by the clock. In a netplay session it counts frames, so it ends on the same frame on
+# every PC, whatever its speed, and in the fast walk to the character select (src/mvc2_netplay.c, mvc2_net_ticks).
+Edit-Sub 'sub_001EC470' 'mvc2_net_ticks' {
+  param($c)
+  return (Sub1 $c '(loc_001EC470: ;\r?\n)' ('$1    { extern int mvc2_net_ticks(uint32_t *); uint32_t t_; if (mvc2_net_ticks(&t_)) { eax = t_; esp += 4; return; } } /* mvc2: the time by frames in netplay */' + "`n") 'net ticks')
+}
 if ($DpcGuard) {   # opt-in: P0 alone gave 0 crashes / 80 loaded launches; P1 can touch a stale ED, so it is not default
 Edit-Sub 'sub_002C6908' 'mvc2_cancel_notfound' {
   param($c)

@@ -154,6 +154,118 @@ static void ini_str(const char *sec, const char *key, const char *v)
     WritePrivateProfileStringA(sec, key, v && v[0] ? v : NULL, path);
 }
 
+/* ---- 60 frames a second online ([display] online_auto, on by default) --------------------------------------------
+ * In a session a PC that cannot keep up holds the other one back too. mvc2_netplay.c gives the time each frame of this
+ * game took (mvc2_auto_frame), without the ones that waited for the other player, loaded files or ran frames again: this
+ * PC's own speed. When too many miss their 60th of a second, the picture is turned down a step, the least visible
+ * first, until they do not. Only in sessions: the player's settings are neither changed nor saved over. The step that
+ * held is kept for the next match ([display] online_level) with the settings it was found for (online_sig: another
+ * choice starts from the top) and the day: after a week one step better is tried again. When all of it turned down is
+ * about as slow as before, the picture is not what holds this PC back: it goes back to the player's own, and is left
+ * alone for those settings until the week is over (online_level -1). */
+typedef struct { int scale, up, sprite, smooth, sharpen, vsync, hires; } Vid;
+static int s_auto = 1, s_auto_level, s_auto_on;      /* the setting; the step; in a session, so it applies */
+static int vid_at(int level, Vid *v)                 /* the player's settings less level steps; how many steps there are */
+{
+    int n = 0;
+    v->scale = s_scale; v->up = s_upscaling; v->sprite = s_sprite; v->smooth = s_smooth; v->sharpen = s_sharpen;
+    v->vsync = s_vsync; v->hires = s_hires;
+#define STEP(has_, do_) if (has_) { if (n++ < level) { do_; } }
+    STEP(s_vsync, v->vsync = 0)
+    STEP(s_scale > 2, v->scale = 2)
+    STEP(s_upscaling, v->up = 0)
+    STEP(s_sprite, (v->sprite = 0, v->smooth = 0, v->sharpen = 0))
+    STEP(s_scale > 1, v->scale = 1)
+    STEP(s_hires && mvc2_pack_count(), v->hires = 0)
+#undef STEP
+    return n;
+}
+static void video_send(void)
+{
+    Vid v;
+    vid_at(s_auto && s_auto_on ? s_auto_level : 0, &v);
+    gpu_present_set_upscale(v.up);
+    gpu_present_set_vsync(v.vsync);
+    mvc2_video_request(v.scale, v.hires, v.sprite, v.smooth, v.sharpen);
+}
+static void auto_sig(char *t, size_t n)
+{
+    snprintf(t, n, "%d%d%d%d%d%d%d", s_scale, s_upscaling, s_sprite, s_smooth, s_sharpen, s_vsync, s_hires);
+}
+static int auto_day(void)
+{
+    FILETIME f;
+    GetSystemTimeAsFileTime(&f);
+    return (int)((((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10000000u) / 86400u);
+}
+static void auto_save(void)
+{
+    char t[16];
+    auto_sig(t, sizeof t);
+    ini_str("display", "online_sig", t);
+    cfg_put("online_level", s_auto_level);
+    cfg_put("online_day", auto_day());
+}
+static void auto_log(const char *why)
+{
+    Vid v;
+    int n = vid_at(s_auto_level, &v);
+    fprintf(stderr, "[VIDEO] online 60 fps: %s, step %d of %d (render scale %dx, upscaling %d, sprite filter %d, vsync %d, hi-res %d)\n",
+            why, s_auto_level, n, v.scale, v.up, v.sprite, v.vsync, v.hires);
+}
+#define AUTO_WINDOW 120                  /* frames judged together */
+#define AUTO_LATE   8                    /* this many of them over 25 ms (a missed tick): under about 56 frames a second */
+void mvc2_auto_frame(double ms)          /* once for each frame of a session that counts */
+{
+    static int n, late, slow, settle, done, first_late;
+    if (!s_auto_on) {                    /* the session's first frame */
+        char path[MAX_PATH], was[16], now[16];
+        Vid v;
+        int most;
+        s_auto_on = 1;
+        cfg_path(path, sizeof path);
+        GetPrivateProfileStringA("display", "online_sig", "", was, sizeof was, path);
+        auto_sig(now, sizeof now);
+        s_auto_level = strcmp(was, now) ? 0 : cfg_get("online_level", 0);
+        if (s_auto_level < 0) done = auto_day() - cfg_get("online_day", 0) < 7;      /* it did not help the last time */
+        most = vid_at(0, &v);
+        if (s_auto_level < 0) s_auto_level = 0;
+        if (s_auto_level > most) s_auto_level = most;
+        if (s_auto_level && auto_day() - cfg_get("online_day", 0) >= 7) { s_auto_level--; auto_save(); }
+        if (s_auto && s_auto_level) { video_send(); auto_log("as in the last match"); settle = 60; }
+    }
+    if (!s_auto || s_active || done) { n = late = slow = 0; return; }
+    if (settle > 0) { settle--; return; }
+    n++;
+    if (ms > 25.0) late++;
+    if (n < AUTO_WINDOW) return;
+    if (getenv("MVC2_AUTODBG")) fprintf(stderr, "[VIDEO] online 60 fps: step %d, %d of %d frames late\n", s_auto_level, late, n);
+    slow = late >= AUTO_LATE ? slow + 1 : 0;
+    if (slow >= 2 || late >= AUTO_WINDOW / 3) {        /* twice in a row, or far too slow */
+        Vid v;
+        int most = vid_at(0, &v), by = late >= AUTO_WINDOW / 3 ? 2 : 1;
+        if (s_auto_level < most) {
+            if (!first_late) first_late = late;
+            s_auto_level = s_auto_level + by > most ? most : s_auto_level + by;
+            video_send();
+            auto_save();
+            auto_log("this PC is too slow");
+            settle = 60;                               /* the new textures and targets being made */
+        } else {
+            done = 1;                                  /* nothing left to turn down */
+            if (first_late && late * 4 > first_late * 3) {
+                s_auto_level = -1;
+                auto_save();
+                s_auto_level = 0;
+                video_send();
+                auto_log("turning the picture down does not make this PC faster: back to its own settings");
+            } else auto_log("all turned down, and still under 60");
+        }
+        slow = 0;
+    }
+    n = late = 0;
+}
+
 /* [netplay] delay: -1 auto (the default), else frames. */
 static int ini_delay(void)
 {
@@ -168,7 +280,7 @@ static int ini_delay(void)
 
 #define SRV_ROWS 4                       /* ONLINE: the servers found, a line each (Left/Right: the next ones) */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_AUTO, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
        IT_NAME, IT_ADDR, IT_SEARCH, IT_SRV0, IT_SRV_LAST = IT_SRV0 + SRV_ROWS - 1, IT_FIND, IT_JOIN, IT_LEAVE,
        /* ROOM (IT_SEARCH: the search's state, when there is no list; IT_SRV0..: the servers found; IT_FIND: the button) */
        IT_FW,                                                     /* ROOM and DIRECT: open Windows Firewall for the game */
@@ -182,7 +294,7 @@ enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
 #define LAYOUT_ROWS 15                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Online 60 FPS", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
     "Your name", "Server address", "Servers found", "", "", "", "", "Search for servers", "Join the server", "Leave the room",
     "Open the firewall",
     "Netplay", "Host's address", "Start",
@@ -258,7 +370,7 @@ static int tab_rows(int *out)
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_VIDEO) {
         static const int r[] = { IT_SEC_SCREEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC,
-                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES };
+                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES, IT_AUTO };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_CONTROLS) for (i = IT_ACT0; i <= IT_BDEF; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
@@ -336,7 +448,7 @@ static int set_count(int i)
     case IT_RES: return 3;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_RUMBLE: case IT_UNLOCK: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
@@ -357,6 +469,7 @@ static int set_get(int i)
     case IT_SMOOTH: return s_smooth;
     case IT_SHARPEN: return s_sharpen;
     case IT_HIRES: return s_hires;
+    case IT_AUTO: return s_auto;
     case IT_FS: return xbox_fb_is_fullscreen() ? 1 : 0;
     case IT_STRETCH: return s_stretch;
     case IT_VSYNC: return s_vsync;
@@ -401,6 +514,7 @@ static const char *set_text(int i)
     case IT_STRETCH: return SET_STRETCH[v];
     case IT_MUSIC: case IT_SFX: return "";      /* the bar shows it (draw_settings) */
     case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
+    case IT_AUTO: return !v ? "Off" : s_auto_on && s_auto_level ? "On (turned down now)" : "On";
     case IT_HIRES:
         if (pack_ok()) return SET_OFFON[v];
         {   /* short enough for the row; the hint under the menu has the whole line */
@@ -505,14 +619,15 @@ static void set_put(int i, int v)
 {
     switch (i) {
     case IT_RES: s_scale = v + 1; cfg_put("resolution_scale", s_scale); break;
-    case IT_UP: s_upscaling = v; cfg_put("upscaling", v); gpu_present_set_upscale(v); break;
+    case IT_UP: s_upscaling = v; cfg_put("upscaling", v); break;
     case IT_SPRITE: s_sprite = v; cfg_put("sprite_filter", v); break;
     case IT_SMOOTH: s_smooth = v; cfg_put("sprite_smoothing", v); break;
     case IT_SHARPEN: s_sharpen = v; cfg_put("sprite_sharpen", v); break;
     case IT_FS: xbox_fb_toggle_fullscreen(); break;
     case IT_STRETCH: s_stretch = v; cfg_put("stretch", v); gpu_present_set_stretch(v); break;
-    case IT_VSYNC: s_vsync = v; cfg_put("vsync", v); gpu_present_set_vsync(v); break;
+    case IT_VSYNC: s_vsync = v; cfg_put("vsync", v); break;
     case IT_HIRES: s_hires = v; cfg_put("hires_textures", v); break;
+    case IT_AUTO: s_auto = v; cfg_put("online_auto", v); break;
     case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
     case IT_SWAP: mvc2_face_swap_set(v); break;
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
@@ -535,7 +650,8 @@ static void set_put(int i, int v)
         c[8] = (uint8_t)v;
         mvc2_buttons_set_mine(c);
     }
-    mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
+    if (i <= IT_SHARPEN || i == IT_VSYNC || i == IT_HIRES) s_auto_level = 0;   /* another picture: found again from it */
+    video_send();
 }
 
 /* ---- the on-screen keyboard (a controller's way to type) ------------------- */
@@ -579,6 +695,21 @@ static RECT s_vol_bar[2];                           /* the music's and the effec
 static RECT s_tab_r[NTABS], s_btn_r[2], s_quit_r[2], s_osk_rc[OSK_ROWS][OSK_COLS];
 static int  s_hover = -1, s_hover_tab = -1, s_hover_btn = -1, s_hover_key = -1, s_mouse_in;
 
+/* Where the overlay goes on the screen: over the game. In a room the game is a child of the room's window, which keeps
+ * it just past its own right edge while the lobby's screen covers it (place_game, mvc2_room.c): then over the place
+ * the game comes back to, the window's top left. */
+static void game_origin(HWND game, POINT *o)
+{
+    HWND up = (GetWindowLongPtrA(game, GWL_STYLE) & WS_CHILD) ? GetParent(game) : NULL;
+    RECT pr;
+    POINT p = { 0, 0 };
+
+    o->x = o->y = 0;
+    ClientToScreen(game, o);
+    if (up && GetClientRect(up, &pr) && ClientToScreen(up, &p) && o->x >= p.x + pr.right)
+        *o = p;
+}
+
 static int canvas_begin(Canvas *c)
 {
     RECT cr;
@@ -591,7 +722,7 @@ static int canvas_begin(Canvas *c)
     if (!s_win || !game || IsIconic(game))
         return 0;
     GetClientRect(game, &cr);
-    ClientToScreen(game, &c->o);
+    game_origin(game, &c->o);
     c->cw = cr.right; c->ch = cr.bottom;
     if (c->cw <= 0 || c->ch <= 0)
         return 0;
@@ -786,6 +917,17 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "How loud the sound effects and voices are, from off to full; the music stays as it is. "
                  "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
                  : "The game is paused while this menu is open: you hear the change when it closes.");
+        return;
+    case IT_AUTO:
+        if (s_auto && s_auto_on && s_auto_level) {
+            Vid v;
+            vid_at(s_auto_level, &v);
+            snprintf(msg, n, "This PC could not hold 60 frames a second in this match, so for online play the picture is turned "
+                     "down: render scale %dx, upscaling %s, sprite filter %s, VSync %s, hi-res textures %s. Your own settings come "
+                     "back offline.", v.scale, SET_OFFON[v.up], v.sprite ? "on" : "off", SET_OFFON[v.vsync], SET_OFFON[v.hires]);
+        } else
+            snprintf(msg, n, "Online, a PC that cannot hold 60 frames a second slows both players down. With this on, the game "
+                     "turns the picture down a step at a time until it does, in online matches only. Your own settings are kept.");
         return;
     case IT_SWAP:
         snprintf(msg, n, "For a controller whose buttons are the other way round: A and B (the bottom and right buttons) trade "
@@ -1803,7 +1945,7 @@ static void wait_tick(void)
     mvc2_net_status(st, sizeof st);
     if (st[0] >= 'a' && st[0] <= 'z') st[0] = (char)(st[0] - 'a' + 'A');
     GetClientRect(game, &cr);
-    ClientToScreen(game, &o);
+    game_origin(game, &o);
     snprintf(key, sizeof key, "%d|%s|%ld|%ld|%ld|%ld", mode, st, o.x, o.y, cr.right, cr.bottom);
     if (!s_wait_on || strcmp(key, last) || !IsWindowVisible(s_win)) {
         snprintf(last, sizeof last, "%s", key);
@@ -1843,7 +1985,7 @@ static void tick(void)
             s_cw = 0;
         }
         GetClientRect(game, &cr);
-        ClientToScreen(game, &o);
+        game_origin(game, &o);
         if (s_settings) {                           /* the search's progress; a server found goes into the address */
             static int last_n = -1;
             int st = mvc2_find_state(), n = mvc2_find_count();
@@ -1972,7 +2114,8 @@ void mvc2_overlay_init(void)
     if (s_smooth < 0 || s_smooth > 2) s_smooth = 0;
     s_sharpen = cfg_get("sprite_sharpen", 0);
     if (s_sharpen < 0 || s_sharpen > 2) s_sharpen = 0;
-    mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
+    s_auto = cfg_get("online_auto", 1) != 0;
+    video_send();
     xbox_input_back_start = 1;
     s_prev_fullscreen_changed = xbox_fb_fullscreen_changed;
     xbox_fb_fullscreen_changed = fullscreen_changed;

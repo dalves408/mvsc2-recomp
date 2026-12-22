@@ -390,6 +390,8 @@ static void state_json(Buf *b, const Account *a)
     jkv_int(b, "unlock_all", S.unlock_all, 1);
     jkv_int(b, "auto_versus", S.auto_versus, 1);
     jkv_int(b, "resume_secs", S.resume_secs, 1);
+    jkv_int(b, "early_leave_secs", S.early_leave_secs, 1);
+    jkv_int(b, "winner_secs", S.winner_secs, 1);
     jkv_str(b, "stages", S.stages, 1);
     jkv_str(b, "build", g_room_build, 1);
     buf_add(b, "},\"people\":[", 12);
@@ -531,7 +533,7 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
     if (!strcmp(act, "void")) { if (g_m.state == MS_NONE) return "no match is on"; act_void(a->name); return NULL; }
     if (!strcmp(act, "set")) {
         static const char *allowed[] = { "name", "max_players", "streak_cap", "select_secs", "start_secs", "match_mins", "motd",
-                                         "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "auto_versus", "stages",
+                                         "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "early_leave_secs", "winner_secs", "auto_versus", "stages",
                                          "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links" };
         size_t i;
         if (!is_op(a)) return "only the operator can change settings";

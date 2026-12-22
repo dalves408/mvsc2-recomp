@@ -268,6 +268,8 @@ typedef struct {
     int mod_ban_mins;     /* the longest ban a moderator can give */
     int unlock_all;       /* matches run with everything unlocked (characters, stages) */
     int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
+    int winner_secs;      /* after a match the winner may leave the queue: the next match waits this long, or for their word */
+    int early_leave_secs; /* leaving a match before the fight, or this long into it, does not count for either player */
     int resume_secs;      /* a dropped game (restarting for a match, or a network hiccup) keeps its place this long */
     char stages[64];      /* the stages matches are played on: empty, any stage at random; one stage number (0-16),
                            * always that one; several ("1,4,7"), one of them at random each match */
@@ -297,6 +299,8 @@ static void settings_defaults(void)
     S.unlock_all = 1;
     S.auto_versus = 1;
     S.resume_secs = 60;
+    S.early_leave_secs = 30;
+    S.winner_secs = 15;
     S.chat_burst = 8;
     S.chat_window = 10;
     S.chat_repeat_secs = 10;
@@ -321,6 +325,8 @@ static void settings_save(void)
     fprintf(f, "# the web UI: its port (a change applies at the next start), where it may be reached from (local, lan,\n"
                "# vpn or lan+vpn; this PC always; vpn: Tailscale, NetBird, Hamachi, Radmin; ZeroTier and SoftEther are lan),\n"
                "# the longest ban a moderator can give (minutes)\n");
+    fprintf(f, "# a player who leaves before the fight starts, or within this many seconds of it, does not lose: the match does not count\nearly_leave_secs=%d\n"
+               "# how long the next match waits for the winner to stay or leave the queue (0: not)\nwinner_secs=%d\n", S.early_leave_secs, S.winner_secs);
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
     fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
     fprintf(f, "stages=%s\n", S.stages);
@@ -377,6 +383,8 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "unlock_all")) S.unlock_all = atoi(v) != 0;
     else if (!strcmp(k, "auto_versus")) S.auto_versus = atoi(v) != 0;
     else if (!strcmp(k, "resume_secs")) S.resume_secs = clampi(atoi(v), 2, 300);
+    else if (!strcmp(k, "winner_secs")) S.winner_secs = clampi(atoi(v), 0, 60);
+    else if (!strcmp(k, "early_leave_secs")) S.early_leave_secs = clampi(atoi(v), 0, 600);
     else if (!strcmp(k, "stages")) {             /* stage numbers, each once, in order; every stage or none: the default */
         int mask = 0, i, n = 0;
         const char *q = v;
@@ -538,6 +546,7 @@ static char g_room_build[80];    /* the build in use: the setting, or the first 
 static int g_line[MAX_CONN];     /* numbers, first in line first */
 static int g_nline;
 static int g_champ;              /* the winner waiting to play the next in line, 0 if none */
+static uint64_t g_champ_until;   /* until then they may still leave the queue: the next match waits (winner_secs) */
 static int g_champ_side;         /* 0: player 1 (host), 1: player 2 */
 static int g_dirty;              /* the room changed: send everyone the room again */
 
@@ -551,7 +560,7 @@ typedef struct {
     int reported[2], winner[2];
     char *report[2];
     int p2p_ping;
-    uint64_t t_start, t_report;
+    uint64_t t_start, t_report, t_fight;   /* t_fight: both games said the fight is on */
     Buf inputs;               /* the match's frames so far, for spectators who join late */
     uint32_t frames;
     uint16_t frame_bytes;
@@ -701,6 +710,10 @@ static void send_room(void)
     if (g_m.state != MS_NONE) snprintf(t, sizeof t, "match=%u %d %d %s\n", g_m.id, g_m.num[0], g_m.num[1], g_m.state == MS_RUNNING ? "running" : "starting");
     else snprintf(t, sizeof t, "match=0\n");
     buf_add(&b, t, strlen(t));
+    if (g_champ && g_champ_until > now_ms()) {        /* the winner is deciding: the seconds left */
+        snprintf(t, sizeof t, "choose=%d\n", (int)((g_champ_until - now_ms() + 999) / 1000));
+        buf_add(&b, t, strlen(t));
+    }
     snprintf(t, sizeof t, "people=%d\n", room_count());
     buf_add(&b, t, strlen(t));
     buf_add(&b, "line=", 5);
@@ -771,11 +784,12 @@ static void match_end(int winner_side, const char *result)
                 line_add(w->num);
             } else {
                 g_champ = w->num;
+                g_champ_until = now_ms() + (uint64_t)S.winner_secs * 1000u;
                 g_champ_side = winner_side;
             }
         }
     } else {
-        server_say("Match %u does not count (%s)", g_m.id, result);
+        if (strcmp(result, "void-left-early")) server_say("Match %u does not count (%s)", g_m.id, result);
     }
     for (k = 0; k < 2; k++) { free(g_m.report[k]); g_m.report[k] = NULL; }
     buf_free(&g_m.inputs);
@@ -841,6 +855,7 @@ static void match_try_start(void)
     if (g_m.state != MS_NONE || S.paused) return;
     if (g_champ && !by_num(g_champ)) g_champ = 0;
     if (g_nline < (g_champ ? 1 : 2)) return;
+    if (g_champ && now_ms() < g_champ_until) return;   /* the winner is deciding: leave ('U') or play on now ('R') */
     memset(&g_m, 0, sizeof g_m);
     if (g_champ) {                                   /* the winner keeps its side; the next in line takes the other */
         g_m.num[g_champ_side] = g_champ;
@@ -877,7 +892,18 @@ static void match_try_start(void)
     board_send(NULL);
 }
 
-/* Someone leaves the room (disconnect, kick, ban): out of the line, and a match they are in is lost. */
+/* A player left before the fight, or early in it (early_leave_secs): nobody wins or loses. The other player keeps their
+ * place, side and streak, and plays the next in line. */
+static void match_left_early(int side)
+{
+    int stay = g_m.num[!side], stay_side = !side;
+    server_say("%s left early: match %u does not count", g_m.name[side], g_m.id);
+    match_end(-1, "void-left-early");
+    if (by_num(stay)) { g_champ = stay; g_champ_side = stay_side; g_champ_until = 0; }
+}
+
+/* Someone leaves the room (disconnect, kick, ban): out of the line, and a match they are in is lost, unless it had
+ * hardly begun. For a dropped connection what counts is when it dropped, not when the server stopped waiting for it. */
 static void room_leave(Client *c, const char *why)
 {
     if (!c->num) return;
@@ -885,7 +911,9 @@ static void room_leave(Client *c, const char *why)
     if (g_champ == c->num) g_champ = 0;
     if (in_match(c->num)) {
         int side = g_m.num[0] == c->num ? 0 : 1;
-        match_end(!side, "forfeit");
+        uint64_t t = c->away ? c->t_away : now_ms();
+        if (g_m.state != MS_RUNNING || t < g_m.t_fight + (uint64_t)S.early_leave_secs * 1000u) match_left_early(side);
+        else match_end(!side, "forfeit");
     }
     if (why) server_say("%s left (%s)", c->name, why);
     c->num = 0;
@@ -1396,7 +1424,7 @@ static void on_status(Client *c, const char *text)
     side = g_m.num[0] == c->num ? 0 : 1;
     if (kv_get(text, "state", v, sizeof v) && !strcmp(v, "running") && !g_m.running[side]) {
         g_m.running[side] = 1;
-        if (g_m.running[0] && g_m.running[1]) { g_m.state = MS_RUNNING; g_dirty = 1; }
+        if (g_m.running[0] && g_m.running[1]) { g_m.state = MS_RUNNING; g_m.t_fight = now_ms(); g_dirty = 1; }
     }
     if (kv_get(text, "ping", v, sizeof v)) { g_m.p2p_ping = atoi(v); g_dirty = 1; }
 }
@@ -1468,9 +1496,10 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     if (type == 'H') on_hello(c, text);
     else if (!c->num) ;                                  /* nothing else before the hello */
     else if (type == 'R') {
-        if (!in_match(c->num) && g_champ != c->num) line_add(c->num);
+        if (g_champ == c->num) { if (g_champ_until) { g_champ_until = 0; g_dirty = 1; } }   /* the winner plays on, now */
+        else if (!in_match(c->num)) line_add(c->num);
     } else if (type == 'U') {
-        if (g_champ == c->num) { g_champ = 0; server_say("%s gave up the winner's spot", c->name); g_dirty = 1; }
+        if (g_champ == c->num) { g_champ = 0; server_say("%s leaves the queue as the winner", c->name); g_dirty = 1; }
         line_remove(c->num);
     } else if (type == 'Q') { room_leave(c, "left"); client_close(c, 1); }
     else if (type == 'C') on_chat(c, text);
@@ -1977,7 +2006,7 @@ static void tick(void)
         }
     }
     if (g_m.state == MS_STARTING && now - g_m.t_start > (uint64_t)S.start_secs * 1000u) {
-        if (g_m.running[0] != g_m.running[1]) match_end(g_m.running[0] ? 0 : 1, "forfeit-no-start");   /* the one who never came */
+        if (g_m.running[0] != g_m.running[1]) match_left_early(g_m.running[0] ? 1 : 0);   /* the one who never came */
         else match_end(-1, "void-no-start");
     } else if (g_m.state != MS_NONE && now - g_m.t_start > (uint64_t)S.match_mins * 60000u) {
         match_end(-1, "void-too-long");
