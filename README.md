@@ -6,30 +6,32 @@ A static recompilation of **Marvel vs. Capcom 2 (Original Xbox, NTSC-U)** to a n
 
 The game's Xbox executable is disassembled and translated to C, then built with MSVC against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads. It is not an emulator: the game's code runs directly on your CPU.
 
-> **Status: version 1.1.0.** The game plays from the title screen through the menus and character select into fights. A full Arcade run, two-player play and saves across sessions have not been fully tested.
+> **Status: version 1.1.0**, which adds online play. The game plays from the title screen through the menus and character select into fights, alone or online. A full Arcade run and saves across sessions have not been fully tested.
 
 **This repo has no game data.** It holds only the project's own source code and what is needed to build it. It does not contain the disc image, the game's files, `default.xbe`, the C code generated from the game, or a built game. You need your own copy of the game, serial CC-007.
 
 ## Features
 
+- Online play with rollback netcode: rooms with a line, spectators and chat, a public room, your own room server, or a direct match with a friend (see Playing online).
 - Direct3D 11 rendering, with three render scales: Original, Medium and High.
 - An upscaler (Lanczos resampling and contrast-adaptive sharpening) for when the picture is shown larger than it is drawn.
 - Sprite filters for the characters: xBR, OmniScale or ScaleFX, with optional smoothing and sharpening. Stages are left alone.
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
-- Online play with rollback netcode: rooms with a line, spectators and chat, a public room, your own room server, or a direct match with a friend (see Playing online).
 - Custom music: your own `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks (see Custom music).
-- Borderless fullscreen, windowed, and a choice of 4:3 or stretched picture.
+- Borderless fullscreen or windowed, and a 4:3 picture, with borders beside it if you like, or a stretched one.
 - Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
-- Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers.
+- Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers. The menus show the buttons of the device you are using.
+- A settings menu in the game (F1) for the picture, the sound, the controls and online play.
 - A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Textures and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
 
 ## Installing
 
 Download from [Releases](https://github.com/dalves408/mvsc2-recomp/releases):
 
-- **`MvC2-Setup-<version>.exe`** installs the game (to `C:\Games\Marvel vs. Capcom 2` by default) and copies the game files from your own disc image (`.iso` or `.xiso`) or folder. Pointed at a folder that already has the game, it updates or repairs the program files and keeps your game files, saves and settings. Its optional **hi-res texture pack** task downloads the pack (634 MB) and installs it.
+- **`MvC2-Setup-<version>.exe`** installs the game (to `C:\Games\Marvel vs. Capcom 2` by default) and copies the game files from your own disc image (`.iso` or `.xiso`) or folder. Pointed at a folder that already has the game, it updates or repairs the program files and keeps your game files, saves and settings. Its optional **hi-res texture pack** task downloads the pack (634 MB) and installs it. Its **Windows Firewall** task opens the firewall for online play.
 - **`MvC2-HiRes-Textures-<n>-Setup.exe`**, on the `textures-<n>` release, adds the hi-res texture pack to an installed game.
 - **`MvC2-v<version>-Windows-x64.zip`** is the portable game for RecompLauncher, Decomp Buddy, or unzipping yourself. RecompLauncher sets the game up from your disc itself; otherwise the game does it on its first start (see Decomp Buddy).
+- **`MvC2-Server-x86_64.AppImage`** and **`MvC2-Server-aarch64.AppImage`** are only the room server, for Linux PCs and the 64-bit Raspberry Pi. You need one only to host a room there (see Hosting a room).
 
 The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it, and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
 
@@ -58,7 +60,9 @@ If the image is not the supported version or is damaged, the game says why and l
 | Backspace | Back | | W A S D | Left stick |
 | Z / X / C / V | A / B / X / Y | | Left Shift / Left Ctrl | Left / Right thumb click |
 
-The keyboard always counts as player 1, alongside any controller. The keys above are the defaults: the Controls tab of the settings program (`config.exe`, "Marvel vs. Capcom 2 Settings" in the Start menu) gives each Xbox control a key and an alternate key. The game's own CONFIG menu rebinds its buttons.
+The keyboard always counts as player 1, alongside any controller. The keys above are the defaults: the Controls tab of the settings program (`config.exe`, "Marvel vs. Capcom 2 Settings" in the Start menu) gives each Xbox control a key and an alternate key.
+
+To choose which button does which move, open F1 and the **CONTROLS** tab: pick a move, then press the button you want for it. **Swap buttons** there trades A with B, X with Y, or both, for a controller that has them the other way round. In an online room these settings go with you, whichever side you play.
 
 Controllers are read through SDL3, so Xbox, PlayStation, Switch and most other USB or Bluetooth pads work as they are. Up to 4 take players 1-4 in the order they are connected; one that is unplugged frees its slot for the next. Buttons go by position, as on an Xbox pad:
 
@@ -74,7 +78,7 @@ The PlayStation touchpad, the Guide or PS button and other extra buttons do noth
 
 | Key | What it does |
 |---|---|
-| F1, or Back + Start on controller 1 | Settings menu |
+| F1, or Back + Start on controller 1 | Settings menu: GAME, VIDEO, CONTROLS, ONLINE and DIRECT |
 | Esc | "Do you want to quit?" |
 | F11 or Alt+Enter | Switch fullscreen; the choice is remembered |
 
@@ -179,7 +183,7 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
 python scripts\build_texture_pack.py --source <folder of .dds files> --revision 1
-python scripts\build_installer.py --version 1.0.0
+python scripts\build_installer.py --version 1.1.0
 ```
 
 This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
@@ -190,17 +194,30 @@ Keep the ZIP named `MvC2-v<version>-Windows-x64.zip`: RecompLauncher reads its `
 curl.exe -fsS -X POST https://tanookistudios.com/api/decomp-ping -d "repo=https://github.com/dalves408/mvsc2-recomp"
 ```
 
+### Room server
+
+The server needs no game files and none of the toolkit. On Windows or Linux, with CMake 3.21 or later:
+
+```
+cmake -S lobby -B build_lobby -DCMAKE_BUILD_TYPE=Release
+cmake --build build_lobby --config Release
+```
+
+`python lobby/tests/test_lobby.py <path to mvc2_lobby>` checks it. The AppImage and Docker scripts are in `lobby/packaging`.
+
 ## How it works
 
 1. The [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit parses the XBE, finds its functions and translates them to C.
 2. The game writes NV2A pushbuffers directly. The toolkit's executor decodes them on its own thread and runs the game's vertex programs, and `src/gpu_backend.c` draws the result with Direct3D 11.
 3. The window presents each frame on its own thread, so the display cannot hold up the game.
 4. Input is an emulated Xbox USB gamepad, fed from SDL3 controllers and the keyboard.
-5. Guest threads share one host core, like the console's one CPU, and code that relied on that is handled explicitly: raised IRQL exclusion, thread priorities, and read-modify-write instructions as one atomic step.
+5. Online, both PCs run the same game from the same inputs. When the other player's arrive late, the game goes back a few frames and runs them again with the right ones (rollback). Spectators run it too, from the inputs the server passes on.
+6. Guest threads share one host core, like the console's one CPU, and code that relied on that is handled explicitly: raised IRQL exclusion, thread priorities, and read-modify-write instructions as one atomic step.
 
 | Path | Contents |
 |---|---|
-| `src/` | Entry point, renderer, ESC and F1 overlays, hand-written overrides |
+| `src/` | Entry point, renderer, menus, netplay and the room's window, hand-written overrides |
+| `lobby/` | The room server, its web page, its tests, and the Linux and Docker packaging |
 | `patches/` | Changes to the xboxrecomp toolkit, applied in order |
 | `config/` | Extra function entry points for the recompiler |
 | `installer/` | Setup scripts, disc importer, texture downloader, settings program |
@@ -209,7 +226,9 @@ curl.exe -fsS -X POST https://tanookistudios.com/api/decomp-ping -d "repo=https:
 
 ## Known issues
 
-- **Not fully tested:** a full Arcade run, two-player Versus, saves across sessions, memory units, and AMD or Intel GPUs on the current build.
+- **Not fully tested:** a full Arcade run, two players on one PC, saves across sessions, memory units, and Intel GPUs on the current build.
+- **Online play is new,** and has been tested between a few PCs so far. Please report a match that goes wrong (see Reporting a problem).
+- **Watching on a slow PC:** if the PC is badly overloaded, a spectator's game can close as the next match loads. Join the room again.
 - **Slow PCs:** an i7-2860QM with a GTX 560M runs fights at about 58 FPS at Original. Higher render scales may drop below 60, and the game then runs slower, because its speed is tied to its frame rate.
 - **Renderer gaps:** no register combiners, and texture stages 1-3 are missing.
 - **Crashes:** rare crashes and freezes stopped reproducing in repeated scripted runs after the threading fixes, but their exact cause was not proven.

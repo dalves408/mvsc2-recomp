@@ -202,7 +202,7 @@ def main():
         check(any('(watching) differs' in l and 'at frame 180 ' in l for l in said), 'a spectator differs from frame 180')
         check(any('crash: at x+0x1' in l for l in said) and not any('fake line' in l for l in out), 'a crash is one line, and only one')
         c.send('Q')
-        x = kv(a.wait('X') or b'')
+        x = kv(a.wait('X', lambda p: kv(p).get('match') == str(m2)) or b'')
         check(x.get('result') == 'forfeit' and x.get('winner') == '1', 'leaving mid-match loses it')
         c.close()
 
@@ -212,13 +212,13 @@ def main():
         ga = kv(a.wait('G') or b'')
         m3 = int(ga.get('match', 0))
         a.send('M', 'match=%d\nwinner=1' % m3); b.send('M', 'match=%d\nwinner=2' % m3)
-        x = kv(a.wait('X') or b'')
+        x = kv(a.wait('X', lambda p: kv(p).get('match') == str(m3)) or b'')
         check(x.get('result') == 'void-disagree', 'disagreeing results void the match')
         a.drain(); b.drain()
 
         print('win-streak cap')
         cmd('set streak_cap 1')
-        a.send('R'); b.send('R')
+        a.send('R'); time.sleep(0.15); b.send('R')
         ga = kv(a.wait('G', timeout=10) or b'')
         m4 = int(ga.get('match', 0))
         a.send('M', 'match=%d\nwinner=1' % m4); b.send('M', 'match=%d\nwinner=1' % m4)
@@ -249,7 +249,7 @@ def main():
         cmd('unmute 1')
 
         print('the line, moderation')
-        a.send('R'); b.send('R')                # a and b play
+        a.send('R'); time.sleep(0.15); b.send('R')                # a and b play
         a.wait('G'); b.wait('G')
         f1, f2 = Client('Fay'), Client('Gus')
         f1.wait('W'); f2.wait('W')
@@ -289,7 +289,7 @@ def main():
         cmd('void')
         a.drain(); b.drain()
         cmd('pause')
-        a.send('R'); b.send('R')
+        a.send('R'); time.sleep(0.15); b.send('R')
         check(a.wait('G', timeout=1.5) is None, 'a paused line starts no match')
         cmd('resume')
         check(a.wait('G') is not None, 'resuming starts the next match')
@@ -318,7 +318,7 @@ def main():
         bogus.send('Q'); bogus.close()
         ivy = Client('Ivy')
         wi = kv(ivy.wait('W') or b'')
-        a2.send('R'); b2.send('R')
+        a2.send('R'); time.sleep(0.15); b2.send('R')
         g = kv(a2.wait('G') or b'')
         b2.wait('G')
         mi = int(g.get('match', 0))
