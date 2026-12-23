@@ -40,6 +40,8 @@
  *   'S' status     match=<id>, state=running (the player's game is in the match), ping=<ms to the other player>
  *   'M' result     match=<id>, winner=1|2, then the match's stats as key=value lines
  *   'I' inputs     (the host only) u32 match, u32 first frame, u16 frame count, u16 bytes a frame, the frames
+ *   'h' state      (every game of a match, once a second) u32 match, u32 frame, u64 hash of its state before that frame
+ *   'B' problem    one line about a crash or a freeze of this player's game, for the log
  * Server to client:
  *   'W' welcome    proto, you=<your number>, room, max, build     'E' refused: the reason (then closed)
  *   'T' buttons    buttons=, buttons_t=: the server has a newer Button Config for this name (set on another PC); it is
@@ -543,6 +545,9 @@ typedef struct {
     uint64_t chat_last_t;
     int strikes;                       /* lines refused since strike_t (chat_strikes within a minute: a mute) */
     uint64_t strike_t, mute_until;     /* mute_until: muted for spamming until then (the operator's mute is muted) */
+    uint32_t h_match;                  /* its game's state against player 1's (on_hash): the match, */
+    int h_bad, h_said;                 /* differs now; lines said about it */
+    int problems;                      /* lines it sent about crashes (on_problem) */
     int closing;             /* send what is queued, then close */
     char token[33];          /* lets its game come back after a restart (the hello's resume=) */
     int away;                /* its connection dropped: kept for RESUME_MS (no socket) */
@@ -1687,10 +1692,67 @@ static void ping_note(Client *c, int ms)
     }
 }
 
+/* The games of a match against each other: each sends a hash of its state once a second, and everyone's must be player
+ * 1's. What differs is said in the log, with the frame it began at (within a second), and when it is the same again.
+ * The match on and the one before it are kept: spectators are some seconds behind. */
+#define HASH_KEEP 1024                                   /* a frame in 60: 17 minutes */
+typedef struct { uint32_t id; int host, guest; char hname[NAME_LEN + 1]; int relayed; uint32_t f[2][HASH_KEEP]; uint64_t h[2][HASH_KEEP]; } HashLog;
+static HashLog g_hl[2];
+static void hash_compare(const HashLog *l, Client *c, uint32_t f, int same)
+{
+    if (c->h_match != l->id) { c->h_match = l->id; c->h_bad = 0; c->h_said = 0; }
+    if (same == !c->h_bad) return;
+    c->h_bad = !same;
+    if (c->h_said++ >= 6) return;
+    if (!same)
+        logf_("match %u: OUT OF SYNC: %s's game (%s) differs from %s's at frame %u (%s, build %s)", l->id, c->name,
+              c->num == l->guest ? "player 2" : "watching", l->hname, f, l->relayed ? "relayed" : "direct", g_room_build);
+    else logf_("match %u: %s's game is the same as %s's again at frame %u", l->id, c->name, l->hname, f);
+}
+static void on_hash(Client *c, const uint8_t *d, size_t n)
+{
+    uint32_t id, f, k;
+    uint64_t h;
+    HashLog *l;
+    int side = -1;
+    if (n != 16) return;
+    id = rd32(d); f = rd32(d + 4);
+    h = rd32(d + 8) | (uint64_t)rd32(d + 12) << 32;
+    if (!id || !f || f % 60) return;
+    if (g_m.state != MS_NONE && id == g_m.id) side = c->num == g_m.num[0] ? 0 : c->num == g_m.num[1] ? 1 : -1;
+    l = g_hl[0].id == id ? &g_hl[0] : g_hl[1].id == id ? &g_hl[1] : NULL;
+    if (!l) {
+        if (side < 0) return;
+        l = g_hl[0].id < g_hl[1].id ? &g_hl[0] : &g_hl[1];
+        memset(l, 0, sizeof *l);
+        l->id = id; l->host = g_m.num[0]; l->guest = g_m.num[1];
+        snprintf(l->hname, sizeof l->hname, "%s", g_m.name[0]);
+    }
+    if (id == g_m.id && (g_m.relayed[0] || g_m.relayed[1])) l->relayed = 1;
+    k = f / 60 % HASH_KEEP;
+    if (side >= 0) {
+        l->f[side][k] = f; l->h[side][k] = h;
+        if (l->f[!side][k] == f) {                       /* the two players: either may be first */
+            Client *p2 = side ? c : by_num(g_m.num[1]);
+            if (p2) hash_compare(l, p2, f, l->h[0][k] == l->h[1][k]);
+        }
+    } else if (c->num != l->host && l->f[0][k] == f) hash_compare(l, c, f, l->h[0][k] == h);
+}
+
+/* A line about a crash or a freeze, from the player's game: into the log as it is, without control characters. */
+static void on_problem(Client *c, char *text)
+{
+    if (c->problems++ >= 20) return;
+    text[strcspn(text, "\r\n")] = 0;
+    clean_text(text, 400);
+    if (text[0]) logf_("PROBLEM on %s's PC: %s", c->name, text);
+}
+
 static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
 {
     char *text;
     if (type == 'I') { if (c->num) on_inputs(c, d, n); return; }
+    if (type == 'h') { if (c->num) on_hash(c, d, n); return; }
     if (type == 'P') {
         if (n == 8 && c->ping_wait && !memcmp(d, c->ping_tok, 8)) {
             c->ping_ms = (int)(now_ms() - c->t_ping); c->ping_wait = 0;
@@ -1715,6 +1777,7 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     else if (type == 'S') on_status(c, text);
     else if (type == 'T') { if (c->num) on_buttons(c, text); }
     else if (type == 'M') on_result(c, text);
+    else if (type == 'B') on_problem(c, text);
     free(text);
 }
 

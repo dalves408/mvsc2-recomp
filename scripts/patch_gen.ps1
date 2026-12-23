@@ -150,6 +150,12 @@ Edit-Sub 'sub_001FEBE0' 'mvc2_net_read_poll' {
   param($c)
   return (Sub1 $c '(void sub_001FEBE0\(void\)\r?\n\{\r?\n(?:[^\r\n]*\r?\n){3,6}?    \(void\)_fa; \(void\)_fb; \(void\)_fas; \(void\)_fbs;\r?\n)' ('$1    { extern void mvc2_net_read_poll(uint32_t); mvc2_net_read_poll(MEM32(esp + 4)); }' + "`n") 'read poll')
 }
+# Where rumble goes out (src/mvc2_vibrate.c, mvc2_vibrate_out): sub_001F61A0(pad, big motor, small motor). In an online
+# match only this PC's player's, to its own pad, and only with its own setting on.
+Edit-Sub 'sub_001F61A0' 'mvc2_vibrate_out' {
+  param($c)
+  return (Sub1 $c '(loc_001F61A0: ;\r?\n)' ('$1    { extern int mvc2_vibrate_out(uint32_t); int p_ = mvc2_vibrate_out(MEM32(esp + 4)); if (p_ < 0) { esp += 4; return; } MEM32(esp + 4) = (uint32_t)p_; } /* mvc2: online, to its own pad */' + "`n") 'rumble out')
+}
 # The sound loader's wait for the music (src/mvc2_netplay.c, mvc2_net_music_ready): a sound bank is not read while the
 # music is being prepared (sub_001E7540), which takes as many frames as the PC needs. In a netplay session it is not waited
 # for, so the load, and what the menus do after it, falls on the same frame on every PC.
@@ -186,6 +192,15 @@ Edit-Sub 'sub_001DDF60' 'mvc2: two items in netplay' {
 Edit-Sub 'sub_00170B10' 'mvc2_net_mode_normal' {
   param($c)
   return (Sub1 $c '(loc_00170B91: ;\r?\n)' ('$1    { extern int mvc2_net_mode_normal(uint32_t); if (mvc2_net_mode_normal(eax)) goto loc_00170BBD; } /* mvc2: always Normal in netplay */' + "`n") 'mode select')
+}
+# The same character twice on a team (src/mvc2_netplay.c, mvc2_net_no_repeats): the select screens allow it (0x5C9DCD = 1)
+# once every character is unlocked, which a room's games are. In a netplay session it stays off: a picked character leaves
+# that player's list, and the cursor passes over it.
+foreach ($f in 'sub_0016E2B0', 'sub_0016FD40') {
+Edit-Sub $f 'mvc2_net_no_repeats' {
+  param($c)
+  return (Sub1 $c '    MEM8\(0x5C9DCD\) = 1;\r?\n' ('    { extern int mvc2_net_no_repeats(void); MEM8(0x5C9DCD) = mvc2_net_no_repeats() ? 0 : 1; } /* mvc2: no repeats in netplay */' + "`n") 'no repeats')
+}
 }
 # The save screens' timer (sub_001E72A0, through sub_001EC470: GetTickCount, used for nothing else): the boot's "checking
 # the save" message stays up 3.2 s by the clock. In a netplay session it counts frames, so it ends on the same frame on

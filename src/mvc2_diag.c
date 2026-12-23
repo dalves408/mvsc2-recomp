@@ -2,7 +2,7 @@
  *
  *   log file      the player build copies everything it prints to data\logs\mvc2-<date>-<time>.log beside the game
  *                 and passes it on to the original stdout/stderr, which RecompLauncher captures for its crash report.
- *                 The last three runs are kept, a log stops taking routine lines at 20 MB, the long per-texture and
+ *                 The last 20 runs are kept (60 MB at most), a log stops taking routine lines at 20 MB, the long per-texture and
  *                 per-method tables are left out, and the Windows user name is replaced by %USERPROFILE%/%USERNAME%.
  *   [BUILD]       one line at start: version, symbol-file id, Windows, CPU, GPU, memory.
  *   [PERF]        every 10 s: frame rate, the game's and the whole PC's CPU load, the load on the game's core and the
@@ -39,7 +39,8 @@ extern void mvc2_overlay_video_line(char *out, size_t n);
 extern void mvc2_overlay_log_video(const char *why);
 extern ptrdiff_t g_xbox_mem_offset;
 
-#define LOG_KEEP 3                  /* runs kept, this one included */
+#define LOG_KEEP 20                 /* runs kept, this one included: in a room every match is a run of its own */
+#define LOG_ALL  (60u << 20)        /* and together at most this much, besides this one */
 #define LOG_CAP  (20u << 20)        /* after this, only reports and errors */
 #define MAX_FRAMES 24
 
@@ -246,7 +247,8 @@ static int by_name(const void *a, const void *b) { return strcmp((const char *)a
 
 static void prune_logs(const char *dir)
 {
-    static char names[64][MAX_PATH];
+    static char names[256][MAX_PATH];
+    uint64_t all = 0;
     char pat[MAX_PATH], path[MAX_PATH];
     WIN32_FIND_DATAA fd;
     HANDLE h;
@@ -257,12 +259,19 @@ static void prune_logs(const char *dir)
     if (h == INVALID_HANDLE_VALUE)
         return;
     do {
-        if (n < 64) snprintf(names[n++], MAX_PATH, "%s", fd.cFileName);
+        if (n < 256) snprintf(names[n++], MAX_PATH, "%s", fd.cFileName);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     qsort(names, n, MAX_PATH, by_name);             /* the names are dates, so this is oldest first */
-    for (i = 0; i < n - (LOG_KEEP - 1); i++) {
+    for (i = n - 1; i >= 0; i--) {                  /* from the newest: what is past the number or the size goes */
+        WIN32_FILE_ATTRIBUTE_DATA fa;
         snprintf(path, sizeof path, "%s\\%s", dir, names[i]);
+        if (GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) all += fa.nFileSizeLow;
+        if (n - i <= LOG_KEEP - 1 && all <= LOG_ALL) continue;
+        /* Not one still being written: the room's own log is older than its matches' games'. */
+        h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        CloseHandle(h);
         DeleteFileA(path);
     }
 }
@@ -286,8 +295,16 @@ void mvc2_diag_log_start(const char *data_dir)
     GetLocalTime(&st);
     snprintf(path, sizeof path, "%s\\mvc2-%04d%02d%02d-%02d%02d%02d.log", dir, st.wYear, st.wMonth, st.wDay, st.wHour,
              st.wMinute, st.wSecond);
-    s_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL, NULL);
+    {   /* the room's window and its game can start in the same second */
+        int k;
+        for (k = 2; ; k++) {
+            s_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_NEW,
+                                 FILE_ATTRIBUTE_NORMAL, NULL);
+            if (s_file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS || k > 9) break;
+            snprintf(path, sizeof path, "%s\\mvc2-%04d%02d%02d-%02d%02d%02d-%d.log", dir, st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond, k);
+        }
+    }
 
     /* stdout and stderr both into one pipe; the tee thread writes each line to the file and to the old stderr (or the
      * old stdout, when only that was connected). */
@@ -402,6 +419,33 @@ static void video_line(const char *why)
     GetLocalTime(&st);
     mvc2_overlay_video_line(line, sizeof line);
     putf("[VIDEO] %02d:%02d:%02d %s: %s\n", st.wHour, st.wMinute, st.wSecond, why, line);
+}
+
+/* ---- for the room's server ------------------------------------------------------------------------------------------
+ * A crash or a freeze in one line, added to <data>\\problem.txt: the room's window sends it to the server's log, at once
+ * when it is up, else when this player next joins one (mvc2_room.c, problem_send). What, where in the program, which
+ * match and frame; nothing about the PC or the player. Safe in a crash: no C runtime files. */
+static void problem_note(const char *what)
+{
+    extern const char *mvc2_data_dir(void);
+    extern uint32_t mvc2_room_build(void), mvc2_room_match_now(void), mvc2_net_frame_now(void);
+    char path[MAX_PATH], line[400];
+    uint32_t m = mvc2_room_match_now();
+    LARGE_INTEGER sz;
+    SYSTEMTIME st;
+    DWORD w;
+    HANDLE h;
+    int n;
+    GetSystemTime(&st);
+    n = snprintf(line, sizeof line, "%04d-%02d-%02d %02d:%02d UTC, build %08x, ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                 mvc2_room_build());
+    if (m) n += snprintf(line + n, sizeof line - n, "match %u, frame %u: ", m, mvc2_net_frame_now());
+    snprintf(line + n, sizeof line - n, "%.250s\r\n", what);
+    snprintf(path, sizeof path, "%s\\problem.txt", mvc2_data_dir());
+    h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart < 2000) WriteFile(h, line, (DWORD)strlen(line), &w, NULL);
+    CloseHandle(h);
 }
 
 /* ---- [FREEZE] ------------------------------------------------------------------------------------------------------ */
@@ -645,9 +689,16 @@ static void power_line(void)
          ps.ACLineStatus == 1 ? "plugged in" : ps.ACLineStatus == 0 ? "on battery" : "power source unknown");
 }
 
+static void freeze_what(char *out, size_t n, unsigned still, uint32_t quiet)
+{
+    if (quiet >= 5) snprintf(out, n, "freeze: no new frame for %u s, the other player's game silent for %u s", still, quiet);
+    else snprintf(out, n, "freeze: no new frame for %u s", still);
+}
+
 static DWORD WINAPI watch_thread(LPVOID p)
 {
-    uint32_t last = mvc2_gpu_flips(), perf_frames = last;
+    extern uint32_t mvc2_net_frame_seen(void);
+    uint32_t last = mvc2_gpu_flips(), perf_frames = last, ran = mvc2_net_frame_seen();
     unsigned still = 0, reports = 0, total = 0, perf_tick = 0;
     ULONGLONG perf_t = GetTickCount64();
     int video_logged = 0;
@@ -666,7 +717,9 @@ static DWORD WINAPI watch_thread(LPVOID p)
             mvc2_overlay_log_video("start");
             video_logged = 1;
         }
-        if (now != last || now == 0 || mvc2_overlay_active()) {
+        /* A match's walk through the menus, and a spectator catching up, run frames without drawing them. */
+        if (now != last || now == 0 || mvc2_overlay_active() || mvc2_net_frame_seen() != ran) {
+            ran = mvc2_net_frame_seen();
             if (reports && now != last)
                 putf("[FREEZE] frames are moving again after %u s\n", still);
             last = now; still = 0; reports = 0;
@@ -677,6 +730,13 @@ static DWORD WINAPI watch_thread(LPVOID p)
             if (still % s_freeze_secs == 0) freeze_report(still, now, 1);
         } else if ((still == s_freeze_secs || still == s_freeze_secs + 20) && total < 6) {
             freeze_report(still, now, 0);
+            if (!reports) {
+                extern uint32_t mvc2_net_silent_ms(void);
+                char what[120];
+                uint32_t q = mvc2_net_silent_ms() / 1000u;
+                freeze_what(what, sizeof what, still, q);
+                problem_note(what);
+            }
             reports++; total++;
         }
     }
@@ -704,6 +764,11 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
         return EXCEPTION_CONTINUE_SEARCH;
     mvc2_diag_where(ep->ExceptionRecord->ExceptionAddress, where, sizeof where);
     putf("[CRASH] unhandled exception 0x%08lX at %s\n", (unsigned long)ep->ExceptionRecord->ExceptionCode, where);
+    {
+        char what[260];
+        snprintf(what, sizeof what, "crash: exception 0x%08lX at %s", (unsigned long)ep->ExceptionRecord->ExceptionCode, where);
+        problem_note(what);
+    }
     ctx = *ep->ContextRecord;
     n = unwind(&ctx, pcs, MAX_FRAMES);
     put_stack("[CRASH]", GetCurrentThreadId(), pcs, n);

@@ -862,7 +862,7 @@ static int pick_step(int sd, uint32_t *in)
     if (s_on) assist_learn(sd);
     if (!s_on || game_mode() != 0) { s_pk_side = -1; return 0; }
     picks = GP(SEL_PICKS + (uint32_t)sd)[0];
-    if (!member(sd, 0)[1] && !picks) return 0;                         /* not on the select screen */
+    if (!member(sd, 0)[1] && !member(sd, 2)[1] && !picks) return 0;    /* not on the select screen (00 alone is Ryu) */
     if (s_pk_side != sd) {                                             /* a new select screen */
         const char *who = getenv("MVC2_LOBBY_NAME");
         uint32_t h = 2166136261u;
@@ -925,6 +925,7 @@ static int pick_step(int sd, uint32_t *in)
         for (i = 0; i < 3; i++) theirs += GP(SEL_PICKS + (uint32_t)(1 - sd))[0] >> i & 1;
         if (theirs <= m && s_pk_frame < 150u * (uint32_t)(m + 1)) return 1;   /* give them a moment to show their pick */
         s_pk_want[m] = pick_choose(sd, m);
+        if (getenv("MVC2_BOT_SAME")) s_pk_want[m] = (int)strtol(getenv("MVC2_BOT_SAME"), NULL, 16);   /* tests: this one, three times */
         s_pk_tries = 0;
         if (s_pk_want[m] < 0) s_pk_want[m] = member(sd, m)[1];
     }

@@ -706,6 +706,18 @@ static void match_frame(void)
     }
 }
 
+/* The state before a frame, as a number, once a second from every game of a match, the spectators' too: the server
+ * compares them and its log says whose differs, and from which frame. */
+void mvc2_room_hash(uint32_t f, uint64_t h)
+{
+    uint32_t id = s_match_arg ? s_match_arg : s_watch_arg;
+    uint8_t b[16];
+    if (!s_on || !id) return;
+    memcpy(b, &id, 4); memcpy(b + 4, &f, 4); memcpy(b + 8, &h, 8);
+    send_msg('h', b, sizeof b);
+}
+uint32_t mvc2_room_match_now(void) { return s_match_arg ? s_match_arg : s_watch_arg; }
+
 /* This PC's speed in the match (mvc2_overlay.c, mvc2_auto_frame): the room shows a sign beside a slow player's name. */
 void mvc2_room_perf(int slow)
 {
@@ -1918,13 +1930,35 @@ static void banner_tick(void)
     if (!IsWindowVisible(s_ban)) ShowWindow(s_ban, SW_SHOWNOACTIVATE);
 }
 
+/* Crashes and freezes, for the server's log ('B'): the lines a game left in problem.txt (mvc2_diag.c), now or before
+ * this room. ended: the game's exit code when it went by itself without one. */
+static void problem_send(DWORD ended)
+{
+    extern const char *mvc2_data_dir(void);
+    char path[MAX_PATH], b[2600], *q, *e;
+    size_t n = 0;
+    FILE *f;
+    if (!s_connected || s_view.you <= 0) return;
+    snprintf(path, sizeof path, "%s\\problem.txt", mvc2_data_dir());
+    if ((f = fopen(path, "rb")) != NULL) { n = fread(b, 1, sizeof b - 1, f); fclose(f); DeleteFileA(path); }
+    b[n] = 0;
+    if (!n && ended) snprintf(b, sizeof b, "the game ended by itself, code 0x%08lX\n", ended);
+    for (q = b; *q; q = e) {
+        e = q + strcspn(q, "\r\n");
+        if (*e) *e++ = 0;
+        if (*q) { send_text('B', q); logf_("told the server: %s", q); }
+    }
+}
+
 static void lobby_tick(void)
 {
     extern int mvc2_panel_pad(uint32_t b, int playing);
     extern int mvc2_panel_typing(void);
     char idle[700];
     int t;
+    static DWORD looked;
     lobby_drain();
+    if (GetTickCount() - looked > 2000) { looked = GetTickCount(); problem_send(0); }
     if (s_ready && s_cover && !deciding(&s_view)) s_cover = 0;    /* the game comes up, but not over the winner's choice */
     {   /* The winner's screen gives way to the board, with its stats, as soon as it has done its work: the winner has
          * answered, or their time is up; the others go with them, once they have seen it WIN_LEAST. */
@@ -1958,7 +1992,7 @@ static void lobby_tick(void)
         if (s_fallback[0]) { char f[700]; snprintf(f, sizeof f, "%s", s_fallback); start_game(f); }
         else if (s_next_set) { idle_extra(idle, sizeof idle); start_game(idle); }   /* its watchdog: a frozen game */
         else if (code == 0) { logf_("the game was closed: leaving the room"); lobby_close(); return; }
-        else { logf_("the game ended (code 0x%08lX): starting it again", code); idle_extra(idle, sizeof idle); start_game(idle); }
+        else { logf_("the game ended (code 0x%08lX): starting it again", code); problem_send(code); idle_extra(idle, sizeof idle); start_game(idle); }
     }
     if (s_game && s_fallback[0] && !s_next_set && GetTickCount() - s_fallback_t > 25000) {
         logf_("the game did not end for the next match: ending it");
@@ -2722,6 +2756,7 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 /* The lobby process's life (main.c, instead of the game): the window, the panel, and a game in it at all times. */
 int mvc2_room_lobby_main(void)
 {
+    extern void mvc2_diag_install_crash_filter(void), mvc2_diag_build_line(void);
     extern void mvc2_panel_init(void);
     WNDCLASSA wc;
     RECT r, work;
@@ -2732,6 +2767,8 @@ int mvc2_room_lobby_main(void)
     int scale = e ? atoi(e) : 2, h, pw;
     char idle[700];
     if (scale < 1 || scale > 8) scale = 2;
+    mvc2_diag_install_crash_filter();                        /* this process never gets to main's */
+    mvc2_diag_build_line();
     s_job = CreateJobObjectA(NULL, NULL);                    /* the game ends with this process, whatever ends it */
     memset(&lim, 0, sizeof lim);
     lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

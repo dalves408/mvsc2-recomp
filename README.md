@@ -93,12 +93,14 @@ Songs can be any sample rate, mono or stereo. At start the game converts them to
 
 ## Reporting a problem
 
-Each run writes a log to `data\logs` in the game's folder (the last three runs are kept). If the game freezes for 10 seconds or crashes, the log also records where each part of the game was at that moment, which is usually enough to find the cause. Logging runs in the background and doesn't affect the game's speed. Your Windows user name is blanked out in the log.
+Each run writes a log to `data\logs` in the game's folder (the last 20 runs are kept, 60 MB at most; online, every match is a run of its own). If the game freezes for 10 seconds or crashes, the log also records where each part of the game was at that moment, which is usually enough to find the cause. Logging runs in the background and doesn't affect the game's speed. Your Windows user name is blanked out in the log.
 
 - **RecompLauncher:** its report button sends the newest log for you.
 - **Otherwise:** click **Report a problem** in the settings program (`config.exe`). It opens the logs folder with the newest log selected, and a new [GitHub issue](https://github.com/dalves408/mvsc2-recomp/issues) already filled in with the game version and your PC details. Say what happened, drag the log onto the page and submit it. GitHub needs a free account.
 
-Report right after the problem, before starting the game again three more times, or the log will be gone.
+Report soon after the problem: after about 20 more matches or starts, the log will be gone.
+
+In an online room, the server's log also gets one line when your game crashes, freezes or goes out of sync with the other player's: the time, the match, the game's version and where in the program it happened. The log itself stays on your PC unless you send it.
 
 ## Building
 

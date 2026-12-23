@@ -576,6 +576,11 @@ static void run_one(int fast, uint32_t f)
     s_snd_pass++;
     if (!fast && s_snd[f % RING].frame != f) { s_snd[f % RING].frame = f; s_snd[f % RING].n = 0; }
     pause_close(f);
+    {   /* MVC2_NET_BREAK=<frame> (tests): this game goes out of step there, for the server's check to find */
+        static int at = -1;
+        if (at < 0) { const char *v = getenv("MVC2_NET_BREAK"); at = v ? atoi(v) : 0; }
+        if (at && f == (uint32_t)at && rng_seed()) *rng_seed() ^= 0x5A5Au;
+    }
     g_esp -= 4;
     G32(g_esp) = FRAME_RET;
     sub_0004A9E0();
@@ -708,11 +713,22 @@ void mvc2_net_title(const char *s) { note("%s", s); }
 
 /* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
 int mvc2_net_session(void) { return s_mode == M_NET; }
+/* For the rumble (mvc2_vibrate.c): -1 not an online match, 0 or 1 this PC's player in it, 2 a spectator. For good, once
+ * it was one: the match decided, the game goes on by itself, but is still that match's. */
+int mvc2_net_seat(void)
+{
+    static int seat = -1;
+    if (s_mode == M_NET) seat = s_local_p; else if (s_mode == M_WATCH) seat = 2;
+    return seat;
+}
 int mvc2_net_offline(void) { return s_mode == M_OFF; }
 /* A session still waiting for the other player (the game does not advance meanwhile): 1 hosting, 2 joining, else 0. */
 int mvc2_net_waiting(void) { return s_mode == M_NET && !s_connected ? (s_is_host ? 1 : 2) : 0; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
+uint32_t mvc2_net_frame_seen(void) { return *(volatile uint32_t *)&s_frame; }   /* any thread (the freeze watch) */
+/* For a freeze's report: how long the other player's game has been silent (0: not in a session). */
+uint32_t mvc2_net_silent_ms(void) { return s_mode == M_NET && s_last_rx ? GetTickCount() - s_last_rx : 0; }
 
 /* The game's GetLocalTime (sub_001EC420 calls it in place of sub_0020D465, scripts/patch_gen.ps1): the Clock tower
  * stages set their clock's hands from it. Two PCs' clocks differ by a second or so, and the hands then differed in the
@@ -1336,6 +1352,7 @@ static void hash_note(uint32_t f, uint64_t h)
     memmove(s_hash_val + 1, s_hash_val, sizeof s_hash_val[0] * 7);
     s_hash_frame[0] = f;
     s_hash_val[0] = h;
+    { extern void mvc2_room_hash(uint32_t f, uint64_t h); mvc2_room_hash(f, h); }   /* a room's server compares them all */
     mvc2_net_hash_check(f, h, 0);
 }
 
@@ -1527,6 +1544,13 @@ int mvc2_net_mode_normal(uint32_t sel)
     if (s_mode != M_NET && s_mode != M_WATCH) return 0;
     *(uint16_t *)GP(0x006556EAu + 2u * (GP(sel + 0x540u)[0] & 1u)) = 1;
     return 1;
+}
+
+/* A team of three different characters: the game's own rule, which it drops once everything is unlocked (sub_0016E2B0,
+ * sub_0016FD40, scripts/patch_gen.ps1). Kept in a session, for each player's own team; both may have the same one. */
+int mvc2_net_no_repeats(void)               /* MVC2_NET_REPEATS=1 (tests): repeats allowed */
+{
+    return (s_mode == M_NET || s_mode == M_WATCH) && !getenv("MVC2_NET_REPEATS");
 }
 
 /* The save screens' timer (sub_001EC470, scripts/patch_gen.ps1): in a session the time is the frame's, 60 a second. By
@@ -1918,8 +1942,12 @@ static void watch_frame(void)
     }
     if (!runs) { wait_vblank(); return; }
     for (r = 0; r < runs && s_frame < s_watch_n; r++) {
-        if (s_frame % s_dump_every == 0 && s_frame)                        /* the players log the same at their checks */
-            logf_("watch: state before frame %u %016llX", s_frame, (unsigned long long)(hash_live_np() | 1));
+        if (s_frame && (s_frame % 60 == 0 || s_frame % s_dump_every == 0)) {
+            extern void mvc2_room_hash(uint32_t f, uint64_t h);
+            uint64_t h = hash_live_np() | 1;
+            if (s_frame % 60 == 0) mvc2_room_hash(s_frame, h);             /* the players send the same at their checks */
+            if (s_frame % s_dump_every == 0) logf_("watch: state before frame %u %016llX", s_frame, (unsigned long long)h);
+        }
         s_cur_in[0] = s_watch[(size_t)s_frame * 2];
         s_cur_in[1] = s_watch[(size_t)s_frame * 2 + 1];
         pause_rule(s_frame);
