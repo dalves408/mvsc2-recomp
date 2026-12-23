@@ -689,16 +689,10 @@ static void power_line(void)
          ps.ACLineStatus == 1 ? "plugged in" : ps.ACLineStatus == 0 ? "on battery" : "power source unknown");
 }
 
-static void freeze_what(char *out, size_t n, unsigned still, uint32_t quiet)
-{
-    if (quiet >= 5) snprintf(out, n, "freeze: no new frame for %u s, the other player's game silent for %u s", still, quiet);
-    else snprintf(out, n, "freeze: no new frame for %u s", still);
-}
-
 static DWORD WINAPI watch_thread(LPVOID p)
 {
-    extern uint32_t mvc2_net_frame_seen(void);
-    uint32_t last = mvc2_gpu_flips(), perf_frames = last, ran = mvc2_net_frame_seen();
+    extern uint32_t mvc2_net_frame_seen(void), mvc2_net_turns(void);
+    uint32_t last = mvc2_gpu_flips(), perf_frames = last, ran = mvc2_net_frame_seen(), turns = mvc2_net_turns();
     unsigned still = 0, reports = 0, total = 0, perf_tick = 0;
     ULONGLONG perf_t = GetTickCount64();
     int video_logged = 0;
@@ -717,9 +711,11 @@ static DWORD WINAPI watch_thread(LPVOID p)
             mvc2_overlay_log_video("start");
             video_logged = 1;
         }
-        /* A match's walk through the menus, and a spectator catching up, run frames without drawing them. */
-        if (now != last || now == 0 || mvc2_overlay_active() || mvc2_net_frame_seen() != ran) {
+        /* A match's walk through the menus, and a spectator catching up, run frames without drawing them; a game whose
+         * other player left waits for them for a while: neither is a freeze. */
+        if (now != last || now == 0 || mvc2_overlay_active() || mvc2_net_frame_seen() != ran || mvc2_net_turns() != turns) {
             ran = mvc2_net_frame_seen();
+            turns = mvc2_net_turns();
             if (reports && now != last)
                 putf("[FREEZE] frames are moving again after %u s\n", still);
             last = now; still = 0; reports = 0;
@@ -731,10 +727,8 @@ static DWORD WINAPI watch_thread(LPVOID p)
         } else if ((still == s_freeze_secs || still == s_freeze_secs + 20) && total < 6) {
             freeze_report(still, now, 0);
             if (!reports) {
-                extern uint32_t mvc2_net_silent_ms(void);
                 char what[120];
-                uint32_t q = mvc2_net_silent_ms() / 1000u;
-                freeze_what(what, sizeof what, still, q);
+                snprintf(what, sizeof what, "freeze: no new frame for %u s", still);
                 problem_note(what);
             }
             reports++; total++;

@@ -727,8 +727,10 @@ int mvc2_net_waiting(void) { return s_mode == M_NET && !s_connected ? (s_is_host
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
 uint32_t mvc2_net_frame_seen(void) { return *(volatile uint32_t *)&s_frame; }   /* any thread (the freeze watch) */
-/* For a freeze's report: how long the other player's game has been silent (0: not in a session). */
-uint32_t mvc2_net_silent_ms(void) { return s_mode == M_NET && s_last_rx ? GetTickCount() - s_last_rx : 0; }
+/* For the freeze watch: counts while a session's main loop turns, whether a frame runs or it waits for the other player
+ * (who may have left) or for the host's inputs. A game that is really frozen does not get here. */
+static volatile uint32_t s_turns;
+uint32_t mvc2_net_turns(void) { return s_turns; }
 
 /* The game's GetLocalTime (sub_001EC420 calls it in place of sub_0020D465, scripts/patch_gen.ps1): the Clock tower
  * stages set their clock's hands from it. Two PCs' clocks differ by a second or so, and the hands then differed in the
@@ -1992,6 +1994,7 @@ void mvc2_net_run_frame(void)
         mvc2_music_frame();                                 /* the effects level; the music's voice (mvc2_music.c) */
     }
     pause_log();
+    if (s_mode == M_NET || s_mode == M_WATCH) s_turns++;
     switch (s_mode) {
     case M_OFF:
         run_one(0, s_frame);

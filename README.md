@@ -4,7 +4,7 @@ A static recompilation of **Marvel vs. Capcom 2 (Original Xbox, NTSC-U)** to a n
 
 The game's Xbox executable is disassembled and translated to C, then built with MSVC against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads. It is not an emulator: the game's code runs directly on your CPU.
 
-> **Status: version 1.0.0.** The game plays from the title screen through the menus and character select into fights. A full Arcade run, two-player play and saves across sessions have not been fully tested.
+> **Status: version 1.1.0.** The game plays from the title screen through the menus and character select into fights. A full Arcade run, two-player play and saves across sessions have not been fully tested.
 
 **This repo has no game data.** It holds only the project's own source code and what is needed to build it. It does not contain the disc image, the game's files, `default.xbe`, the C code generated from the game, or a built game. You need your own copy of the game, serial CC-007.
 
@@ -14,6 +14,7 @@ The game's Xbox executable is disassembled and translated to C, then built with 
 - An upscaler (Lanczos resampling and contrast-adaptive sharpening) for when the picture is shown larger than it is drawn.
 - Sprite filters for the characters: xBR, OmniScale or ScaleFX, with optional smoothing and sharpening. Stages are left alone.
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
+- Online play with rollback netcode: rooms with a line, spectators and chat, a public room, your own room server, or a direct match with a friend (see Playing online).
 - Custom music: your own `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks (see Custom music).
 - Borderless fullscreen, windowed, and a choice of 4:3 or stretched picture.
 - Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
@@ -75,13 +76,51 @@ The PlayStation touchpad, the Guide or PS button and other extra buttons do noth
 | Esc | "Do you want to quit?" |
 | F11 or Alt+Enter | Switch fullscreen; the choice is remembered |
 
-The game pauses while a menu is open. In a menu, Up/Down chooses, Left/Right changes, Enter or A confirms, and Esc or B closes. Render scale and hi-res textures apply when the menu closes.
+The game pauses while a menu is open, except in an online match. In a menu, Up/Down chooses, Left/Right changes, Enter or A confirms, and Esc or B closes. Render scale and hi-res textures apply when the menu closes.
 
 Settings are saved in `data\settings.ini` in the game's folder: the video options and the hi-res texture switch in `[display]`, your keys in `[keys]`, Unlock everything in `[game]`. Saves are in `SaveData` beside it. `RECOMPLAUNCHER_MODE=bigpicture` starts fullscreen without changing the saved setting; `desktop` uses the saved setting.
 
+## Playing online
+
+Everyone in a room, and both players of a direct match, need the same version of the game. Your own save is never used or changed online: every match starts with everything unlocked.
+
+### Rooms
+
+Press F1 and open the **ONLINE** tab. Set **Your name**, choose a room under **Servers found**, or type its address in **Server address**, then choose **Join the server**. The public room is in the list. **Search for servers** also finds rooms on your own network and on a VPN you share with friends, such as Tailscale, ZeroTier, Hamachi or Radmin.
+
+A room plays one match at a time. The winner stays on and the next person in line takes the other side; everyone else watches. Until a match starts, you can play the game by yourself in the same window.
+
+| To | Controller | Keyboard |
+|---|---|---|
+| Get in line | Y (hold Back and press Y while you are playing by yourself) | Click **Ready** in the panel |
+| Leave the line | X (hold Back and press X while you are playing by yourself) | Click it again |
+| Chat | Tap Back, then point at letters with the stick | T |
+| Hide the panel | | F2 |
+
+- **After a win** you have 10 seconds to stay for the next match (Y) or leave the queue (X). If you choose nothing, you stay.
+- **Chat on your phone:** choose it in the panel and scan the code. The phone has to be on the same Wi-Fi as your PC.
+- **Matches** run at Turbo speed, and a team is three different characters. Both players may pick the same one.
+- **Pausing:** the player who pauses can change their buttons. Play goes on after a 3-second count, or by itself when the room's time limit is up (30 seconds, unless the room changed it).
+- **Leaving** a match before the fight, or in its first 30 seconds, counts for nobody. Leaving later is a loss.
+- **Vibration** follows your own setting, whatever the pause menu's Button Config shows.
+- **A steady 60 FPS** matters more online, because a slow PC slows both players down. If yours can't keep up, **Online 60 FPS** (VIDEO tab) lowers the picture settings during online matches only. A sign beside a player's name shows a slow PC or a weak connection.
+
+### Direct match
+
+For two players without a room: in the **DIRECT** tab, one hosts and the other joins with the host's address. The host has to let UDP port 7000 through their router and Windows Firewall, unless you are on the same network or VPN.
+
+### Hosting a room
+
+Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** from the Start menu (`mvc2_server.exe`): it runs in the notification area, and its menu opens the web page with the room's settings, players and chat tools. For players outside your network, forward port **7400, TCP and UDP**, to that PC. Never forward 7401, the web page's port. The releases also have the server for Linux as an AppImage (x86-64, and ARM for a Raspberry Pi), and as a Docker image, `ghcr.io/dalves408/mvc2-lobby`.
+
+### What others can see
+
+- When it can, a match connects the two players' PCs directly, so **your opponent's PC learns your IP address**. If a direct connection isn't possible, the room's server passes the match along instead. Spectators only ever connect to the server.
+- A room's server logs who joins, their IP addresses, the results, the chat, and one line when a game crashes, freezes or goes out of sync (see Reporting a problem).
+
 ## Unlock everything
 
-Normally 24 characters are playable at first, and the other 32, the extra colors, the stages and the gallery artworks are bought with points in the Secret Factor shop. **Unlock everything** makes all of them available at once, including the three-of-the-same-character teams that open up once every character and color is unlocked. Switch it on in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings. It takes effect the next time the game starts; the F1 menu says when a restart is needed.
+Normally 24 characters are playable at first, and the other 32, the extra colors, the stages and the gallery artworks are bought with points in the Secret Factor shop. **Unlock everything** makes all of them available at once, including the three-of-the-same-character teams that open up once every character and color is unlocked (not in online matches, where a team is three different characters). Switch it on in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings. It takes effect the next time the game starts; the F1 menu says when a restart is needed.
 
 Your save isn't changed. The game still records only what you've bought yourself, and switching the option off brings back exactly your own unlocks and points.
 
