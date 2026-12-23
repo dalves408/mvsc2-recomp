@@ -1,14 +1,121 @@
-# mvsc2-recomp
+<div align="center">
 
-A static recompilation of **Marvel vs. Capcom 2 (Original Xbox, NTSC-U)** to a native Windows x64 program.
+<img src="resources/readme/banner.jpg" alt="MvC2 Recomp: Marvel vs. Capcom 2, native on Windows, with rollback online" width="100%">
 
-The game's Xbox executable is disassembled and translated to C, then built with MSVC against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads. It is not an emulator: the game's code runs directly on your CPU.
+**Marvel vs. Capcom 2 (Original Xbox, NTSC-U), recompiled to a native Windows x64 program.** Not an emulator: the game's own code runs directly on your CPU.
 
-> **Status: version 1.1.0**, which adds online play. The game plays from the title screen through the menus and character select into fights, alone or online. A full Arcade run and saves across sessions have not been fully tested.
+[![Release](https://img.shields.io/github/v/release/dalves408/mvsc2-recomp?label=Download&color=E21C24&logo=github)](https://github.com/dalves408/mvsc2-recomp/releases/latest) [![Downloads](https://img.shields.io/github/downloads/dalves408/mvsc2-recomp/total?color=2747C7)](https://github.com/dalves408/mvsc2-recomp/releases) [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU) [![License: MIT](https://img.shields.io/badge/License-MIT-FFD91A)](LICENSE)
 
-**This repo has no game data.** It holds only the project's own source code and what is needed to build it. It does not contain the disc image, the game's files, `default.xbe`, the C code generated from the game, or a built game. You need your own copy of the game, serial CC-007.
+**[Get started](#get-started)** · **[Play online](#playing-online)** · **[Features](#features)** · **[Controls](#controls)** · **[Report a problem](#reporting-a-problem)** · **[Build it](#building)**
+
+</div>
+
+> [!TIP]
+> **The public server is live.** Update to 1.1.0, press **F1**, open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+
+<table>
+<tr>
+<td width="50%"><img src="resources/readme/fight-ryu-wolverine.jpg" alt="Ryu fires a Hadoken at Wolverine on the carnival stage" width="100%"></td>
+<td width="50%"><img src="resources/readme/fight-spiderman-venom.jpg" alt="Venom bites Spider-Man on the airship stage" width="100%"></td>
+</tr>
+</table>
+
+<div align="center"><sub>Version 1.1.0 with High render scale, the ScaleFX sprite filter and the optional hi-res stages.</sub></div>
+
+> [!IMPORTANT]
+> **This repo has no game data.** You need your own copy of the game, serial CC-007. The repo does not contain the disc image, the game's files, `default.xbe`, the C code generated from the game, or a built game.
+
+## Get started
+
+1. **Download** `MvC2-Setup-<version>.exe` from the [latest release](https://github.com/dalves408/mvsc2-recomp/releases/latest).
+2. **Run it and choose your disc image** (`.iso` or `.xiso`) or a folder with the game's files. Tick the hi-res texture pack if you want it, and the Windows Firewall task for online play.
+3. **Play.** Press **F1**, or **Back + Start** on a controller, for the settings.
+
+<details>
+<summary><b>All downloads, updating, moving and removing the game</b></summary>
+
+Everything is on the [Releases](https://github.com/dalves408/mvsc2-recomp/releases) page:
+
+- **`MvC2-Setup-<version>.exe`** installs the game (to `C:\Games\Marvel vs. Capcom 2` by default) and copies the game files from your own disc image (`.iso` or `.xiso`) or folder. Pointed at a folder that already has the game, it updates or repairs the program files and keeps your game files, saves and settings. Its optional **hi-res texture pack** task downloads the pack (634 MB) and installs it. Its **Windows Firewall** task opens the firewall for online play.
+- **`MvC2-HiRes-Textures-<n>-Setup.exe`**, on the `textures-<n>` release, adds the hi-res texture pack to an installed game.
+- **`MvC2-v<version>-Windows-x64.zip`** is the portable game for RecompLauncher, Decomp Buddy, or unzipping yourself. RecompLauncher sets the game up from your disc itself; otherwise the game does it on its first start (see Decomp Buddy).
+- **`MvC2-Server-x86_64.AppImage`** and **`MvC2-Server-aarch64.AppImage`** are only the room server, for Linux PCs and the 64-bit Raspberry Pi. You need one only to host a room there (see Hosting a room).
+
+The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it, and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
+
+Both Setups use a `texture-01.bin` placed beside them instead of downloading it, resume an interrupted download, and check the file's size and SHA-256 before installing. After a successful install they delete the download unless you choose to keep it for repairs (`/KEEPTEXTUREBIN=1` when installing silently).
+
+</details>
+
+<details>
+<summary><b>Installing with Decomp Buddy, or from the ZIP</b></summary>
+
+[![Install With Decomp Buddy](https://decompbuddy.com/install-button.svg)](https://decompbuddy.com/games)
+
+[Decomp Buddy](https://decompbuddy.com) installs the Windows ZIP, `MvC2-v<version>-Windows-x64.zip` from the newest release (not the Setup), and starts `mvc2_recomp.exe` in the folder it unpacked it to. The ZIP is the same one RecompLauncher uses.
+
+The game needs one file from your own copy of the game: the Original Xbox disc image of Marvel vs. Capcom 2, NTSC-U, serial CC-007 (`.iso` or `.xiso`; a full Redump image or a plain XISO), or a folder with the disc's files (the one that holds `default.xbe`). No BIOS or other system file is needed.
+
+1. Give the disc image to Decomp Buddy, which puts it in the `Game Files` folder beside the game. (Unzipping by hand, put it in `Game Files` or beside `mvc2_recomp.exe`.)
+2. Start `mvc2_recomp.exe`. On the first start it finds the image there, or, with none, asks for it with a file picker (choose the image, or `default.xbe` in a folder with the game's files).
+3. It copies and checks the game files, with a progress window, into `game_files`, then the game starts. Your image is not changed and is not needed again.
+
+If the image is not the supported version or is damaged, the game says why and lets you choose another file. Settings, saves and logs are in `data` beside the game; F1 opens the settings menu.
+
+</details>
 
 ## Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🌐 Rollback online
+Rooms with a line, spectators and chat, a public server, or a direct match with a friend. [More below.](#playing-online)
+
+</td>
+<td width="50%" valign="top">
+
+### 🎮 Your controller, as it is
+Xbox, PlayStation, Switch Pro and most other pads, with rumble and analog triggers. The menus show the buttons of the device in your hands. Up to 4 players.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🖼️ A sharper picture
+Three render scales, an upscaler, sprite filters, and an optional hi-res texture pack for the stages and menus.
+
+</td>
+<td valign="top">
+
+### 🎵 Your own music
+Put `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks. [How to.](#custom-music)
+
+</td>
+</tr>
+</table>
+
+### Sprite filters
+
+The same frame, without a filter and with ScaleFX. xBR and OmniScale are there too, with optional smoothing and sharpening. Stages are left alone.
+
+<img src="resources/readme/sprite-filter.jpg" alt="Storm and Akuma close up: the original pixels on the left, ScaleFX on the right" width="100%">
+
+### Everything in one menu
+
+Press **F1** in the game for the picture, the sound, the controls and online play. To change a button, pick a move and press the button you want.
+
+<table>
+<tr>
+<td width="50%"><img src="resources/readme/menu-video.jpg" alt="The VIDEO tab: render scale, upscaling, sprite filter and more" width="100%"></td>
+<td width="50%"><img src="resources/readme/menu-controls.jpg" alt="The CONTROLS tab: a button for each move" width="100%"></td>
+</tr>
+</table>
+
+<details>
+<summary><b>The full feature list</b></summary>
 
 - Online play with rollback netcode: rooms with a line, spectators and chat, a public room, your own room server, or a direct match with a friend (see Playing online).
 - Direct3D 11 rendering, with three render scales: Original, Medium and High.
@@ -22,32 +129,66 @@ The game's Xbox executable is disassembled and translated to C, then built with 
 - A settings menu in the game (F1) for the picture, the sound, the controls and online play.
 - A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Textures and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
 
-## Installing
+</details>
 
-Download from [Releases](https://github.com/dalves408/mvsc2-recomp/releases):
+## Playing online
 
-- **`MvC2-Setup-<version>.exe`** installs the game (to `C:\Games\Marvel vs. Capcom 2` by default) and copies the game files from your own disc image (`.iso` or `.xiso`) or folder. Pointed at a folder that already has the game, it updates or repairs the program files and keeps your game files, saves and settings. Its optional **hi-res texture pack** task downloads the pack (634 MB) and installs it. Its **Windows Firewall** task opens the firewall for online play.
-- **`MvC2-HiRes-Textures-<n>-Setup.exe`**, on the `textures-<n>` release, adds the hi-res texture pack to an installed game.
-- **`MvC2-v<version>-Windows-x64.zip`** is the portable game for RecompLauncher, Decomp Buddy, or unzipping yourself. RecompLauncher sets the game up from your disc itself; otherwise the game does it on its first start (see Decomp Buddy).
-- **`MvC2-Server-x86_64.AppImage`** and **`MvC2-Server-aarch64.AppImage`** are only the room server, for Linux PCs and the 64-bit Raspberry Pi. You need one only to host a room there (see Hosting a room).
+Everyone in a room, and both players of a direct match, need the same version of the game. Your own save is never used or changed online: every match starts with everything unlocked.
 
-The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it, and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
+### Rooms
 
-Both Setups use a `texture-01.bin` placed beside them instead of downloading it, resume an interrupted download, and check the file's size and SHA-256 before installing. After a successful install they delete the download unless you choose to keep it for repairs (`/KEEPTEXTUREBIN=1` when installing silently).
+<img src="resources/readme/online-public-server.jpg" alt="The ONLINE tab, with USA West Lobby in the list of servers" width="100%">
 
-## Decomp Buddy
+Press F1 and open the **ONLINE** tab. Set **Your name**, choose a room under **Servers found**, or type its address in **Server address**, then choose **Join the server**. The public room is in the list. **Search for servers** also finds rooms on your own network and on a VPN you share with friends, such as Tailscale, ZeroTier, Hamachi or Radmin.
 
-[![Install With Decomp Buddy](https://decompbuddy.com/install-button.svg)](https://decompbuddy.com/games)
+A room plays one match at a time. The winner stays on and the next person in line takes the other side; everyone else watches and chats.
 
-[Decomp Buddy](https://decompbuddy.com) installs the Windows ZIP, `MvC2-v<version>-Windows-x64.zip` from the newest release (not the Setup), and starts `mvc2_recomp.exe` in the folder it unpacked it to. The ZIP is the same one RecompLauncher uses.
+<img src="resources/readme/room.jpg" alt="A match in a room: the fight with both names above it, and the line and the chat beside it" width="100%">
 
-The game needs one file from your own copy of the game: the Original Xbox disc image of Marvel vs. Capcom 2, NTSC-U, serial CC-007 (`.iso` or `.xiso`; a full Redump image or a plain XISO), or a folder with the disc's files (the one that holds `default.xbe`). No BIOS or other system file is needed.
+<table>
+<tr>
+<td width="50%"><img src="resources/readme/winner.jpg" alt="The winner screen: both teams, how the fight ended, and the top of the room" width="100%"></td>
+<td width="50%"><img src="resources/readme/board.jpg" alt="Between matches: who is next, their record against each other, the leaderboard and the latest results" width="100%"></td>
+</tr>
+<tr>
+<td align="center"><sub>Every match ends with how it was won</sub></td>
+<td align="center"><sub>Ratings, head-to-head records and stats while the next one loads</sub></td>
+</tr>
+</table>
 
-1. Give the disc image to Decomp Buddy, which puts it in the `Game Files` folder beside the game. (Unzipping by hand, put it in `Game Files` or beside `mvc2_recomp.exe`.)
-2. Start `mvc2_recomp.exe`. On the first start it finds the image there, or, with none, asks for it with a file picker (choose the image, or `default.xbe` in a folder with the game's files).
-3. It copies and checks the game files, with a progress window, into `game_files`, then the game starts. Your image is not changed and is not needed again.
+<div align="center"><sub>A demo room with bots.</sub></div>
 
-If the image is not the supported version or is damaged, the game says why and lets you choose another file. Settings, saves and logs are in `data` beside the game; F1 opens the settings menu.
+Until a match starts, you can play the game by yourself in the same window.
+
+| To | Controller | Keyboard |
+|---|---|---|
+| Get in line | Y (hold Back and press Y while you are playing by yourself) | Click **Ready** in the panel |
+| Leave the line | X (hold Back and press X while you are playing by yourself) | Click it again |
+| Chat | Tap Back, then point at letters with the stick | T |
+| Hide the panel | | F2 |
+
+- **After a win** you have 10 seconds to stay for the next match (Y) or leave the queue (X). If you choose nothing, you stay.
+- **Chat on your phone:** choose it in the panel and scan the code. The phone has to be on the same Wi-Fi as your PC.
+- **Matches** run at Turbo speed, and a team is three different characters. Both players may pick the same one.
+- **Pausing:** the player who pauses can change their buttons. Play goes on after a 3-second count, or by itself when the room's time limit is up (30 seconds, unless the room changed it).
+- **Leaving** a match before the fight, or in its first 30 seconds, counts for nobody. Leaving later is a loss.
+- **Vibration** follows your own setting, whatever the pause menu's Button Config shows.
+- **A steady 60 FPS** matters more online, because a slow PC slows both players down. If yours can't keep up, **Online 60 FPS** (VIDEO tab) lowers the picture settings during online matches only. A sign beside a player's name shows a slow PC or a weak connection.
+
+### Direct match
+
+For two players without a room: in the **DIRECT** tab, one hosts and the other joins with the host's address. The host has to let UDP port 7000 through their router and Windows Firewall, unless you are on the same network or VPN.
+
+### Hosting a room
+
+Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** from the Start menu (`mvc2_server.exe`): it runs in the notification area, and its menu opens the web page with the room's settings, players and chat tools. For players outside your network, forward port **7400, TCP and UDP**, to that PC. Never forward 7401, the web page's port. The releases also have the server for Linux as an AppImage (x86-64, and ARM for a Raspberry Pi), and as a Docker image, `ghcr.io/dalves408/mvc2-lobby`.
+
+<img src="resources/readme/server-page.jpg" alt="The web page of a room server: the match on, and everyone in the room" width="100%">
+
+### What others can see
+
+- When it can, a match connects the two players' PCs directly, so **your opponent's PC learns your IP address**. If a direct connection isn't possible, the room's server passes the match along instead. Spectators only ever connect to the server.
+- A room's server logs who joins, their IP addresses, the results, the chat, and one line when a game crashes, freezes or goes out of sync (see Reporting a problem).
 
 ## Controls
 
@@ -84,44 +225,6 @@ The game pauses while a menu is open, except in an online match. In a menu, Up/D
 
 Settings are saved in `data\settings.ini` in the game's folder: the video options and the hi-res texture switch in `[display]`, your keys in `[keys]`, Unlock everything in `[game]`. Saves are in `SaveData` beside it. `RECOMPLAUNCHER_MODE=bigpicture` starts fullscreen without changing the saved setting; `desktop` uses the saved setting.
 
-## Playing online
-
-Everyone in a room, and both players of a direct match, need the same version of the game. Your own save is never used or changed online: every match starts with everything unlocked.
-
-### Rooms
-
-Press F1 and open the **ONLINE** tab. Set **Your name**, choose a room under **Servers found**, or type its address in **Server address**, then choose **Join the server**. The public room is in the list. **Search for servers** also finds rooms on your own network and on a VPN you share with friends, such as Tailscale, ZeroTier, Hamachi or Radmin.
-
-A room plays one match at a time. The winner stays on and the next person in line takes the other side; everyone else watches. Until a match starts, you can play the game by yourself in the same window.
-
-| To | Controller | Keyboard |
-|---|---|---|
-| Get in line | Y (hold Back and press Y while you are playing by yourself) | Click **Ready** in the panel |
-| Leave the line | X (hold Back and press X while you are playing by yourself) | Click it again |
-| Chat | Tap Back, then point at letters with the stick | T |
-| Hide the panel | | F2 |
-
-- **After a win** you have 10 seconds to stay for the next match (Y) or leave the queue (X). If you choose nothing, you stay.
-- **Chat on your phone:** choose it in the panel and scan the code. The phone has to be on the same Wi-Fi as your PC.
-- **Matches** run at Turbo speed, and a team is three different characters. Both players may pick the same one.
-- **Pausing:** the player who pauses can change their buttons. Play goes on after a 3-second count, or by itself when the room's time limit is up (30 seconds, unless the room changed it).
-- **Leaving** a match before the fight, or in its first 30 seconds, counts for nobody. Leaving later is a loss.
-- **Vibration** follows your own setting, whatever the pause menu's Button Config shows.
-- **A steady 60 FPS** matters more online, because a slow PC slows both players down. If yours can't keep up, **Online 60 FPS** (VIDEO tab) lowers the picture settings during online matches only. A sign beside a player's name shows a slow PC or a weak connection.
-
-### Direct match
-
-For two players without a room: in the **DIRECT** tab, one hosts and the other joins with the host's address. The host has to let UDP port 7000 through their router and Windows Firewall, unless you are on the same network or VPN.
-
-### Hosting a room
-
-Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** from the Start menu (`mvc2_server.exe`): it runs in the notification area, and its menu opens the web page with the room's settings, players and chat tools. For players outside your network, forward port **7400, TCP and UDP**, to that PC. Never forward 7401, the web page's port. The releases also have the server for Linux as an AppImage (x86-64, and ARM for a Raspberry Pi), and as a Docker image, `ghcr.io/dalves408/mvc2-lobby`.
-
-### What others can see
-
-- When it can, a match connects the two players' PCs directly, so **your opponent's PC learns your IP address**. If a direct connection isn't possible, the room's server passes the match along instead. Spectators only ever connect to the server.
-- A room's server logs who joins, their IP addresses, the results, the chat, and one line when a game crashes, freezes or goes out of sync (see Reporting a problem).
-
 ## Unlock everything
 
 Normally 24 characters are playable at first, and the other 32, the extra colors, the stages and the gallery artworks are bought with points in the Secret Factor shop. **Unlock everything** makes all of them available at once, including the three-of-the-same-character teams that open up once every character and color is unlocked (not in online matches, where a team is three different characters). Switch it on in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings. It takes effect the next time the game starts; the F1 menu says when a restart is needed.
@@ -145,7 +248,20 @@ Report soon after the problem: after about 20 more matches or starts, the log wi
 
 In an online room, the server's log also gets one line when your game crashes, freezes or goes out of sync with the other player's: the time, the match, the game's version and where in the program it happened. The log itself stays on your PC unless you send it.
 
+## Known issues
+
+- **Not fully tested:** a full Arcade run, two players on one PC, saves across sessions, memory units, and Intel GPUs on the current build.
+- **Online play is new,** and has been tested between a few PCs so far. Please report a match that goes wrong (see Reporting a problem).
+- **Watching on a slow PC:** if the PC is badly overloaded, a spectator's game can close as the next match loads. Join the room again.
+- **Slow PCs:** an i7-2860QM with a GTX 560M runs fights at about 58 FPS at Original. Higher render scales may drop below 60, and the game then runs slower, because its speed is tied to its frame rate.
+- **Renderer gaps:** no register combiners, and texture stages 1-3 are missing.
+- **Crashes:** rare crashes and freezes stopped reproducing in repeated scripted runs after the threading fixes, but their exact cause was not proven.
+- **Windows N** may need the Media Feature Pack.
+
 ## Building
+
+<details>
+<summary><b>Build the game from your own copy, the installer, and the room server</b></summary>
 
 You need Windows 10 or 11 x64, Visual Studio 2022 C++ Build Tools, CMake, Python 3.12 with `capstone`, [SDL3](https://github.com/libsdl-org/SDL/releases) (the `SDL3-devel-<version>-VC.zip` package, 3.4.20 or later), and your own copy of the game. To build the installer you also need Inno Setup 6 and Pillow.
 
@@ -203,7 +319,14 @@ cmake --build build_lobby --config Release
 
 `python lobby/tests/test_lobby.py <path to mvc2_lobby>` checks it. The AppImage and Docker scripts are in `lobby/packaging`.
 
+</details>
+
 ## How it works
+
+<details>
+<summary><b>How the recompilation runs, and what is where in this repo</b></summary>
+
+The Xbox executable is disassembled and translated to C, then built with MSVC against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads.
 
 1. The [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit parses the XBE, finds its functions and translates them to C.
 2. The game writes NV2A pushbuffers directly. The toolkit's executor decodes them on its own thread and runs the game's vertex programs, and `src/gpu_backend.c` draws the result with Direct3D 11.
@@ -222,15 +345,7 @@ cmake --build build_lobby --config Release
 | `scripts/` | Code generation and release build |
 | `resources/` | Icon and version information |
 
-## Known issues
-
-- **Not fully tested:** a full Arcade run, two players on one PC, saves across sessions, memory units, and Intel GPUs on the current build.
-- **Online play is new,** and has been tested between a few PCs so far. Please report a match that goes wrong (see Reporting a problem).
-- **Watching on a slow PC:** if the PC is badly overloaded, a spectator's game can close as the next match loads. Join the room again.
-- **Slow PCs:** an i7-2860QM with a GTX 560M runs fights at about 58 FPS at Original. Higher render scales may drop below 60, and the game then runs slower, because its speed is tied to its frame rate.
-- **Renderer gaps:** no register combiners, and texture stages 1-3 are missing.
-- **Crashes:** rare crashes and freezes stopped reproducing in repeated scripted runs after the threading fixes, but their exact cause was not proven.
-- **Windows N** may need the Media Feature Pack.
+</details>
 
 ## Credits and legal
 
