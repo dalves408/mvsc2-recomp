@@ -5,8 +5,8 @@
 1 ICON "../resources/mvc2.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,9,0
- PRODUCTVERSION 1,0,9,0
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -27,10 +27,10 @@ BEGIN
             VALUE "InternalName", "mvc2_server_cli"
             VALUE "OriginalFilename", "mvc2_server_cli.exe"
 #endif
-            VALUE "FileVersion", "1.0.9.0"
+            VALUE "FileVersion", "1.1.0.0"
             VALUE "LegalCopyright", "Fan-made recompilation. Game assets are not included."
             VALUE "ProductName", "Marvel vs. Capcom 2"
-            VALUE "ProductVersion", "1.0.9.0"
+            VALUE "ProductVersion", "1.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

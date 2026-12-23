@@ -105,6 +105,7 @@ static int s_join_armed;                            /* the line Enter was presse
 static int s_nmode;                                 /* DIRECT: 0 host, 1 join */
 static char s_name_txt[25], s_addr_txt[64], s_naddr_txt[64];   /* the text lines: name, server, the host to join */
 static int s_found_pick, s_search_user, s_find_seen; /* the server found that is in the address; a search asked for */
+static int s_srv_top;                               /* the first server found in the list's lines (pages of SRV_ROWS) */
 static int s_from_pad;                              /* the key being handled came from controller 1 */
 static int s_osk, s_osk_r, s_osk_c, s_osk_shift;    /* the on-screen keyboard and its key */
 static HWND s_win;
@@ -153,6 +154,127 @@ static void ini_str(const char *sec, const char *key, const char *v)
     WritePrivateProfileStringA(sec, key, v && v[0] ? v : NULL, path);
 }
 
+/* ---- 60 frames a second online ([display] online_auto, on by default) --------------------------------------------
+ * In a session a PC that cannot keep up holds the other one back too. mvc2_netplay.c gives the time each frame of this
+ * game took (mvc2_auto_frame), without the ones that waited for the other player, loaded files or ran frames again: this
+ * PC's own speed. When too many miss their 60th of a second, the picture is turned down a step, the least visible
+ * first, until they do not. Only in sessions: the player's settings are neither changed nor saved over. The step that
+ * held is kept for the next match ([display] online_level) with the settings it was found for (online_sig: another
+ * choice starts from the top) and the day: after a week one step better is tried again. When all of it turned down is
+ * about as slow as before, the picture is not what holds this PC back: it goes back to the player's own, and is left
+ * alone for those settings until the week is over (online_level -1). */
+typedef struct { int scale, up, sprite, smooth, sharpen, vsync, hires; } Vid;
+static int s_auto = 1, s_auto_level, s_auto_on;      /* the setting; the step; in a session, so it applies */
+static int vid_at(int level, Vid *v)                 /* the player's settings less level steps; how many steps there are */
+{
+    int n = 0;
+    v->scale = s_scale; v->up = s_upscaling; v->sprite = s_sprite; v->smooth = s_smooth; v->sharpen = s_sharpen;
+    v->vsync = s_vsync; v->hires = s_hires;
+#define STEP(has_, do_) if (has_) { if (n++ < level) { do_; } }
+    STEP(s_vsync, v->vsync = 0)
+    STEP(s_scale > 2, v->scale = 2)
+    STEP(s_upscaling, v->up = 0)
+    STEP(s_sprite, (v->sprite = 0, v->smooth = 0, v->sharpen = 0))
+    STEP(s_scale > 1, v->scale = 1)
+    STEP(s_hires && mvc2_pack_count(), v->hires = 0)
+#undef STEP
+    return n;
+}
+static void video_send(void)
+{
+    Vid v;
+    vid_at(s_auto && s_auto_on ? s_auto_level : 0, &v);
+    gpu_present_set_upscale(v.up);
+    gpu_present_set_vsync(v.vsync);
+    mvc2_video_request(v.scale, v.hires, v.sprite, v.smooth, v.sharpen);
+}
+static void auto_sig(char *t, size_t n)
+{
+    snprintf(t, n, "%d%d%d%d%d%d%d", s_scale, s_upscaling, s_sprite, s_smooth, s_sharpen, s_vsync, s_hires);
+}
+static int auto_day(void)
+{
+    FILETIME f;
+    GetSystemTimeAsFileTime(&f);
+    return (int)((((uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10000000u) / 86400u);
+}
+static void auto_save(void)
+{
+    char t[16];
+    auto_sig(t, sizeof t);
+    ini_str("display", "online_sig", t);
+    cfg_put("online_level", s_auto_level);
+    cfg_put("online_day", auto_day());
+}
+static void auto_log(const char *why)
+{
+    Vid v;
+    int n = vid_at(s_auto_level, &v);
+    fprintf(stderr, "[VIDEO] online 60 fps: %s, step %d of %d (render scale %dx, upscaling %d, sprite filter %d, vsync %d, hi-res %d)\n",
+            why, s_auto_level, n, v.scale, v.up, v.sprite, v.vsync, v.hires);
+}
+#define AUTO_WINDOW 120                  /* frames judged together */
+#define AUTO_LATE   8                    /* this many of them over 25 ms (a missed tick): under about 56 frames a second */
+void mvc2_auto_frame(double ms)          /* once for each frame of a session that counts */
+{
+    static int n, late, slow, settle, done, first_late;
+    if (!s_auto_on) {                    /* the session's first frame */
+        char path[MAX_PATH], was[16], now[16];
+        Vid v;
+        int most;
+        s_auto_on = 1;
+        cfg_path(path, sizeof path);
+        GetPrivateProfileStringA("display", "online_sig", "", was, sizeof was, path);
+        auto_sig(now, sizeof now);
+        s_auto_level = strcmp(was, now) ? 0 : cfg_get("online_level", 0);
+        if (s_auto_level < 0) done = auto_day() - cfg_get("online_day", 0) < 7;      /* it did not help the last time */
+        most = vid_at(0, &v);
+        if (s_auto_level < 0) s_auto_level = 0;
+        if (s_auto_level > most) s_auto_level = most;
+        if (s_auto_level && auto_day() - cfg_get("online_day", 0) >= 7) { s_auto_level--; auto_save(); }
+        if (s_auto && s_auto_level) { video_send(); auto_log("as in the last match"); settle = 60; }
+    }
+    if (s_active) { n = late = slow = 0; return; }
+    if (settle > 0) { settle--; return; }
+    n++;
+    if (ms > 25.0) late++;
+    if (n < AUTO_WINDOW) return;
+    if (getenv("MVC2_AUTODBG")) fprintf(stderr, "[VIDEO] online 60 fps: step %d, %d of %d frames late\n", s_auto_level, late, n);
+    slow = late >= AUTO_LATE ? slow + 1 : 0;
+    {   /* the room's sign beside this player's name: after two slow windows (or a very slow one), gone after two good */
+        extern void mvc2_room_perf(int slow);
+        static int good, shown;
+        good = late >= AUTO_LATE ? 0 : good + 1;
+        if (slow >= 2 || late >= AUTO_WINDOW / 3) shown = 1;
+        else if (good >= 2) shown = 0;
+        mvc2_room_perf(shown);
+    }
+    if (!s_auto || done) { n = late = 0; return; }
+    if (slow >= 2 || late >= AUTO_WINDOW / 3) {        /* twice in a row, or far too slow */
+        Vid v;
+        int most = vid_at(0, &v), by = late >= AUTO_WINDOW / 3 ? 2 : 1;
+        if (s_auto_level < most) {
+            if (!first_late) first_late = late;
+            s_auto_level = s_auto_level + by > most ? most : s_auto_level + by;
+            video_send();
+            auto_save();
+            auto_log("this PC is too slow");
+            settle = 60;                               /* the new textures and targets being made */
+        } else {
+            done = 1;                                  /* nothing left to turn down */
+            if (first_late && late * 4 > first_late * 3) {
+                s_auto_level = -1;
+                auto_save();
+                s_auto_level = 0;
+                video_send();
+                auto_log("turning the picture down does not make this PC faster: back to its own settings");
+            } else auto_log("all turned down, and still under 60");
+        }
+        slow = 0;
+    }
+    n = late = 0;
+}
+
 /* [netplay] delay: -1 auto (the default), else frames. */
 static int ini_delay(void)
 {
@@ -165,29 +287,34 @@ static int ini_delay(void)
 
 /* ---- the menu's lines ---------------------------------------------------- */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
-       IT_NAME, IT_ADDR, IT_SEARCH, IT_FIND, IT_JOIN, IT_LEAVE,   /* ROOM (IT_SEARCH: the servers found; IT_FIND: the button) */
+#define SRV_ROWS 4                       /* ONLINE: the servers found, a line each (Left/Right: the next ones) */
+
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_AUTO, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
+       IT_NAME, IT_ADDR, IT_SEARCH, IT_SRV0, IT_SRV_LAST = IT_SRV0 + SRV_ROWS - 1, IT_FIND, IT_JOIN, IT_LEAVE,
+       /* ROOM (IT_SEARCH: the search's state, when there is no list; IT_SRV0..: the servers found; IT_FIND: the button) */
        IT_FW,                                                     /* ROOM and DIRECT: open Windows Firewall for the game */
        IT_NMODE, IT_NADDR, IT_NSTART,                             /* DIRECT */
-       IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_BDEF,       /* CONTROLS: the 12 moves, COMMAND, the defaults */
+       IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_SWAP, IT_BDEF,   /* CONTROLS: the 12 moves, COMMAND, the face buttons'
+                                                                         * swap (mvc2_prompt.c), the defaults */
        IT_DELAY,
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
-#define LAYOUT_ROWS 14                   /* the most lines a tab has; the buttons go under them */
+#define LAYOUT_ROWS 15                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
-    "Your name", "Server address", "Servers found", "Search for servers", "Join the server", "Leave the room",
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Online 60 FPS", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
+    "Your name", "Server address", "Servers found", "", "", "", "", "Search for servers", "Join the server", "Leave the room",
     "Open the firewall",
     "Netplay", "Host's address", "Start",
     "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
-    "HP + HK", "Partner A + B", "Taunt", "Command", "DEFAULT SETTINGS",
+    "HP + HK", "Partner A + B", "Taunt", "Command", "Swap buttons", "DEFAULT SETTINGS",
     "Input delay",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
 static int is_section_row(int i) { return i >= IT_SEC_SOUND && i <= IT_SEC_SERVER; }
+static int is_srv_row(int i) { return i >= IT_SRV0 && i <= IT_SRV_LAST; }
 
 /* CONTROLS: a config is what each pad button does (X, Y, A, B, White, Black, L, R: the game's menu order), the move's
  * number being its line here (IT_ACT0 + move); then COMMAND. */
@@ -252,7 +379,7 @@ static int tab_rows(int *out)
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_VIDEO) {
         static const int r[] = { IT_SEC_SCREEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC,
-                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES };
+                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES, IT_AUTO };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_CONTROLS) for (i = IT_ACT0; i <= IT_BDEF; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
@@ -261,7 +388,11 @@ static int tab_rows(int *out)
         out[n++] = IT_DELAY;
         out[n++] = IT_SEC_SERVER;
         out[n++] = IT_ADDR;
-        out[n++] = IT_SEARCH;
+        if (mvc2_find_state() == 2 && mvc2_find_count() && !s_osk) {   /* the servers found, a line each */
+            int c = mvc2_find_count();
+            if (s_srv_top >= c) s_srv_top = 0;
+            for (i = 0; i < SRV_ROWS && s_srv_top + i < c; i++) out[n++] = IT_SRV0 + i;
+        } else out[n++] = IT_SEARCH;                /* its state (or, with the keyboard open, how many) */
         out[n++] = IT_FIND;                         /* the buttons, under the settings */
         out[n++] = IT_JOIN;
         if (mvc2_room_active()) out[n++] = IT_LEAVE;
@@ -326,11 +457,12 @@ static int set_count(int i)
     case IT_RES: return 3;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_RUMBLE: case IT_UNLOCK: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
     case IT_BCMD: return 2;
+    case IT_SWAP: return 4;
     case IT_MUSIC: case IT_SFX: return 21;                              /* 0-100 % in steps of 5 */
     case IT_NMODE: return mvc2_net_session() ? 0 : 2;                  /* Host, Join */
     }
@@ -346,10 +478,12 @@ static int set_get(int i)
     case IT_SMOOTH: return s_smooth;
     case IT_SHARPEN: return s_sharpen;
     case IT_HIRES: return s_hires;
+    case IT_AUTO: return s_auto;
     case IT_FS: return xbox_fb_is_fullscreen() ? 1 : 0;
     case IT_STRETCH: return s_stretch;
     case IT_VSYNC: return s_vsync;
     case IT_RUMBLE: return mvc2_rumble_strong_setting();
+    case IT_SWAP: return mvc2_face_swap();
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
     case IT_MUSIC: return (mvc2_music_volume() + 2) / 5;
@@ -379,7 +513,7 @@ static const char *set_text(int i)
         mvc2_buttons_mine(c);
         t[0] = 0;
         for (k = 0; k < 8; k++)
-            if (c[k] == i - IT_ACT0) snprintf(t + strlen(t), sizeof t - strlen(t), "%s%s", t[0] ? " + " : "", BTN_NAME[k]);
+            if (c[k] == i - IT_ACT0) snprintf(t + strlen(t), sizeof t - strlen(t), "%s{%s}", t[0] ? " + " : "", BTN_NAME[k]);
         return t[0] ? t : "None";
     }
     switch (i) {
@@ -389,6 +523,7 @@ static const char *set_text(int i)
     case IT_STRETCH: return SET_STRETCH[v];
     case IT_MUSIC: case IT_SFX: return "";      /* the bar shows it (draw_settings) */
     case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
+    case IT_AUTO: return !v ? "Off" : s_auto_on && s_auto_level ? "On (turned down now)" : "On";
     case IT_HIRES:
         if (pack_ok()) return SET_OFFON[v];
         {   /* short enough for the row; the hint under the menu has the whole line */
@@ -428,13 +563,11 @@ static const char *set_text(int i)
         static char t[96];
         char desc[64];
         int st = mvc2_find_state(), n = mvc2_find_count();
+        (void)desc;
         if (st == 1) return "Searching...";
         if (st == 0) return "Not searched yet";
         if (!n) return "None found";
-        if (s_found_pick >= n) s_found_pick = 0;
-        if (!mvc2_find_get(s_found_pick, NULL, 0, desc, sizeof desc)) return "";
-        if (n == 1) snprintf(t, sizeof t, "%s", desc);
-        else snprintf(t, sizeof t, "%d of %d: %s", s_found_pick + 1, n, desc);
+        snprintf(t, sizeof t, "%d found", n);
         return t;
     }
     case IT_FIND: return mvc2_find_state() == 1 ? "Searching..." : "Search for servers";
@@ -474,6 +607,7 @@ static const char *set_text(int i)
         return t;
     }
     case IT_BCMD: return BTN_CMD[v & 1];
+    case IT_SWAP: { static const char *const SW[4] = { "Off", "A and B", "X and Y", "A and B, X and Y" }; return SW[v & 3]; }
     case IT_NSTART: {
         static char t[96];
         char a[64];
@@ -494,15 +628,17 @@ static void set_put(int i, int v)
 {
     switch (i) {
     case IT_RES: s_scale = v + 1; cfg_put("resolution_scale", s_scale); break;
-    case IT_UP: s_upscaling = v; cfg_put("upscaling", v); gpu_present_set_upscale(v); break;
+    case IT_UP: s_upscaling = v; cfg_put("upscaling", v); break;
     case IT_SPRITE: s_sprite = v; cfg_put("sprite_filter", v); break;
     case IT_SMOOTH: s_smooth = v; cfg_put("sprite_smoothing", v); break;
     case IT_SHARPEN: s_sharpen = v; cfg_put("sprite_sharpen", v); break;
     case IT_FS: xbox_fb_toggle_fullscreen(); break;
     case IT_STRETCH: s_stretch = v; cfg_put("stretch", v); gpu_present_set_stretch(v); break;
-    case IT_VSYNC: s_vsync = v; cfg_put("vsync", v); gpu_present_set_vsync(v); break;
+    case IT_VSYNC: s_vsync = v; cfg_put("vsync", v); break;
     case IT_HIRES: s_hires = v; cfg_put("hires_textures", v); break;
+    case IT_AUTO: s_auto = v; cfg_put("online_auto", v); break;
     case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
+    case IT_SWAP: mvc2_face_swap_set(v); break;
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
     case IT_MUSIC: mvc2_music_volume_set(v * 5); break;
@@ -523,7 +659,8 @@ static void set_put(int i, int v)
         c[8] = (uint8_t)v;
         mvc2_buttons_set_mine(c);
     }
-    mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
+    if (i <= IT_SHARPEN || i == IT_VSYNC || i == IT_HIRES) s_auto_level = 0;   /* another picture: found again from it */
+    video_send();
 }
 
 /* ---- the on-screen keyboard (a controller's way to type) ------------------- */
@@ -567,6 +704,21 @@ static RECT s_vol_bar[2];                           /* the music's and the effec
 static RECT s_tab_r[NTABS], s_btn_r[2], s_quit_r[2], s_osk_rc[OSK_ROWS][OSK_COLS];
 static int  s_hover = -1, s_hover_tab = -1, s_hover_btn = -1, s_hover_key = -1, s_mouse_in;
 
+/* Where the overlay goes on the screen: over the game. In a room the game is a child of the room's window, which keeps
+ * it just past its own right edge while the lobby's screen covers it (place_game, mvc2_room.c): then over the place
+ * the game comes back to, the window's top left. */
+static void game_origin(HWND game, POINT *o)
+{
+    HWND up = (GetWindowLongPtrA(game, GWL_STYLE) & WS_CHILD) ? GetParent(game) : NULL;
+    RECT pr;
+    POINT p = { 0, 0 };
+
+    o->x = o->y = 0;
+    ClientToScreen(game, o);
+    if (up && GetClientRect(up, &pr) && ClientToScreen(up, &p) && o->x >= p.x + pr.right)
+        *o = p;
+}
+
 static int canvas_begin(Canvas *c)
 {
     RECT cr;
@@ -579,7 +731,7 @@ static int canvas_begin(Canvas *c)
     if (!s_win || !game || IsIconic(game))
         return 0;
     GetClientRect(game, &cr);
-    ClientToScreen(game, &c->o);
+    game_origin(game, &c->o);
     c->cw = cr.right; c->ch = cr.bottom;
     if (c->cw <= 0 || c->ch <= 0)
         return 0;
@@ -629,7 +781,7 @@ static void canvas_end(Canvas *c, int dx, int dy, int dw, int dh)
  * size and scaled to the game window, so every line fits a 640x480 window too. */
 #define SET_BASE_W 790                   /* 600 of settings, the art column to their right */
 #define SET_CONTENT_W 600
-#define SET_BASE_H 667
+#define SET_BASE_H 698
 #define ROW_PITCH 31                     /* a settings line and the gap under it */
 #define QUIT_BASE_W 640
 #define QUIT_CONTENT_W 470
@@ -716,30 +868,37 @@ static void settings_hint(char *msg, size_t n)
 {
     char who[340];
     const char *here = room_now();
-    int port = net_get("port", 7000);
+    int port = net_get("port", 7000), kb = mvc2_prompt_style() == PR_KEYS;
+    const char *ok = kb ? "{k:Enter}" : "{A}", *tabs = kb ? "{k:Tab}" : "{LB} {RB}";
     if (here) snprintf(who, sizeof who, "You are in the room at %s. ", here); else who[0] = 0;
     if (s_osk) {
-        snprintf(msg, n, "On-screen keyboard: A types, B deletes, X space, Y shift, Start done. The keyboard and mouse work too.");
+        snprintf(msg, n, kb ? "On-screen keyboard: click the keys, or type. {k:Enter} done."
+                            : "On-screen keyboard: {A} types, {B} deletes, {X} space, {Y} shift, {START} done.");
         return;
     }
     switch (s_sel) {
     case IT_NAME:
-        snprintf(msg, n, "%sThe name others see in a room. Type it (Backspace deletes), or press A for the on-screen keyboard.", who);
+        snprintf(msg, n, kb ? "%sThe name others see in a room. Type it ({k:Backspace} deletes); click it again for the on-screen "
+                              "keyboard." : "%sThe name others see in a room. {A}: the on-screen keyboard.", who);
         return;
     case IT_ADDR:
-        snprintf(msg, n, "%sThe server's address: an IP address or a name, with :port if it is not 7400. Type it (A: on-screen "
-                 "keyboard), or let Search fill it in.", who);
+        snprintf(msg, n, kb ? "%sThe server's address: an IP address or a name, with :port if it is not 7400. Type it, or let "
+                              "Search fill it in." : "%sThe server's address: an IP address or a name, with :port if it is not "
+                              "7400. {A}: the on-screen keyboard; or let Search fill it in.", who);
         return;
-    case IT_SEARCH: case IT_FIND:
-        if (mvc2_find_state() == 2 && !mvc2_find_count())
+    case IT_SEARCH: case IT_FIND: case IT_SRV0: case IT_SRV0 + 1: case IT_SRV0 + 2: case IT_SRV_LAST:
+        if (is_srv_row(s_sel))
+            snprintf(msg, n, "%s%s or a click puts this server in the address line; then Join now.%s", who, ok,
+                     mvc2_find_count() > SRV_ROWS ? " Left/Right: more servers." : "");
+        else if (mvc2_find_state() == 2 && !mvc2_find_count())
             snprintf(msg, n, "%sNo server answered. One on the internet, or behind a firewall that blocks UDP port 7400, is not "
                      "found: type its address above.", who);
         else
             snprintf(msg, n, "%sLooks for servers on your home network and VPNs (Tailscale, ZeroTier, Hamachi, Radmin) and fills "
-                     "in the address. Left/Right: the other servers found.", who);
+                     "in the address. Pick another server from the list under the address.", who);
         return;
     case IT_JOIN:
-        snprintf(msg, n, "%sPress twice to join: the game starts again in the server's room. LB/RB or Tab: the other tabs.", who);
+        snprintf(msg, n, "%s%s twice to join: the game starts again in the server's room. %s the other tabs.", who, ok, tabs);
         return;
     case IT_FW:
         switch (mvc2_fw_state()) {
@@ -756,7 +915,7 @@ static void settings_hint(char *msg, size_t n)
         }
         return;
     case IT_LEAVE:
-        snprintf(msg, n, "%sPress twice to leave the room; the game starts again on its own.", who);
+        snprintf(msg, n, "%s%s twice to leave the room; the game starts again on its own.", who, ok);
         return;
     case IT_MUSIC:
         snprintf(msg, n, "How loud the game's music is, from off to full; sound effects and voices stay as they are. "
@@ -768,25 +927,42 @@ static void settings_hint(char *msg, size_t n)
                  "Left/Right: steps of 5%%; click or drag the bar. %s", mvc2_net_session() ? "Heard at once."
                  : "The game is paused while this menu is open: you hear the change when it closes.");
         return;
+    case IT_AUTO:
+        if (s_auto && s_auto_on && s_auto_level) {
+            Vid v;
+            vid_at(s_auto_level, &v);
+            snprintf(msg, n, "This PC could not hold 60 frames a second in this match, so for online play the picture is turned "
+                     "down: render scale %dx, upscaling %s, sprite filter %s, VSync %s, hi-res textures %s. Your own settings come "
+                     "back offline.", v.scale, SET_OFFON[v.up], v.sprite ? "on" : "off", SET_OFFON[v.vsync], SET_OFFON[v.hires]);
+        } else
+            snprintf(msg, n, "Online, a PC that cannot hold 60 frames a second slows both players down. With this on, the game "
+                     "turns the picture down a step at a time until it does, in online matches only. Your own settings are kept.");
+        return;
+    case IT_SWAP:
+        snprintf(msg, n, "For a controller whose buttons are the other way round: A and B (the bottom and right buttons) trade "
+                 "places, and/or X and Y (left and top), everywhere: in the game, this menu and the room's chat. The button "
+                 "icons follow. Left/Right changes it.");
+        return;
     case IT_BCMD:
         snprintf(msg, n, "COMMAND, the game's own option: Long gives you more time to finish a special move's motion "
                  "(about 10 frames more). Left/Right changes it.");
         return;
     case IT_BDEF:
-        snprintf(msg, n, "Puts the game's own buttons back: X Light Punch, Y Heavy Punch, A Light Kick, B Heavy Kick, RB LP + HP, "
-                 "LB LK + HK, LT Partner A, RT Partner B; Command Normal.");
+        snprintf(msg, n, "Puts the game's own buttons back: {X} Light Punch, {Y} Heavy Punch, {A} Light Kick, {B} Heavy Kick, "
+                 "{RB} LP + HP, {LB} LK + HK, {LT} Partner A, {RT} Partner B; Command Normal.");
         return;
     default:
         if (!is_act_row(s_sel)) break;
         if (s_capture == s_sel)
-            snprintf(msg, n, "Press the button for %s on your controller (or its key on the keyboard). Start, Back or Esc "
-                     "cancels. A button that already had a move swaps with it.", SET_LABEL[s_sel]);
+            snprintf(msg, n, kb ? "Press the key for %s. {k:Esc} cancels. A button that already had a move swaps with it."
+                              : "Press the button for %s. {START} or {BACK} cancels. A button that already had a move swaps "
+                                "with it.", SET_LABEL[s_sel]);
         else if (mvc2_room_active())
-            snprintf(msg, n, "%sA or Enter, then press the button for this move. The room's server keeps yours: it is used "
-                     "from your next match, as player 1 or player 2, on any PC you join from.", who);
+            snprintf(msg, n, "%s%s, then press the button for this move. The room's server keeps yours: it is used from your next "
+                     "match, as player 1 or player 2, on any PC you join from.", who, ok);
         else
-            snprintf(msg, n, "A or Enter, then press the button for this move (Left/Right also steps through them). As the game's "
-                     "Button Config (player 1's: it changes there too); in a room it is yours as player 1 or player 2.");
+            snprintf(msg, n, "%s, then press the button for this move (Left/Right also steps through them). As the game's Button "
+                     "Config (player 1's: it changes there too); in a room it is yours as player 1 or player 2.", ok);
         return;
     case IT_DELAY:
         snprintf(msg, n, "Frames between pressing a button and the move, in a netplay match. Auto picks it from the ping (1 on "
@@ -807,12 +983,12 @@ static void settings_hint(char *msg, size_t n)
         return;
     }
     if (mvc2_net_session())
-        snprintf(msg, n, "Netplay: the game keeps running while this menu is open, and your player stands still. F1, Esc or B "
-                 "closes.");
+        snprintf(msg, n, "Netplay: the game keeps running while this menu is open, and your player stands still. %s closes.",
+                 kb ? "{k:F1} or {k:Esc}" : "{B}");
     else
-        snprintf(msg, n, "Up/Down choose, Left/Right change, Enter or A confirms; the mouse works too. Saved at once. Render "
-                 "scale, sprite filters and hi-res textures apply when you close this. Tab or LB/RB: the other tabs. F1, Esc or "
-                 "B closes.");
+        snprintf(msg, n, "%s Saved at once. Render scale, sprite filters and hi-res textures apply when you close this. %s the "
+                 "other tabs. %s closes.", kb ? "Up/Down choose, Left/Right change, {k:Enter} confirms; the mouse works too."
+                 : "{DPAD} choose and change, {A} confirms.", tabs, kb ? "{k:F1} or {k:Esc}" : "{B}");
 }
 
 /* A volume line (music, effects): its level, set, bar. */
@@ -917,11 +1093,65 @@ static void draw_settings(void)
                 if (bi % 2 == 1 || bi + 1 == nbtn) { y += rp; lines++; }
                 continue;
             }
+            if (is_srv_row(it)) {                   /* a server found: its whole name, players at the right */
+                int idx = s_srv_top + it - IT_SRV0, sel = it == s_sel, hov = it == s_hover && !sel, pk = idx == s_found_pick;
+                char a[64], d[112], name[112], pl[32];
+                char *open;
+                RECT nr, pr;
+                SetRect(&row, x0 + ui_px(&f, 18), y, x1, y + ui_px(&f, ROW_PITCH - 4));
+                y += rp; lines++;
+                if (!mvc2_find_get(idx, a, sizeof a, d, sizeof d)) d[0] = 0;
+                snprintf(name, sizeof name, "%s", d);    /* "Name (n/max)": the name, and the count apart */
+                pl[0] = 0;
+                if ((open = strrchr(name, '(')) != NULL && open > name) {
+                    snprintf(pl, sizeof pl, "%s", open + 1);
+                    if (pl[0] && pl[strlen(pl) - 1] == ')') pl[strlen(pl) - 1] = 0;
+                    open[-1] = 0;
+                    if (strchr(pl, '/')) strncat(pl, " players", sizeof pl - strlen(pl) - 1);
+                }
+                ui_round(c.mdc, &row, ui_px(&f, 9), sel ? UI_BOX_HOT : hov ? RGB(11, 15, 42) : UI_BOX,
+                         sel ? UI_YELLOW : pk ? UI_EDGE : hov ? UI_EDGE : UI_BOX_EDGE, sel || pk ? ui_px(&f, 2) : 1);
+                if (pk) {                           /* the one in the address line: a mark at its left */
+                    RECT m;
+                    int r0 = ui_px(&f, 5), cy = (row.top + row.bottom) / 2, cx = row.left + ui_px(&f, 14);
+                    SetRect(&m, cx - r0, cy - r0, cx + r0, cy + r0);
+                    ui_round(c.mdc, &m, r0, UI_YELLOW, UI_YELLOW, 1);
+                }
+                SetRect(&pr, row.right - ui_px(&f, 116), row.top, row.right - ui_px(&f, 12), row.bottom);
+                SetRect(&nr, row.left + ui_px(&f, 28), row.top, pr.left - ui_px(&f, 6), row.bottom);
+                {   /* a long name in the smaller letters, so all of it shows */
+                    SIZE sz;
+                    HGDIOBJ of = SelectObject(c.mdc, f.body);
+                    GetTextExtentPoint32A(c.mdc, name, (int)strlen(name), &sz);
+                    SelectObject(c.mdc, of);
+                    ui_text(c.mdc, sz.cx > nr.right - nr.left ? f.fine : f.body, sel ? UI_WHITE : UI_TEXT, &nr, name,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+                ui_text(c.mdc, f.fine, UI_DIM, &pr, pl, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                if (it == IT_SRV_LAST || idx + 1 >= mvc2_find_count()) {   /* more than fit: which page */
+                    int cnt = mvc2_find_count();
+                    if (cnt > SRV_ROWS) {
+                        char pg[48];
+                        RECT t2;
+                        snprintf(pg, sizeof pg, "%d-%d of %d  (Left/Right: more)", s_srv_top + 1, idx + 1, cnt);
+                        SetRect(&t2, x0, row.bottom, x1, row.bottom + ui_px(&f, 16));
+                        ui_text(c.mdc, f.fine, UI_DIM, &t2, pg, DT_RIGHT | DT_TOP | DT_SINGLELINE);
+                    }
+                }
+                h->r = row; h->it = it;
+                SetRectEmpty(&h->l); SetRectEmpty(&h->rr);
+                continue;
+            }
             SetRect(&row, x0, y, x1, y + ui_px(&f, ROW_PITCH - 4));
             y += rp; lines++;
-            ui_option_row(c.mdc, &f, &row, SET_LABEL[it], set_text(it), it == s_sel, it == s_hover && it != s_sel,
-                          row_disabled(it), &h->l, &h->rr);
+            ui_option_row(c.mdc, &f, &row, SET_LABEL[it], is_act_row(it) ? "" : set_text(it), it == s_sel,
+                          it == s_hover && it != s_sel, row_disabled(it), &h->l, &h->rr);
             h->r = row; h->it = it;
+            if (is_act_row(it)) {                   /* the pad's buttons for the move, as the pad shows them */
+                RECT v;
+                SetRect(&v, h->l.right, h->l.top, h->rr.left, h->l.bottom);
+                ui_prompt_text(c.mdc, &f, f.key, UI_WHITE, &v, set_text(it), DT_CENTER | DT_VCENTER, mvc2_prompt_pad_style());
+            }
             if (it == IT_MUSIC || it == IT_SFX) music_bar(&c, &f, h, it == s_sel || it == s_hover);
             if (is_text_row(it)) {                  /* typed, not stepped: no arrows */
                 HBRUSH br = CreateSolidBrush(it == s_sel || it == s_hover ? UI_PANEL_HOT : UI_PANEL);
@@ -951,19 +1181,21 @@ static void draw_settings(void)
     }
     if (s_sel == IT_HIRES && !pack_ok()) {
         char line[200], msg[400];
-        int st = tj_state();
+        int st = tj_state(), ps = mvc2_prompt_style();
+        const char *ok = ps == PR_KEYS ? "{k:Enter}" : "{A}";
         tj_text(line, sizeof line);
-        snprintf(msg, sizeof msg, st == TJ_IDLE
-                 ? "The hi-res texture pack is not installed. Enter or A downloads it (635 MB) and installs it while you "
-                   "play; the game uses it from the next stage or menu."
-                 : st == TJ_RUNNING ? "Hi-res texture pack: %s. It carries on while you play; Enter or A stops it (the "
-                                      "download so far is kept)."
-                                    : "Hi-res texture pack: %s", line);
-        ui_text(c.mdc, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+        if (st == TJ_IDLE)
+            snprintf(msg, sizeof msg, "The hi-res texture pack is not installed. %s downloads it (635 MB) and installs it "
+                     "while you play; the game uses it from the next stage or menu.", ok);
+        else if (st == TJ_RUNNING)
+            snprintf(msg, sizeof msg, "Hi-res texture pack: %s. It carries on while you play; %s stops it (the download so "
+                     "far is kept).", line, ok);
+        else snprintf(msg, sizeof msg, "Hi-res texture pack: %s", line);
+        ui_prompt_text(c.mdc, &f, f.fine, st == TJ_FAILED ? UI_YELLOW : UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK, ps);
     } else {
         char msg[640];
         settings_hint(msg, sizeof msg);
-        ui_text(c.mdc, f.fine, UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK);
+        ui_prompt_text(c.mdc, &f, f.fine, UI_TEXT, &hint, msg, DT_LEFT | DT_WORDBREAK, mvc2_prompt_style());
     }
     art_column(&c, &f, dx + ui_px(&f, SET_CONTENT_W - 14), dy, dx + dw, dy + dh, 1);
     {   /* the box's frame */
@@ -1051,6 +1283,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         mouse_move(-1, -1);
         return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        mvc2_prompt_key();
         mouse_click(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         return 0;
     }
@@ -1090,6 +1323,10 @@ static void open_overlay(int settings)
         GetPrivateProfileStringA("lobby", "name", "", s_name_txt, sizeof s_name_txt, path);
         if (room_now()) snprintf(s_addr_txt, sizeof s_addr_txt, "%s", room_now());
         else GetPrivateProfileStringA("lobby", "server", "", s_addr_txt, sizeof s_addr_txt, path);
+        if (!_stricmp(s_addr_txt, "public")) {           /* the public server: by its name once it has told it */
+            extern const char *mvc2_public_server(void);
+            snprintf(s_addr_txt, sizeof s_addr_txt, "%s", mvc2_public_server());
+        }
         if (!s_addr_txt[0]) { extern const char *mvc2_public_server(void); snprintf(s_addr_txt, sizeof s_addr_txt, "%s", mvc2_public_server()); }
         GetPrivateProfileStringA("netplay", "address", "", s_naddr_txt, sizeof s_naddr_txt, path);
         GetPrivateProfileStringA("netplay", "role", "", role, sizeof role, path);
@@ -1307,7 +1544,16 @@ static void settings_change(int i, int dir)
     int n = set_count(i);
     if (i == IT_SEARCH || i == IT_FIND) {
         if (dir == 0) search_start(1);
-        else if (mvc2_find_count() > 1) found_fill((s_found_pick + dir + mvc2_find_count()) % mvc2_find_count());
+        draw();
+        return;
+    }
+    if (is_srv_row(i)) {                            /* A / Enter / a click: this server into the address line */
+        int c = mvc2_find_count();
+        if (dir == 0) { if (s_srv_top + i - IT_SRV0 < c) found_fill(s_srv_top + i - IT_SRV0); }
+        else if (c > SRV_ROWS) {                    /* Left/Right: the page before or after */
+            int pages = (c + SRV_ROWS - 1) / SRV_ROWS;
+            s_srv_top = (s_srv_top / SRV_ROWS + (dir > 0 ? 1 : pages - 1)) % pages * SRV_ROWS;
+        }
         draw();
         return;
     }
@@ -1448,6 +1694,8 @@ static void mouse_click(int x, int y)
 static int key_hook(unsigned w, long l, int down)
 {
     int repeat = (l & (1L << 30)) != 0;
+
+    if (down && !s_from_pad) mvc2_prompt_key();     /* a key: the keyboard's prompts */
 
     if (w == VK_F10) {                              /* the bot (mvc2_bot.c) */
         extern void mvc2_bot_toggle(void);
@@ -1678,6 +1926,108 @@ static void draw_wait(int mode, const char *status)
     canvas_end(&c, 0, 0, c.cw, c.ch);               /* all of it opaque: the game has drawn nothing yet */
 }
 
+/* A pause in a session (mvc2_netplay.c, pause_rule). The menu is the player's who paused, so a banner along the foot of
+ * the picture says who and counts the seconds until play goes on by itself; then 3, 2, 1, large, in the middle over
+ * the menu. Its own window, so F1 can open over it. */
+static HWND s_pzw;
+static void pause_draw(int x, int y, int w, int h, int phase, int by, int secs, int mine)
+{
+    HDC sdc = GetDC(NULL), dc = CreateCompatibleDC(sdc);
+    BITMAPINFO bi;
+    void *bits = NULL;
+    HBITMAP bm;
+    HGDIOBJ ob;
+    UiFonts f, big;
+    RECT r;
+    char t[80], who[40];
+    uint32_t *px;
+    int i, hot = phase == 2 || secs <= 5;
+    extern int mvc2_room_player_name(int side, char *out, size_t n);
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bm || !bits) { if (bm) DeleteObject(bm); DeleteDC(dc); ReleaseDC(NULL, sdc); return; }
+    ob = SelectObject(dc, bm);
+    px = (uint32_t *)bits;
+    if (!mvc2_room_player_name(by, who, sizeof who)) snprintf(who, sizeof who, "Player %d", by + 1);
+    ui_fonts_make(&f, phase == 1 ? (float)h / 52.0f : (float)h / 290.0f);
+    ui_fonts_make(&big, phase == 1 ? (float)h / 62.0f : (float)h / 130.0f);
+    SetRect(&r, 0, 0, w, h);
+    ui_background(dc, &r);
+    { int pw = phase == 1 ? h / 26 : h / 60;
+      HPEN pen = CreatePen(PS_INSIDEFRAME, pw > 2 ? pw : 2, phase == 2 ? UI_RED_HOT : UI_YELLOW);
+      HGDIOBJ op = SelectObject(dc, pen), on = SelectObject(dc, GetStockObject(NULL_BRUSH));
+      Rectangle(dc, 0, 0, w, h); SelectObject(dc, op); SelectObject(dc, on); DeleteObject(pen); }
+    if (phase == 2) {
+        SetRect(&r, 0, h * 4 / 100, w, h * 22 / 100);
+        ui_comic_text(dc, f.title, UI_YELLOW, &r, "GET READY", DT_CENTER, ui_px(&f, 3));
+        SetRect(&r, w / 20, h * 22 / 100, w - w / 20, h * 32 / 100);
+        ui_text(dc, f.head, UI_WHITE, &r, "Play goes on in", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetRect(&r, 0, h * 34 / 100, w, h * 92 / 100);
+        snprintf(t, sizeof t, "%d", secs);
+        ui_comic_text(dc, big.title, UI_RED_HOT, &r, t, DT_CENTER, ui_px(&big, 3));
+    } else {
+        SetRect(&r, h / 3, 0, w * 27 / 100, h);
+        ui_comic_text(dc, big.title, UI_YELLOW, &r, "PAUSED", DT_LEFT, ui_px(&f, 3));
+        SetRect(&r, w * 30 / 100, h * 8 / 100, w * 84 / 100, h * 52 / 100);
+        snprintf(t, sizeof t, "by %s", mine ? "you" : who);
+        ui_text(dc, f.head, UI_WHITE, &r, t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SetRect(&r, w * 30 / 100, h * 50 / 100, w * 84 / 100, h * 94 / 100);
+        if (mine) ui_prompt_text(dc, &f, f.key, UI_TEXT, &r, mvc2_prompt_style() == PR_KEYS ? "Continue or your Start key to resume"
+                                 : "Continue or {START} to resume", DT_LEFT | DT_VCENTER, mvc2_prompt_style());
+        else ui_text(dc, f.key, UI_TEXT, &r, "Play resumes at 0", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetRect(&r, w * 84 / 100, 0, w - h / 6, h);
+        snprintf(t, sizeof t, secs >= 60 ? "%d:%02d" : "%d", secs >= 60 ? secs / 60 : secs, secs % 60);
+        ui_comic_text(dc, big.title, hot ? UI_RED_HOT : UI_WHITE, &r, t, DT_CENTER, ui_px(&big, 3));
+    }
+    ui_fonts_free(&f); ui_fonts_free(&big);
+    GdiFlush();
+    for (i = 0; i < w * h; i++) px[i] |= 0xFF000000u;
+    {
+        POINT pt = { x, y }, src = { 0, 0 };
+        SIZE sz = { w, h };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(s_pzw, sdc, &pt, &sz, dc, &src, 0, &bf, ULW_ALPHA);
+    }
+    SelectObject(dc, ob); DeleteObject(bm); DeleteDC(dc); ReleaseDC(NULL, sdc);
+}
+static void pause_tick(void)
+{
+    extern int mvc2_net_pause(int *by, int *secs);
+    extern int mvc2_net_pause_mine(int by);
+    static char last[80];
+    char key[80];
+    HWND game = xbox_fb_window();
+    int by = 0, secs = 0, phase = mvc2_net_pause(&by, &secs), gw, gh, x, y, w, h;
+    RECT cr;
+    POINT o = { 0, 0 };
+    if (!phase || !game || IsIconic(game)) {
+        if (last[0]) { last[0] = 0; if (s_pzw) ShowWindow(s_pzw, SW_HIDE); }
+        return;
+    }
+    GetClientRect(game, &cr);
+    game_origin(game, &o);
+    gh = cr.bottom; gw = gh * 4 / 3 > cr.right ? cr.right : gh * 4 / 3;       /* the 4:3 picture */
+    if (gw < 100) return;
+    w = phase == 1 ? gw : gw * 38 / 100; h = phase == 1 ? gh * 11 / 100 : gh * 50 / 100;
+    x = o.x + (cr.right - w) / 2; y = o.y + (phase == 1 ? gh - h : gh * 25 / 100);
+    snprintf(key, sizeof key, "%d|%d|%d|%d|%d|%d|%d|%d", phase, by, secs, x, y, w, h, mvc2_prompt_style());
+    if (!strcmp(key, last)) return;
+    if (!s_pzw) {
+        WNDCLASSA wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Mvc2Pause";
+        RegisterClassA(&wc);
+        s_pzw = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "Mvc2Pause", "", WS_POPUP,
+                                x, y, w, h, game, NULL, wc.hInstance, NULL);
+        if (!s_pzw) return;
+    }
+    pause_draw(x, y, w, h, phase, by, secs, mvc2_net_pause_mine(by));
+    if (!last[0]) ShowWindow(s_pzw, SW_SHOWNOACTIVATE);
+    snprintf(last, sizeof last, "%s", key);
+}
+
 /* The waiting card on while a direct session waits (not in a room: the room's window shows its own state), off once
  * the match runs. The F1 menu and the quit prompt draw over it in the same window. */
 static void wait_tick(void)
@@ -1706,7 +2056,7 @@ static void wait_tick(void)
     mvc2_net_status(st, sizeof st);
     if (st[0] >= 'a' && st[0] <= 'z') st[0] = (char)(st[0] - 'a' + 'A');
     GetClientRect(game, &cr);
-    ClientToScreen(game, &o);
+    game_origin(game, &o);
     snprintf(key, sizeof key, "%d|%s|%ld|%ld|%ld|%ld", mode, st, o.x, o.y, cr.right, cr.bottom);
     if (!s_wait_on || strcmp(key, last) || !IsWindowVisible(s_win)) {
         snprintf(last, sizeof last, "%s", key);
@@ -1727,11 +2077,17 @@ static void tick(void)
     }
     mvc2_fighters_tick();
     tex_job_watch();
+    mvc2_prompt_poll();                             /* the pad in use, for the prompts (mvc2_prompt.c) */
     if (s_active) {
         HWND game = xbox_fb_window();
         RECT cr;
         POINT o = { 0, 0 };
+        static int drawn_style = -1;
         pad_overlay_poll();
+        if (s_active && mvc2_prompt_style() * 8 + mvc2_prompt_pad_style() != drawn_style) {   /* another device: redraw */
+            drawn_style = mvc2_prompt_style() * 8 + mvc2_prompt_pad_style();
+            draw();
+        }
         if (!s_active || !game || IsIconic(game))
             return;
         if (s_win && !IsWindowVisible(s_win)) {     /* hidden behind our back: show it again, on top */
@@ -1740,12 +2096,13 @@ static void tick(void)
             s_cw = 0;
         }
         GetClientRect(game, &cr);
-        ClientToScreen(game, &o);
+        game_origin(game, &o);
         if (s_settings) {                           /* the search's progress; a server found goes into the address */
             static int last_n = -1;
             int st = mvc2_find_state(), n = mvc2_find_count();
             if (st != s_find_seen || n != last_n) {
-                if (s_find_seen == 1 && st == 2 && n && (s_search_user || !s_addr_txt[0])) found_fill(0);
+                if (s_find_seen == 1 && st == 2 && n && (s_search_user || !s_addr_txt[0] || !_stricmp(s_addr_txt, "public")))
+                    found_fill(0);                      /* "public": the public server, by its name once it answers */
                 if (st == 2) s_search_user = 0;
                 s_find_seen = st; last_n = n;
                 draw();
@@ -1766,6 +2123,7 @@ static void tick(void)
         return;
     }
     wait_tick();
+    pause_tick();
     if (s_unblock_wait) {                           /* the press that closed it is not also a press in the game */
         XINPUT_STATE st;
         if (xbox_InputHostState(0, &st) != ERROR_SUCCESS
@@ -1868,7 +2226,8 @@ void mvc2_overlay_init(void)
     if (s_smooth < 0 || s_smooth > 2) s_smooth = 0;
     s_sharpen = cfg_get("sprite_sharpen", 0);
     if (s_sharpen < 0 || s_sharpen > 2) s_sharpen = 0;
-    mvc2_video_request(s_scale, s_hires, s_sprite, s_smooth, s_sharpen);
+    s_auto = cfg_get("online_auto", 1) != 0;
+    video_send();
     xbox_input_back_start = 1;
     s_prev_fullscreen_changed = xbox_fb_fullscreen_changed;
     xbox_fb_fullscreen_changed = fullscreen_changed;

@@ -377,6 +377,7 @@ static void state_json(Buf *b, const Account *a)
     jkv_int(b, "chat_strikes", S.chat_strikes, 1);
     jkv_int(b, "chat_mute_mins", S.chat_mute_mins, 1);
     jkv_int(b, "chat_no_links", S.chat_no_links, 1);
+    jkv_int(b, "chat_filter", S.chat_filter, 1);
     jkv_int(b, "select_secs", S.select_secs, 1);
     jkv_int(b, "start_secs", S.start_secs, 1);
     jkv_int(b, "match_mins", S.match_mins, 1);
@@ -390,6 +391,9 @@ static void state_json(Buf *b, const Account *a)
     jkv_int(b, "unlock_all", S.unlock_all, 1);
     jkv_int(b, "auto_versus", S.auto_versus, 1);
     jkv_int(b, "resume_secs", S.resume_secs, 1);
+    jkv_int(b, "early_leave_secs", S.early_leave_secs, 1);
+    jkv_int(b, "winner_secs", S.winner_secs, 1);
+    jkv_int(b, "pause_secs", S.pause_secs, 1);
     jkv_str(b, "stages", S.stages, 1);
     jkv_str(b, "build", g_room_build, 1);
     buf_add(b, "},\"people\":[", 12);
@@ -407,6 +411,8 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "waiting", g_champ == c->num, 1);
         jkv_int(b, "muted", c->muted, 1);
         jkv_int(b, "away", c->away, 1);
+        jkv_int(b, "slow_pc", c->slow_pc, 1);
+        jkv_int(b, "weak", c->weak, 1);
         jkv_int(b, "line", line_pos(c->num) + 1, 1);
         jkv_str(b, "ip", c->ip, 1);
         jkv_str(b, "install", c->install, 1);
@@ -531,8 +537,8 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
     if (!strcmp(act, "void")) { if (g_m.state == MS_NONE) return "no match is on"; act_void(a->name); return NULL; }
     if (!strcmp(act, "set")) {
         static const char *allowed[] = { "name", "max_players", "streak_cap", "select_secs", "start_secs", "match_mins", "motd",
-                                         "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "auto_versus", "stages",
-                                         "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links" };
+                                         "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "early_leave_secs", "winner_secs", "pause_secs", "auto_versus", "stages",
+                                         "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links", "chat_filter" };
         size_t i;
         if (!is_op(a)) return "only the operator can change settings";
         form_get(body, "key", v2, sizeof v2);
@@ -826,6 +832,31 @@ static void web_request(WebConn *w, const char *head, const char *body)
         snprintf(w->tok, sizeof w->tok, "%s", tok);
         w->last_hash = 0;
         w->t_alive = 0;
+        return;
+    }
+    if (!strcmp(path, "/api/words")) {                    /* the chat's word list (chat_words.txt): the operator's */
+        if (!is_op(a)) { web_err(w, 403, "only the operator can change the word list"); return; }
+        if (!strcmp(method, "POST")) {
+            char *t = (char *)calloc(1, 65536);
+            int ok;
+            if (!t) { web_err(w, 500, "out of memory"); return; }
+            form_get(body, "text", t, 65536);
+            ok = words_save(t);
+            free(t);
+            if (!ok) { web_err(w, 500, "the list could not be saved"); return; }
+            action_log(a->name, "changed the chat's word list (%d words)", g_nwords);
+        } else if (strcmp(method, "GET")) { web_err(w, 404, "not found"); return; }
+        {
+            Buf b = { 0 };
+            char *t = words_text();
+            buf_add(&b, "{\"ok\":true", 10);
+            jkv_str(&b, "text", t ? t : "", 1);
+            jkv_int(&b, "words", g_nwords, 1);
+            buf_add(&b, "}", 1);
+            web_send(w, 200, "application/json", b.p, b.n, NULL);
+            buf_free(&b);
+            free(t);
+        }
         return;
     }
     if (!strncmp(path, "/api/history/", 13) && !strcmp(method, "GET")) { history_get(w, a, path + 13); return; }

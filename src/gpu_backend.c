@@ -1588,6 +1588,11 @@ static void gb_flip_impl(void)
     if (!s_inited || s_failed) return;
     s_frame++; s_tick++; st_flips++;
     s_frame_for_grave = s_frame;
+    {   /* MVC2_SLOW_VIDEO=<ms> (tests): a slow graphics card, that long a frame for each step of the picture settings */
+        static int slow = -1;
+        if (slow < 0) slow = getenv("MVC2_SLOW_VIDEO") ? atoi(getenv("MVC2_SLOW_VIDEO")) : 0;
+        if (slow) Sleep((DWORD)(slow * ((s_scale - 1) + (s_sf ? 1 : 0))));
+    }
     {   /* MVC2_PACE=1: how many 60 Hz ticks each frame took, every 600 frames, and each frame of 3 or more */
         extern uint32_t xbox_VblankCount(void);
         static int on = -1; static uint32_t pv; static LARGE_INTEGER pq, qf; static unsigned hist[5], n; static double worst;

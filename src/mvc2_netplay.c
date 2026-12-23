@@ -25,6 +25,7 @@
  *   MVC2_NET=host:<port> | join:<address>:<port>     two-player rollback netplay over UDP
  *   MVC2_NET_DELAY=<frames>   input delay in a match (default 2), MVC2_NET_MAXRB=<frames> rollback window (default 7)
  *   MVC2_NET_MENURB=1         roll back in menus too (default: matches only, the rest in lockstep)
+ *   MVC2_NET_WALK=<n>        the walk to a room match's character select runs n times as fast (default 8; 1: real time)
  *   MVC2_NET_TURBO=1          never wait for vblank (tests run as fast as the machine can)
  *   MVC2_NET_RANGES / MVC2_NET_EXCLUDE   lo-hi,lo-hi (guest VA, hex): override what a state contains
  *   MVC2_NET_DRAWRESIM=1      draw re-simulated frames too (diagnosis)
@@ -55,7 +56,7 @@
 #pragma comment(lib, "shell32.lib")
 
 extern ptrdiff_t g_xbox_mem_offset;
-extern __declspec(thread) uint32_t g_esp;
+extern __declspec(thread) uint32_t g_esp, g_eax;
 extern void sub_0004A9E0(void);
 extern void sub_00285ED0(void);
 
@@ -496,11 +497,18 @@ static int   s_draw_resim;                    /* MVC2_NET_DRAWRESIM=1: re-simula
 extern volatile int xbox_nv2a_skip_draws;     /* runtime patch 0036 */
 extern int mvc2_gpu_drain(unsigned ms);       /* recomp_manual.c */
 
+/* The walk from the boot to the character select (auto_versus) faster than real time: both players' inputs are known in
+ * advance and the room's screen covers the game. MVC2_NET_WALK: the speed (1: real time); MVC2_NET_WALK_QUIET: frames
+ * without loading before it is fast. walk_now, below. */
+#define WALK_FAST_END 3180u                   /* real time again before the character select opens */
+static int s_walk, s_walk_speed = 8, s_walk_quiet = 30;
+
 int mvc2_net_fast(void)
 {
-    return s_fast || (s_turbo && GetCurrentThreadId() == s_main_tid);
+    return s_fast || ((s_turbo || s_walk) && GetCurrentThreadId() == s_main_tid);
 }
 
+static void pause_close(uint32_t f);
 static double s_drain_ms, s_fast_ms;            /* time spent waiting for the GPU / running re-run frames */
 static uint32_t s_fast_frames;
 static double now_ms(void)
@@ -559,7 +567,7 @@ static void run_one(int fast, uint32_t f)
     }
     ops = xbox_file_ops_all;
     if (!fast) s_safe[f % RING] = (uint8_t)safe_now(f);
-    if (fast && !s_draw_resim) {
+    if ((fast && !s_draw_resim) || s_walk) {
         if (!xbox_nv2a_skip_draws) { mvc2_gpu_drain(100); xbox_nv2a_skip_draws = 1; s_drain_ms += now_ms() - t0; t0 = now_ms(); }
     } else
         xbox_nv2a_skip_draws = 0;
@@ -567,6 +575,12 @@ static void run_one(int fast, uint32_t f)
     s_run_frame = f;
     s_snd_pass++;
     if (!fast && s_snd[f % RING].frame != f) { s_snd[f % RING].frame = f; s_snd[f % RING].n = 0; }
+    pause_close(f);
+    {   /* MVC2_NET_BREAK=<frame> (tests): this game goes out of step there, for the server's check to find */
+        static int at = -1;
+        if (at < 0) { const char *v = getenv("MVC2_NET_BREAK"); at = v ? atoi(v) : 0; }
+        if (at && f == (uint32_t)at && rng_seed()) *rng_seed() ^= 0x5A5Au;
+    }
     g_esp -= 4;
     G32(g_esp) = FRAME_RET;
     sub_0004A9E0();
@@ -661,7 +675,7 @@ static uint32_t build_id(void) { return mvc2_net_build_id(); }
 
 /* MVC2_NET_SIMLAG=<ms>[:<jitter ms>], MVC2_NET_SIMLOSS=<percent>: a bad connection, for testing on one PC. */
 static int s_simlag, s_simjit, s_simloss;
-typedef struct { DWORD due; Pkt k; } Delayed;
+typedef struct { DWORD due; Pkt k; struct sockaddr_in to; } Delayed;
 static Delayed s_dq[256];
 static int s_dq_n;
 static uint32_t s_simrand = 12345;
@@ -672,7 +686,7 @@ static void net_flush(void)
     DWORD now = GetTickCount();
     while (i < s_dq_n) {
         if ((int32_t)(now - s_dq[i].due) >= 0) {
-            sendto(s_sock, (const char *)&s_dq[i].k, (int)sizeof s_dq[i].k, 0, (struct sockaddr *)&s_peer, sizeof s_peer);
+            sendto(s_sock, (const char *)&s_dq[i].k, (int)sizeof s_dq[i].k, 0, (struct sockaddr *)&s_dq[i].to, sizeof s_dq[i].to);
             s_dq[i] = s_dq[--s_dq_n];
         } else i++;
     }
@@ -699,11 +713,24 @@ void mvc2_net_title(const char *s) { note("%s", s); }
 
 /* For the F1 menu (mvc2_overlay.c). A session is on from the start until the connection is lost. */
 int mvc2_net_session(void) { return s_mode == M_NET; }
+/* For the rumble (mvc2_vibrate.c): -1 not an online match, 0 or 1 this PC's player in it, 2 a spectator. For good, once
+ * it was one: the match decided, the game goes on by itself, but is still that match's. */
+int mvc2_net_seat(void)
+{
+    static int seat = -1;
+    if (s_mode == M_NET) seat = s_local_p; else if (s_mode == M_WATCH) seat = 2;
+    return seat;
+}
 int mvc2_net_offline(void) { return s_mode == M_OFF; }
 /* A session still waiting for the other player (the game does not advance meanwhile): 1 hosting, 2 joining, else 0. */
 int mvc2_net_waiting(void) { return s_mode == M_NET && !s_connected ? (s_is_host ? 1 : 2) : 0; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
+uint32_t mvc2_net_frame_seen(void) { return *(volatile uint32_t *)&s_frame; }   /* any thread (the freeze watch) */
+/* For the freeze watch: counts while a session's main loop turns, whether a frame runs or it waits for the other player
+ * (who may have left) or for the host's inputs. A game that is really frozen does not get here. */
+static volatile uint32_t s_turns;
+uint32_t mvc2_net_turns(void) { return s_turns; }
 
 /* The game's GetLocalTime (sub_001EC420 calls it in place of sub_0020D465, scripts/patch_gen.ps1): the Clock tower
  * stages set their clock's hands from it. Two PCs' clocks differ by a second or so, and the hands then differed in the
@@ -791,7 +818,7 @@ static void auto_delay_tick(void)
  * the match. The server answers "MVPE" with the other player's address and port as it sees them, which is the
  * address their router shows the internet. The host sends small "MVPP" packets there, which opens its own router for
  * the joiner's hellos (hole punching); the joiner says hello both to the address the server gave first (the host's
- * own port, which works on a network or with a port forward) and to that one. Not connected 5 s after the server
+ * own port, which works on a network or with a port forward) and to that one. Not connected 2.5 s after the server
  * gave the host's address (the host is up): the joiner also says hello to the server, which then relays the two
  * players' packets to each other (only theirs, for that match). MVC2_NET_RELAY=1 (tests): the relay only. */
 static void net_send(int type);
@@ -844,12 +871,16 @@ static void lob_tick(void)
         struct sockaddr_in keep = s_peer;
         s_peer = s_pub; net_send(P_HELLO); s_peer = keep;
     }
-    if (s_lob_relay_only || (s_pub_on && now - s_lob_t0 > 5000)) {        /* the host is up: 5 s to connect directly */
+    if (s_lob_relay_only || (s_pub_on && now - s_lob_t0 > 2500)) {        /* the host is up: 2.5 s to connect directly */
         struct sockaddr_in keep = s_peer;
         if (!s_lob_relay_told++) logf_("no direct connection yet: also through the lobby server (relay)");
         s_peer = s_lob; net_send(P_HELLO); s_peer = keep;
     }
 }
+
+/* The frames whose inputs are neutral on both sides from the start: the delay's, and the first one at least. With a delay
+ * of 0 there was none, and in lockstep each game waited for the other's input of frame 0 for good. */
+static uint32_t first_frames(void) { return s_delay > 0 ? (uint32_t)s_delay : 1u; }
 
 static void net_send(int type)
 {
@@ -872,6 +903,7 @@ static void net_send(int type)
     if (s_simloss && (int)(simrand() % 100u) < s_simloss) return;
     if (s_simlag && s_dq_n < 256) {
         s_dq[s_dq_n].due = GetTickCount() + (DWORD)s_simlag + (s_simjit ? simrand() % (uint32_t)s_simjit : 0u);
+        s_dq[s_dq_n].to = s_peer;                                 /* the relay or the peer: s_peer may change by then */
         s_dq[s_dq_n++].k = k;
         net_flush();
         return;
@@ -955,9 +987,9 @@ static void net_poll(void)
                 if (k.delay <= 10 && (int)k.delay != s_delay) {   /* the host's delay: neutral first frames again */
                     s_delay = (int)k.delay;
                     for (g = 0; g < 16; g++) s_known[0][g] = s_known[1][g] = 0;
-                    for (g = 0; g < (uint32_t)s_delay; g++) { in_set(0, g, 0); in_set(1, g, 0); }
-                    s_remote_confirmed = (uint32_t)s_delay;
-                    s_local_next = (uint32_t)s_delay;
+                    for (g = 0; g < first_frames(); g++) { in_set(0, g, 0); in_set(1, g, 0); }
+                    s_remote_confirmed = first_frames();
+                    s_local_next = first_frames();
                 }
                 memcpy(s_tmpl, k.tmpl, 4);
                 s_have_tmpl = 1;
@@ -992,12 +1024,100 @@ static uint32_t remote_input(uint32_t f)
     return 0;
 }
 
+/* ---- a pause in a match ------------------------------------------------------------------------------------------
+ * Start in a fight opens the game's pause menu (0x5FA280: the player who paused, 1 or 2; 0 none), for as long as that
+ * player likes. In a session it is theirs alone (the other player's buttons do nothing), for at most s_pause_secs (the
+ * room's pause_secs), and has two items, CONTINUE and BUTTON CONFIG (mvc2_net_no_mode_menu). Continue, or Start, does not close it at once: the game's own close (sub_001DBE80, scripts/patch_gen.ps1) only asks for it here
+ * (mvc2_net_pause_close); then, as when the time is up, there are 3 seconds, counted on both screens, and it is closed
+ * from whatever page it is on (pause_close). All of it follows from the match's state and the inputs, by frame, so every
+ * PC does the same, the spectators too; a rollback works it out again. */
+#define PAUSE_BLOCK 0x005FA280u              /* +0 the player; +2.. the menu's page, cursor and animation */
+#define PAUSE_COUNT 180u                     /* frames from "resume" to play */
+typedef struct { uint32_t frame, since; uint8_t phase, by, ask; } PauseRow;      /* phase: 0 play, 1 paused, 2 counting down */
+static PauseRow s_pz[RING];
+static int s_pause_secs = 30, s_pause_closing;
+void mvc2_net_pause_limit(int secs) { s_pause_secs = secs < 5 ? 5 : secs > 300 ? 300 : secs; }
+static void pause_hold(uint32_t f)           /* the buttons that do nothing in frame f, by its row (pause_rule) */
+{
+    const PauseRow *r = &s_pz[f % RING];
+    if (r->frame != f || !r->phase) return;
+    s_cur_in[2 - r->by] = 0;                 /* the other player */
+    if (r->phase == 2) s_cur_in[r->by - 1] = 0;
+}
+static void pause_rule(uint32_t f)           /* before frame f runs, its inputs in s_cur_in: once a run (the menu may close in it) */
+{
+    PauseRow *r = &s_pz[f % RING], p = s_pz[(f + RING - 1) % RING];
+    uint8_t by = GP(PAUSE_BLOCK)[0] & 3u;
+    if (p.frame + 1 != f) memset(&p, 0, sizeof p);
+    memset(r, 0, sizeof *r);
+    r->frame = f; r->since = f;
+    if (by < 1 || by > 2 || !match_mode()) return;
+    r->by = by;
+    if (p.phase && p.by == by) { r->phase = p.phase; r->since = p.since; }
+    else r->phase = 1;
+    if (r->phase == 1 && (p.ask || f - r->since >= (uint32_t)s_pause_secs * 60u)) { r->phase = 2; r->since = f; }
+    pause_hold(f);
+}
+int mvc2_net_pause_close(void)               /* the game is about to close its pause menu: 1, not now */
+{
+    PauseRow *r = &s_pz[s_run_frame % RING];
+    if ((s_mode != M_NET && s_mode != M_WATCH) || s_pause_closing || r->frame != s_run_frame || !r->phase) return 0;
+    r->ask = 1;
+    return 1;
+}
+/* COMMAND LIST and MODE MENU, the way out of the match, are not in the pause menu of a session. */
+int mvc2_net_no_mode_menu(void) { return s_mode == M_NET || s_mode == M_WATCH; }
+static void pause_close(uint32_t f)          /* in run_one, before the frame: the 3 seconds are over */
+{
+    extern void sub_001DBE80(void);
+    const PauseRow *r = &s_pz[f % RING];
+    static const uint8_t page[] = { 2, 3, 0x0C, 0x0D, 0x0E, 0x0F, 0x18, 0x19, 0x1A, 0x22, 0x23 };   /* as when it opens (sub_001DBDC0) */
+    size_t i;
+    uint32_t keep = g_eax;
+    if ((s_mode != M_NET && s_mode != M_WATCH) || r->frame != f || r->phase != 2 || f - r->since < PAUSE_COUNT) return;
+    for (i = 0; i < sizeof page; i++) GP(PAUSE_BLOCK + page[i])[0] = 0;
+    s_pause_closing = 1;
+    g_eax = PAUSE_BLOCK;
+    g_esp -= 4;
+    G32(g_esp) = FRAME_RET;
+    sub_001DBE80();
+    g_eax = keep;
+    s_pause_closing = 0;
+}
+/* For the pause box: 0 not paused, 1 paused, 2 play is about to go on; by whom (0, 1) and the seconds left. */
+int mvc2_net_pause(int *by, int *secs)
+{
+    const PauseRow *r = &s_pz[(s_frame + RING - 1) % RING];
+    uint32_t past, all;
+    if ((s_mode != M_NET && s_mode != M_WATCH) || !s_frame || r->frame + 1 != s_frame || !r->phase) return 0;
+    past = r->frame - r->since;
+    all = r->phase == 1 ? (uint32_t)s_pause_secs * 60u : PAUSE_COUNT;
+    *by = r->by - 1;
+    *secs = past >= all ? 0 : (int)((all - past + 59) / 60);
+    return r->phase == 2 && !*secs ? 0 : r->phase;
+}
+
+static void pause_log(void)                  /* once a real frame: when a pause begins and ends */
+{
+    extern void mvc2_buttons_keep(int side);
+    static int was, who;
+    int by = 0, secs = 0, now = mvc2_net_pause(&by, &secs);
+    if (now) who = by;
+    if (now == was) return;
+    if (!now && s_mode == M_NET && who == s_local_p) mvc2_buttons_keep(who);   /* Button Config, changed in the pause */
+    if (now == 1) logf_("pause: player %d paused at frame %u (at most %d s)", by + 1, s_frame, s_pause_secs);
+    else logf_(now ? "pause: play goes on in 3 s, frame %u" : "pause: over at frame %u", s_frame);
+    was = now;
+}
+int mvc2_net_pause_mine(int by) { return s_mode == M_NET && by == s_local_p; }
+
 static void set_frame_inputs(uint32_t f)
 {
     uint32_t r = remote_input(f), l = in_has(s_local_p, f) ? s_in[s_local_p][f % RING] : 0;
     s_cur_in[s_local_p] = l;
     s_cur_in[1 - s_local_p] = r;
     s_used[f % RING] = r;
+    pause_rule(f);
 }
 
 /* The local pad of a real frame: player 1 of this PC plays as the netplay player of this PC. */
@@ -1030,28 +1150,50 @@ static const struct { uint16_t frame, in; } AUTO_VS[] = {
     {0, 0x0}, {1789, 0x8000}, {1791, 0x0}, {1855, 0x10}, {1864, 0x0}, {1950, 0x8000}, {1952, 0x0}, {2029, 0x10},
     {2038, 0x0}, {2124, 0x8000}, {2128, 0x0}, {2209, 0x10}, {2218, 0x0}, {2779, 0x8}, {2791, 0x0}, {2959, 0x10},
     {2971, 0x0}, {3180, 0x8}, {3188, 0x0}, {3242, 0x10}, {3254, 0x0},
+    {3312, 0x10}, {3320, 0x0},               /* closes the record card (WIN / LOSE / DRAW / HANDICAP), which has no timer */
 };
-#define AUTO_VS_END 3300u
+#define AUTO_VS_END 3360u
 #define AUTO_VS_BOTH 3242u                   /* from here both players press: A opens the character select */
 static int s_auto_vs;
 void mvc2_net_auto_versus(int on) { s_auto_vs = on != 0; }
 int mvc2_net_auto_versus_busy(void) { return s_auto_vs && s_mode == M_NET && s_frame < AUTO_VS_END; }
-static uint32_t auto_vs_input(uint32_t f)
+static uint32_t auto_vs_in(int player, uint32_t f)
 {
     uint32_t in = 0;
     size_t i;
-    if (s_local_p != 0 && f < AUTO_VS_BOTH) return 0;
+    if (player != 0 && f < AUTO_VS_BOTH) return 0;
     for (i = 0; i < sizeof AUTO_VS / sizeof AUTO_VS[0] && AUTO_VS[i].frame <= f; i++) in = AUTO_VS[i].in;
     return in;
 }
+static uint32_t auto_vs_input(uint32_t f) { return auto_vs_in(s_local_p, f); }
 
+static int walk_now(void)
+{
+    return s_auto_vs && s_mode == M_NET && s_connected && s_walk_speed > 1 && s_frame < WALK_FAST_END &&
+           s_frame - s_last_load >= (uint32_t)s_walk_quiet;
+}
+/* Holds the walk to its speed: loader and sound threads keep running in real time beside it. */
+static void walk_pace(void)
+{
+    static double next;
+    double t = now_ms(), step = 1000.0 / (60.0 * s_walk_speed);
+    if (next < t - 20.0 || next > t + 100.0) next = t;
+    while (now_ms() < next) Sleep(next - now_ms() > 2.0 ? 1 : 0);
+    next += step;
+}
+
+#define WALK_AHEAD 24                         /* the walk's inputs are known: sent this many frames ahead */
+static void pause_rule(uint32_t f);
+static void pause_hold(uint32_t f);
 static int net_delay_now(void)
 {
     int d = s_delay;
+    if (s_auto_vs && s_walk_speed > 1 && s_frame + WALK_AHEAD < AUTO_VS_BOTH) return WALK_AHEAD;
     if (!safe_now(s_frame) && s_rtt) {
         int need = (int)((s_rtt / 2 + 16) / 17) + 1;      /* one way, in frames, and one to spare */
         if (need > d) d = need > 8 ? 8 : need;
     }
+    if (d < 1 && !safe_now(s_frame)) d = 1;       /* lockstep: the next frame's input must be on its way */
     return d;
 }
 
@@ -1070,12 +1212,38 @@ void mvc2_net_local_input(uint32_t p0, uint32_t p1)
      * receiver takes inputs by frame number, so each PC may change its own delay at any frame. */
     f = s_frame + (uint32_t)net_delay_now();
     if (s_feed || s_fuzz) p0 = test_input(s_local_next <= f ? f : s_local_next, p0);
+    {   /* MVC2_PAUSETEST=<side>:<frames into the fight>:<frames after>=<buttons, hex>,... (tests): that player pauses,
+         * then presses those, 4 frames each; nothing else from them for 1200 frames */
+        static uint32_t on;
+        static const char *pt;
+        static int read, sd, at, at_n;
+        if (!read++ && (pt = getenv("MVC2_PAUSETEST")) != NULL && sscanf(pt, "%d:%d:%n", &sd, &at, &at_n) < 2) pt = NULL;
+        if (pt && match_mode() && sd == s_local_p) {
+            uint32_t k;
+            if (!on) on = s_frame;
+            k = s_frame - on;
+            if (k >= (uint32_t)at && k < (uint32_t)at + 1200u) {
+                const char *q = pt + at_n;
+                p0 = k < (uint32_t)at + 4u ? 0x8000u : 0;
+                while (q && *q) {
+                    char *e;
+                    uint32_t w = (uint32_t)strtoul(q, &e, 10), b = *e == '=' ? (uint32_t)strtoul(e + 1, NULL, 16) : 0;
+                    if (k >= (uint32_t)at + w && k < (uint32_t)at + w + 4u) p0 = b;
+                    q = strchr(q, ',');
+                    if (q) q++;
+                }
+            }
+        }
+    }
     if (s_auto_vs) {                          /* the walk to the character select wins over a test feed meanwhile */
         uint32_t af = s_local_next <= f ? f : s_local_next;
         if (af < AUTO_VS_END) p0 = auto_vs_input(af);
     }
     if (s_local_next <= f) {
-        while (s_local_next < f) { in_set(s_local_p, s_local_next, s_local_last_in); s_local_next++; }   /* delay grew */
+        while (s_local_next < f) {                /* delay grew */
+            in_set(s_local_p, s_local_next, s_auto_vs && s_local_next < AUTO_VS_END ? auto_vs_input(s_local_next) : s_local_last_in);
+            s_local_next++;
+        }
         in_set(s_local_p, f, p0);
         s_local_next = f + 1;
         s_local_last_in = p0;
@@ -1086,7 +1254,14 @@ void mvc2_net_local_input(uint32_t p0, uint32_t p1)
         s_local_next++;
         s_local_last_in = p0;
     }
-    if (in_has(s_local_p, s_frame)) s_cur_in[s_local_p] = s_in[s_local_p][s_frame % RING];
+    if (in_has(s_local_p, s_frame)) {         /* with no input delay this frame's own input is only known now */
+        s_cur_in[s_local_p] = s_in[s_local_p][s_frame % RING];
+        s_cur_in[1 - s_local_p] = s_used[s_frame % RING];
+        /* A pause holds this player's buttons too: as pause_rule settled it before the frame, not worked out again. In the
+         * frame that ends the 3 seconds the menu has closed by now, and a button held just then went through here, but not
+         * in a spectator's game, nor when a rollback ran the frame again. */
+        pause_hold(s_frame);
+    }
     (void)p1;
 }
 
@@ -1179,13 +1354,19 @@ static void hash_note(uint32_t f, uint64_t h)
     memmove(s_hash_val + 1, s_hash_val, sizeof s_hash_val[0] * 7);
     s_hash_frame[0] = f;
     s_hash_val[0] = h;
+    { extern void mvc2_room_hash(uint32_t f, uint64_t h); mvc2_room_hash(f, h); }   /* a room's server compares them all */
     mvc2_net_hash_check(f, h, 0);
 }
 
+static double s_walk_t0;                      /* when the two games connected */
 static void net_frame(void)
 {
     uint32_t f;
     DWORD t0;
+    static double frame_start;                /* when the last frame ran, if nothing held this one since */
+    double prev = frame_start;
+    int again = 0;
+    frame_start = 0;
     net_flush();
     net_poll();
     if (!s_connected) {                       /* waiting for the other player: the game does not advance */
@@ -1198,6 +1379,21 @@ static void net_frame(void)
         wait_vblank();
         return;
     }
+    if (!s_walk_t0) s_walk_t0 = now_ms();
+    /* The match is decided and reported (mvc2_room.c): nothing depends on the other game any more. When the room covers
+     * this one, or the other has been silent for half a second (it closed, or the server's relay ended with the match),
+     * this game goes on by itself. It used to wait here 15 s for the other: the finish stood still, and no frame ran, so
+     * the pads were not read and X on the winner's screen did nothing. */
+    {
+        extern int mvc2_room_match_done(void);        /* 1 the result is sent, 2 the room covers this game */
+        int over = mvc2_room_match_done();
+        if (over == 2 || (over && s_last_rx && GetTickCount() - s_last_rx > 500)) {
+            logf_("the match is over: this game goes on by itself from frame %u", s_frame);
+            s_mode = M_OFF;
+            run_one(0, s_frame);
+            return;
+        }
+    }
     /* The other player is gone: the game goes on offline, with this PC's pads as they are. */
     if (s_last_rx && GetTickCount() - s_last_rx > 15000) {
         logf_("no packets from the peer for 15 s at frame %u: netplay ended, playing offline", s_frame);
@@ -1206,6 +1402,17 @@ static void net_frame(void)
         run_one(0, s_frame);
         return;
     }
+    s_walk = walk_now();
+    if (s_walk) {                             /* the walk, fast: only the peer's inputs hold it back */
+        static DWORD sent;
+        if (!in_has(1 - s_local_p, s_frame)) {
+            s_stats_stall++;
+            if (GetTickCount() - sent >= 8) { sent = GetTickCount(); net_send(P_INPUT); }
+            Sleep(1);
+            return;
+        }
+        walk_pace();
+    } else
     /* Too far ahead of the peer: hold this frame. Also slow down a little when ahead on average. */
     if (s_frame >= s_remote_confirmed + (uint32_t)s_maxrb ||
         ((int32_t)(s_frame - s_remote_frame) - s_remote_adv >= 2 && (s_frame % 6) == 0)) {
@@ -1231,6 +1438,7 @@ static void net_frame(void)
             if (loads_between(from, s_frame) && across++ < 20)
                 logf_("rollback from %u to %u crosses a frame that loaded a file", s_frame, from);
             s_stats_rb++;
+            again = 1;
             s_stats_rbframes += s_frame - from;
             for (f = from; f < s_frame; f++) {
                 if (f != from) state_save(f);
@@ -1258,6 +1466,12 @@ static void net_frame(void)
             note("Netplay: player %d, ping %u ms, delay %d%s", s_local_p + 1, s_rtt, net_delay_now(), s_delay_auto ? " (auto)" : "");
         }
     }
+    if (!s_walk) {   /* this PC's own speed, for the picture (mvc2_overlay.c): not a wait, a load or frames run again */
+        extern void mvc2_auto_frame(double ms);
+        double t = now_ms();
+        if (prev > 0 && !again && s_frame - s_last_load >= LOAD_QUIET && s_frame > AUTO_VS_END) mvc2_auto_frame(t - prev);
+        frame_start = again ? 0 : t;
+    }
     s_capture = 1;
     set_frame_inputs(s_frame);                /* local input of this frame was captured s_delay frames ago */
     run_one(0, s_frame);
@@ -1265,7 +1479,9 @@ static void net_frame(void)
     s_frame++;
     if (s_frame > s_delay && in_has(1 - s_local_p, s_frame - 1) && s_used[(s_frame - 1) % RING] == s_in[1 - s_local_p][(s_frame - 1) % RING])
         dump_state(s_frame - 1);            /* only frames that ran with the real remote input */
-    net_send(P_INPUT);
+    if (!s_walk || s_frame % 4 == 0) net_send(P_INPUT);
+    if (s_auto_vs && (s_frame == WALK_FAST_END || s_frame == AUTO_VS_END))
+        logf_("walk: frame %u %.1f s after connecting", s_frame, (now_ms() - s_walk_t0) / 1000.0);
     if (s_frame % 600 == 0)
         logf_("frame %u: remote confirmed %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms, read waits %u (%u ms, %u too long)",
               s_frame, s_remote_confirmed, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0, s_lw_waits, s_lw_ms,
@@ -1294,6 +1510,59 @@ void mvc2_net_read_poll(uint32_t req)
     s_lw_waits++;
     s_lw_ms += GetTickCount() - t0;
     if ((int8_t)GP(req + 1)[0] == 2 && s_lw_timeouts++ < 10) logf_("frame %u: a read was still in flight after 3 s", s_frame);
+}
+
+/* Before it reads a sound bank, the game waits until its music player (ADX, 0x5C9B1C) is not preparing a track
+ * (sub_001E7540: the status is not 1 or 2), for the disc drive's sake: once a frame in the loader's sound channel
+ * (sub_000196F0), in a loop in the loads the game waits for (sub_00019480). The player prepares on its own thread, in real
+ * time, so the bank's load, and all that is queued behind it, fell on another frame from PC to PC: 1 to 14 frames in the
+ * boot and at the character select. No test game went out of step by it, but nothing should run by the clock here. In a
+ * session it is always ready: the game reads banks while music plays anyway. Called from the top of the generated sub_001E7540 (scripts/patch_gen.ps1); -1: the game's own check.
+ * MVC2_NET_MUSICWAIT (tests): 0 the game's own check, late:<n> the same with up to n polls more. */
+int mvc2_net_music_ready(void)
+{
+    static int mode = -1;
+    static uint32_t late, left, rnd;
+    if ((s_mode != M_NET && s_mode != M_WATCH) || GetCurrentThreadId() != s_main_tid) return -1;
+    if (mode < 0) {
+        const char *v = getenv("MVC2_NET_MUSICWAIT");
+        mode = !v ? 1 : 0;
+        if (v && !strncmp(v, "late:", 5)) late = (uint32_t)atoi(v + 5);
+        rnd = GetCurrentProcessId() * 2654435761u | 1u;
+    }
+    if (mode) return 1;
+    if (late) {
+        if (!left) { rnd = rnd * 1664525u + 1013904223u; left = 1 + (rnd >> 8) % late; }
+        if (--left) return 0;
+    }
+    return -1;
+}
+
+/* MODE SELECT (Normal or Easy), a player's last step on the select screen: not asked in a session, both are Normal. From
+ * the step before it (sub_00170B10, scripts/patch_gen.ps1), which then ends the player's selection as it does in the
+ * modes without the question. The choice is in the match settings, 0x6555E0 + 0x10A, u16 per player: 1 Normal, 0 Easy. */
+int mvc2_net_mode_normal(uint32_t sel)
+{
+    if (s_mode != M_NET && s_mode != M_WATCH) return 0;
+    *(uint16_t *)GP(0x006556EAu + 2u * (GP(sel + 0x540u)[0] & 1u)) = 1;
+    return 1;
+}
+
+/* A team of three different characters: the game's own rule, which it drops once everything is unlocked (sub_0016E2B0,
+ * sub_0016FD40, scripts/patch_gen.ps1). Kept in a session, for each player's own team; both may have the same one. */
+int mvc2_net_no_repeats(void)               /* MVC2_NET_REPEATS=1 (tests): repeats allowed */
+{
+    return (s_mode == M_NET || s_mode == M_WATCH) && !getenv("MVC2_NET_REPEATS");
+}
+
+/* The save screens' timer (sub_001EC470, scripts/patch_gen.ps1): in a session the time is the frame's, 60 a second. By
+ * the clock, the boot's 3.2 s save message ended on another frame on a PC that ran slower or faster than real time, and
+ * the presses of the walk to the character select then landed in another menu. */
+int mvc2_net_ticks(uint32_t *ms)
+{
+    if ((s_mode != M_NET && s_mode != M_WATCH) || GetCurrentThreadId() != s_main_tid) return 0;
+    *ms = (uint32_t)((uint64_t)s_run_frame * 1000u / 60u) + 1000u;
+    return 1;
 }
 
 static int loads_between(uint32_t a, uint32_t b)   /* any loading frame in [a, b) */
@@ -1416,11 +1685,48 @@ static void desync_ring_write(void)
     logf_("desync ring: the states of the last %u confirmed frames are in %s", s_ring_n, s_dump_dir);
 }
 
+/* MVC2_NET_TRACE=<file>: every dword of the state that changed, frame by frame (only frames that ran with both real
+ * inputs), so two runs of a match can be compared to the first frame and address that differ. Tests only. The file:
+ * "MVTR", then per frame: frame, in0, in1, rand seed, file operations so far, read waits so far, n, n * (address, value). */
+static void trace_state(uint32_t f)
+{
+    static FILE *o;
+    static int tried;
+    static uint8_t *old;
+    static uint32_t *out;
+    uint32_t n = 0, head[7];
+    size_t off = 0;
+    int i;
+    if (!tried) {
+        const char *v = getenv("MVC2_NET_TRACE");
+        tried = 1;
+        if (v && (old = (uint8_t *)calloc(1, s_state_size)) != NULL && (out = (uint32_t *)malloc(s_state_size * 2)) != NULL &&
+            (o = fopen(v, "wb")) != NULL) { setvbuf(o, NULL, _IOFBF, 1 << 20); fwrite("MVTR", 1, 4, o); }
+    }
+    if (!o) return;
+    for (i = 0; i < s_nranges; i++) {
+        uint32_t a = s_ranges[i].lo, k, m;
+        for (; a < s_ranges[i].hi; a += m, off += m) {
+            m = s_ranges[i].hi - a > 256 ? 256 : s_ranges[i].hi - a;
+            if (!memcmp(old + off, GP(a), m)) continue;
+            for (k = 0; k < m; k += 4)
+                if (memcmp(old + off + k, GP(a + k), 4)) { out[n * 2] = a + k; out[n * 2 + 1] = G32(a + k); n++; }
+            memcpy(old + off, GP(a), m);
+        }
+    }
+    head[0] = f; head[1] = s_cur_in[0]; head[2] = s_cur_in[1]; head[3] = rng_get();
+    head[4] = (uint32_t)xbox_file_ops_all; head[5] = s_lw_waits; head[6] = n;
+    fwrite(head, 4, 7, o);
+    fwrite(out, 8, n, o);
+    if (f % 60 == 0) fflush(o);
+}
+
 static void dump_state(uint32_t f)
 {
     char path[MAX_PATH];
     FILE *o;
     int i;
+    trace_state(f);
     desync_ring_keep(f);
     if (!s_dump_dir || f % s_dump_every || s_ring_n) return;
     snprintf(path, sizeof path, "%s\\state_%06u.bin", s_dump_dir, f);
@@ -1601,6 +1907,8 @@ void mvc2_net_watch_feed(uint32_t first, uint32_t count, const uint8_t *d)
 static void watch_frame(void)
 {
     uint32_t behind = s_watch_n - s_frame, runs, r;
+    static int walked = 1;                    /* the inputs so far are the walk's: a room with auto_versus */
+    s_walk = 0;
     if (s_watch_n <= s_frame) { s_watch_buffering = 1; wait_vblank(); return; }
     if (s_watch_buffering) {
         if (behind < WATCH_BUFFER) { wait_vblank(); return; }
@@ -1624,12 +1932,27 @@ static void watch_frame(void)
         else if (behind > 3 * WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 2;    /* 110% */
         else runs = 1;
     }
+    /* The walk to the character select, as fast as the players' games did it (walk_now): one frame at a time, the
+     * loader waited for (mvc2_net_read_poll), so it comes out the same. */
+    if (walked && s_frame < WALK_FAST_END) {
+        walked = s_watch[(size_t)s_frame * 2] == auto_vs_in(0, s_frame) && s_watch[(size_t)s_frame * 2 + 1] == auto_vs_in(1, s_frame);
+        if (walked && s_walk_speed > 1 && behind > WATCH_BUFFER / 4 && s_frame - s_last_load >= (uint32_t)s_walk_quiet) {
+            s_walk = 1;
+            runs = 1;
+            walk_pace();
+        }
+    }
     if (!runs) { wait_vblank(); return; }
     for (r = 0; r < runs && s_frame < s_watch_n; r++) {
-        if (s_frame % s_dump_every == 0 && s_frame)                        /* the players log the same at their checks */
-            logf_("watch: state before frame %u %016llX", s_frame, (unsigned long long)(hash_live_np() | 1));
+        if (s_frame && (s_frame % 60 == 0 || s_frame % s_dump_every == 0)) {
+            extern void mvc2_room_hash(uint32_t f, uint64_t h);
+            uint64_t h = hash_live_np() | 1;
+            if (s_frame % 60 == 0) mvc2_room_hash(s_frame, h);             /* the players send the same at their checks */
+            if (s_frame % s_dump_every == 0) logf_("watch: state before frame %u %016llX", s_frame, (unsigned long long)h);
+        }
         s_cur_in[0] = s_watch[(size_t)s_frame * 2];
         s_cur_in[1] = s_watch[(size_t)s_frame * 2 + 1];
+        pause_rule(s_frame);
         run_one(r + 1 < runs, s_frame);                                    /* the extra ones: not drawn */
         dump_state(s_frame);                                               /* MVC2_NET_DUMP: compare two spectators */
         s_frame++;
@@ -1670,6 +1993,8 @@ void mvc2_net_run_frame(void)
         mvc2_room_frame();
         mvc2_music_frame();                                 /* the effects level; the music's voice (mvc2_music.c) */
     }
+    pause_log();
+    if (s_mode == M_NET || s_mode == M_WATCH) s_turns++;
     switch (s_mode) {
     case M_OFF:
         run_one(0, s_frame);
@@ -1800,6 +2125,9 @@ void mvc2_net_init(void)
     if (s_maxrb < 1) s_maxrb = 1;
     if (s_maxrb > MAX_RB) s_maxrb = MAX_RB;
     s_turbo = getenv("MVC2_NET_TURBO") != NULL;
+    if ((v = getenv("MVC2_NET_WALK")) != NULL) s_walk_speed = atoi(v);
+    if (getenv("MVC2_NET_AUTOVS")) s_auto_vs = 1;          /* tests: a direct match walks to the character select too */
+    if ((v = getenv("MVC2_NET_WALK_QUIET")) != NULL) s_walk_quiet = atoi(v);
     s_menu_rb = getenv("MVC2_NET_MENURB") != NULL;
     s_bot_net = getenv("MVC2_BOT_NET") && atoi(getenv("MVC2_BOT_NET"));
     if (getenv("MVC2_NET_READWAIT")) s_readwait = atoi(getenv("MVC2_NET_READWAIT"));
@@ -1869,7 +2197,19 @@ void mvc2_net_init(void)
         memset(&me, 0, sizeof me);
         me.sin_family = AF_INET;
         me.sin_port = htons((u_short)(s_is_host ? port : 0));
-        if (bind(s_sock, (struct sockaddr *)&me, sizeof me)) { fprintf(stderr, "[NET] cannot use UDP port %u\n", port); return; }
+        if (bind(s_sock, (struct sockaddr *)&me, sizeof me)) {
+            /* Another program has the port. In a room any other will do: the server tells the joiner the one it sees.
+             * (Without this the match's game started alone and the other player waited until the match was void.) */
+            extern int mvc2_room_match_info(char *server, size_t n, char *token, size_t tn, uint32_t *match);
+            char sv[256], tk[40];
+            uint32_t mt;
+            me.sin_port = 0;
+            if (!mvc2_room_match_info(sv, sizeof sv, tk, sizeof tk, &mt) || bind(s_sock, (struct sockaddr *)&me, sizeof me)) {
+                fprintf(stderr, "[NET] cannot use UDP port %u\n", port);
+                return;
+            }
+            fprintf(stderr, "[NET] UDP port %u is taken by another program: using a free one\n", port);
+        }
         if (!s_is_host) {
             struct addrinfo hints, *res = NULL;
             char ps[16];
@@ -1889,10 +2229,10 @@ void mvc2_net_init(void)
         /* The first s_delay frames of each player are neutral. */
         {
             uint32_t f;
-            for (f = 0; f < (uint32_t)s_delay; f++) { in_set(0, f, 0); in_set(1, f, 0); }
+            for (f = 0; f < first_frames(); f++) { in_set(0, f, 0); in_set(1, f, 0); }
         }
-        s_remote_confirmed = (uint32_t)s_delay;
-        s_local_next = (uint32_t)s_delay;
+        s_remote_confirmed = first_frames();
+        s_local_next = first_frames();
     }
     if (s_mode == M_OFF) return;
     snprintf(path, sizeof path, "%s\\netplay.log", mvc2_data_dir());

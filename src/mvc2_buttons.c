@@ -172,12 +172,34 @@ void mvc2_buttons_set_seats(const char *arg)
     fprintf(stderr, "[BUTTONS] the match's controls: player 1 %.9s, player 2 %.9s\n", arg, c + 1);
 }
 
-/* Every frame (the pad poll, mvc2_net_pad_hook), on every PC of the match the same: the seats' configs. */
+/* Every frame up to the fight (the pad poll, mvc2_net_pad_hook), on every PC of the match the same: the seats' configs.
+ * In the fight they are the game's: a player may change theirs in the pause menu's Button Config, by the inputs every
+ * PC gets, so it changes the same everywhere. */
 void mvc2_buttons_frame(void)
 {
-    if (!s_seats || !g_xbox_mem_offset) return;
+    extern int mvc2_match_on(void);
+    if (!s_seats || !g_xbox_mem_offset || mvc2_match_on()) return;
     write_player(0, s_seat[0]);
     write_player(1, s_seat[1]);
+}
+
+/* A pause of this PC's player is over (mvc2_netplay.c): Button Config changed there is theirs from now on, in the next
+ * matches too. */
+void mvc2_buttons_keep(int side)
+{
+    extern void mvc2_room_buttons_changed(const char *hex, long long t);
+    uint8_t c[9];
+    char h[10];
+    long long t = (long long)time(NULL);
+    if (!s_seats || side < 0 || side > 1 || !g_xbox_mem_offset) return;
+    read_player(side, c);
+    if (!memcmp(c, s_seat[side], 9)) return;
+    memcpy(s_seat[side], c, 9);
+    mvc2_buttons_format(c, h);
+    fprintf(stderr, "[BUTTONS] changed in the pause: %s\n", h);
+    if (is_bot()) return;
+    put_mine(h, t);
+    mvc2_room_buttons_changed(h, t);
 }
 
 /* After the game set its defaults or loaded the save (mvc2_vibrate_after_load): playing alone, yours for player 1. */

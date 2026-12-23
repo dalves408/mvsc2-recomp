@@ -182,6 +182,50 @@ static void thick_line(HDC dc, int x0, int y0, int x1, int y1, int t, COLORREF c
 }
 
 /* Outlined comic type: a thick black outline, a colour fill, a red drop shadow. */
+int ui_trouble_icons(HDC dc, int x, int cy, int h, int flags, int draw)
+{
+    const COLORREF RED = RGB(255, 72, 56), AMBER = RGB(255, 176, 32), OFF = RGB(96, 104, 130), DARK = RGB(12, 14, 28);
+    int x0 = x, i, y0 = cy - h / 2, y1 = y0 + h, gap = h / 5 > 2 ? h / 5 : 2, m = h / 8 > 1 ? h / 8 : 1;
+    HGDIOBJ op, ob;
+    if (flags & UI_WEAK_NET) {
+        int bw = h / 6 > 2 ? h / 6 : 2, sp = bw / 2 > 1 ? bw / 2 : 1, w = 4 * bw + 3 * sp + 2 * m;
+        if (draw) {
+            RECT r;
+            HBRUSH dk = CreateSolidBrush(DARK), on = CreateSolidBrush(RED), of = CreateSolidBrush(OFF);
+            SetRect(&r, x, y0, x + w, y1);
+            FillRect(dc, &r, dk);
+            for (i = 0; i < 4; i++) {
+                int bh = (h - 2 * m) * (i + 1) / 4;
+                r.left = x + m + i * (bw + sp); r.right = r.left + bw; r.bottom = y1 - m; r.top = r.bottom - bh;
+                FillRect(dc, &r, i ? of : on);
+            }
+            DeleteObject(dk); DeleteObject(on); DeleteObject(of);
+        }
+        x += w + gap;
+    }
+    if (flags & UI_SLOW_PC) {
+        int w = h * 5 / 4, cx = x + w / 2, by = y1 - m - m / 2, rad = w / 2 - m, t = h / 7 > 2 ? h / 7 : 2;
+        if (draw) {
+            RECT r;
+            HBRUSH dk = CreateSolidBrush(DARK);
+            HPEN p1 = CreatePen(PS_SOLID, t, OFF), p2 = CreatePen(PS_SOLID, t, AMBER);
+            SetRect(&r, x, y0, x + w, y1);
+            FillRect(dc, &r, dk);
+            op = SelectObject(dc, p1);
+            ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Arc(dc, cx - rad, by - rad, cx + rad, by + rad, cx + rad, by, cx - rad, by);                       /* the dial */
+            SelectObject(dc, p2);
+            Arc(dc, cx - rad, by - rad, cx + rad, by + rad, cx - rad / 2, by - rad * 87 / 100, cx - rad, by);   /* its low third */
+            MoveToEx(dc, cx, by, NULL);
+            LineTo(dc, cx - rad * 62 / 100, by - rad * 36 / 100);                                              /* the needle */
+            SelectObject(dc, op); SelectObject(dc, ob);
+            DeleteObject(p1); DeleteObject(p2); DeleteObject(dk);
+        }
+        x += w + gap;
+    }
+    return x > x0 ? x - x0 - gap : 0;
+}
+
 void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const char *s, UINT fmt, int outline)
 {
     SIZE sz;
@@ -509,33 +553,196 @@ void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int pr
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, ex);
 }
 
-/* A controller's face button: a dark disc with a ring and its letter in the button's colour (A green, B red, X blue,
- * Y yellow), centred on cx, cy. */
-void ui_pad_glyph(HDC dc, const UiFonts *f, int cx, int cy, int rad, char letter)
+/* ---- button prompts ------------------------------------------------------------------------------------------ */
+static void pen_line(HDC dc, int x0, int y0, int x1, int y1) { MoveToEx(dc, x0, y0, NULL); LineTo(dc, x1, y1); }
+
+/* A face button: a dark disc, its ring and mark in the pad's colours. k: 0 bottom, 1 right, 2 left, 3 top. */
+static void face(HDC dc, const UiFonts *f, int cx, int cy, int rad, int k, int style)
 {
-    COLORREF c = letter == 'A' ? RGB(96, 200, 72) : letter == 'B' ? RGB(236, 64, 56) : letter == 'X' ? RGB(64, 150, 255)
-               : letter == 'Y' ? RGB(255, 206, 36) : UI_WHITE;
+    static const COLORREF XB[4] = { RGB(96, 200, 72), RGB(236, 64, 56), RGB(64, 150, 255), RGB(255, 206, 36) };
+    static const COLORREF PS[4] = { RGB(124, 178, 232), RGB(255, 102, 102), RGB(255, 105, 240), RGB(64, 224, 176) };
+    static const char XL[4] = { 'A', 'B', 'X', 'Y' }, NL[4] = { 'B', 'A', 'Y', 'X' };   /* Nintendo: by place too */
+    int ps = style == PR_PS4 || style == PR_PS5, nin = style == PR_NINTENDO;
+    COLORREF c = ps ? PS[k] : nin ? RGB(236, 238, 246) : XB[k];
+    int lw = ui_px(f, 2) > 1 ? ui_px(f, 2) : 1;
     HBRUSH br = CreateSolidBrush(RGB(14, 14, 22));
-    HPEN pen = CreatePen(PS_SOLID, ui_px(f, 2) > 1 ? ui_px(f, 2) : 1, c);
+    HPEN pen = CreatePen(PS_SOLID, lw, c);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-    RECT t;
-    char s[2] = { letter, 0 };
     Ellipse(dc, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(br); DeleteObject(pen);
-    SetRect(&t, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
-    ui_text(dc, f->head, c, &t, s, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (ps) {                                       /* the shapes, drawn: no font has them all */
+        int s = rad * 45 / 100, w = rad / 5 > 1 ? rad / 5 : 1;
+        HPEN mp = CreatePen(PS_SOLID, w, c);
+        HGDIOBJ mo = SelectObject(dc, mp), mb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        if (k == 0) { pen_line(dc, cx - s, cy - s, cx + s, cy + s); pen_line(dc, cx - s, cy + s, cx + s, cy - s); }
+        else if (k == 1) Ellipse(dc, cx - s, cy - s, cx + s + 1, cy + s + 1);
+        else if (k == 2) Rectangle(dc, cx - s * 9 / 10, cy - s * 9 / 10, cx + s * 9 / 10 + 1, cy + s * 9 / 10 + 1);
+        else { POINT t[4] = { { cx, cy - s }, { cx + s, cy + s * 7 / 10 }, { cx - s, cy + s * 7 / 10 }, { cx, cy - s } }; Polyline(dc, t, 4); }
+        SelectObject(dc, mo); SelectObject(dc, mb);
+        DeleteObject(mp);
+    } else {
+        RECT t;
+        char s[2] = { nin ? NL[k] : XL[k], 0 };
+        SetRect(&t, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
+        ui_text(dc, rad > ui_px(f, 9) ? f->head : f->key, c, &t, s, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
 }
 
-/* ui_button with a controller button's glyph (ui_pad_glyph) before its text, the two centred together. */
-void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, char letter, int primary, int selected, int hover)
+/* A pill with a word in it (LB, L1, ZL, OPTIONS, +), or a key cap (light, dark letters). */
+static int pill(HDC dc, const UiFonts *f, int x, int cy, int h, const char *text, int key, int draw)
 {
-    int ex = ui_px(f, 2), rad = (r->bottom - r->top) * 3 / 10, gap = ui_px(f, 10);
-    int tw = spaced_w(dc, f->head, text, ex), w = rad * 2 + gap + tw, x = (r->left + r->right - w) / 2;
+    HFONT font = h >= ui_px(f, 22) ? f->key : f->fine;
+    HGDIOBJ of = SelectObject(dc, font);
+    SIZE sz;
+    int w;
+    GetTextExtentPoint32A(dc, text, (int)strlen(text), &sz);
+    SelectObject(dc, of);
+    w = sz.cx + h * 6 / 10;
+    if (w < h) w = h;
+    if (draw) {
+        RECT r;
+        SetRect(&r, x, cy - h / 2, x + w, cy - h / 2 + h);
+        ui_round(dc, &r, h / 3, key ? RGB(222, 228, 244) : RGB(14, 14, 22), key ? RGB(150, 160, 200) : UI_EDGE, 1);
+        ui_text(dc, font, key ? RGB(14, 18, 44) : UI_WHITE, &r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    return w;
+}
+
+int ui_face_swap;
+
+int ui_prompt_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw)
+{
+    static const char *const NAME[] = { "LB", "RB", "LT", "RT", "START", "BACK", "DPAD" };
+    static const char *const XBW[] = { "LB", "RB", "LT", "RT", "MENU", "VIEW", "D-PAD" };
+    static const char *const PSW[] = { "L1", "R1", "L2", "R2", "OPTIONS", "SHARE", "D-PAD" };
+    static const char *const NIW[] = { "L", "R", "ZL", "ZR", "+", "-", "D-PAD" };
+    int k;
+    if (!strncmp(tok, "k:", 2)) return pill(dc, f, x, cy, h, tok + 2, 1, draw);
+    if (style == PR_KEYS) style = PR_XBOX;          /* a pad's button with the keyboard in use: the Xbox one */
+    if (tok[0] && !tok[1] && strchr("ABXY", tok[0])) {
+        k = tok[0] == 'A' ? 0 : tok[0] == 'B' ? 1 : tok[0] == 'X' ? 2 : 3;
+        if ((ui_face_swap & 1) && k < 2) k ^= 1;       /* swapped: the button pressed for it */
+        if ((ui_face_swap & 2) && k >= 2) k = 5 - k;
+        if (draw) face(dc, f, x + h / 2, cy, h / 2, k, style);
+        return h;
+    }
+    for (k = 0; k < 7; k++)
+        if (!strcmp(tok, NAME[k])) {
+            const char *w = style == PR_NINTENDO ? NIW[k] : style == PR_PS4 || style == PR_PS5 ? PSW[k] : XBW[k];
+            if (k == 5 && style == PR_PS5) w = "CREATE";
+            return pill(dc, f, x, cy, h, w, 0, draw);
+        }
+    return pill(dc, f, x, cy, h, tok, 0, draw);     /* anything else: its own word */
+}
+
+/* One piece of prompt text: a run of words, or an icon ({...}). */
+typedef struct { const char *p; int n, icon, w; } Piece;
+
+void ui_prompt_text(HDC dc, const UiFonts *f, HFONT font, COLORREF color, const RECT *r, const char *s, UINT fmt, int style)
+{
+    Piece pc[160];
+    int np = 0, i, lh, ih, sp, maxw = r->right - r->left, lines = 0, y;
+    int ls[40], le[40], lw[40];                     /* each line's first and end piece, and width */
+    TEXTMETRICA tm;
+    HGDIOBJ of = SelectObject(dc, font);
+    char tok[32];
+    GetTextMetricsA(dc, &tm);
+    lh = tm.tmHeight; ih = lh * 11 / 10; if (ih < ui_px(f, 14)) ih = ui_px(f, 14);
+    if (ih > lh) lh = ih + ui_px(f, 2);
+    { SIZE z; GetTextExtentPoint32A(dc, " ", 1, &z); sp = z.cx; }
+    /* the pieces: words (with the spaces after them) and icons */
+    while (*s && np < 160) {
+        const char *e;
+        if (*s == '{' && (e = strchr(s, '}')) != NULL && e - s - 1 > 0 && e - s - 1 < (int)sizeof tok) {
+            memcpy(tok, s + 1, (size_t)(e - s - 1)); tok[e - s - 1] = 0;
+            pc[np].p = s + 1; pc[np].n = (int)(e - s - 1); pc[np].icon = 1;
+            pc[np].w = ui_prompt_icon(dc, f, 0, 0, ih, tok, style, 0);
+            SelectObject(dc, font);
+            np++; s = e + 1;
+            continue;
+        }
+        e = s;
+        while (*e && *e != '{' && *e != ' ' && *e != '\n') e++;
+        while (*e == ' ') e++;
+        if (e == s) e = s + 1;                      /* a lone '{' or a new line */
+        {
+            SIZE z;
+            GetTextExtentPoint32A(dc, s, (int)(e - s), &z);
+            pc[np].p = s; pc[np].n = (int)(e - s); pc[np].icon = 0; pc[np].w = z.cx;
+        }
+        np++; s = e;
+    }
+    /* the lines */
+    for (i = 0; i < np && lines < 40; ) {
+        int w = 0, j = i;
+        while (j < np) {
+            int add = pc[j].w + (pc[j].icon ? sp / 2 : 0);
+            if (!pc[j].icon && pc[j].n == 1 && pc[j].p[0] == '\n') { j++; break; }
+            if ((fmt & DT_WORDBREAK) && w + add > maxw && j > i) break;
+            w += add; j++;
+        }
+        ls[lines] = i; le[lines] = j; lw[lines] = w; lines++;
+        i = j;
+    }
+    y = r->top;
+    if (fmt & DT_VCENTER) y = (r->top + r->bottom - lines * lh) / 2;
+    for (i = 0; i < lines; i++, y += lh) {
+        int x = r->left, j, cy = y + lh / 2;
+        if (y + lh > r->bottom + lh / 3 && i) break;
+        if (fmt & DT_CENTER) x = r->left + (maxw - lw[i]) / 2;
+        else if (fmt & DT_RIGHT) x = r->right - lw[i];
+        for (j = ls[i]; j < le[i]; j++) {
+            if (pc[j].icon) {
+                memcpy(tok, pc[j].p, (size_t)pc[j].n); tok[pc[j].n] = 0;
+                ui_prompt_icon(dc, f, x, cy, ih, tok, style, 1);
+                SelectObject(dc, font);
+                x += pc[j].w + sp / 2;
+            } else if (!(pc[j].n == 1 && pc[j].p[0] == '\n')) {
+                RECT t;
+                SetRect(&t, x, y, x + pc[j].w + 2, y + lh);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, color);
+                DrawTextA(dc, pc[j].p, pc[j].n, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+                x += pc[j].w;
+            }
+        }
+    }
+    SelectObject(dc, of);
+}
+
+/* One button's icon, or two held together ("BACK+Y") with a plus between them: the width, and drawn if draw. */
+static int combo_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw)
+{
+    const char *plus = strchr(tok, '+');
+    char a[12];
+    int w, gap = h / 5 > 2 ? h / 5 : 2, arm = h / 6 > 2 ? h / 6 : 2, t = h / 12 > 1 ? h / 12 : 1;
+    if (!plus) return ui_prompt_icon(dc, f, x, cy, h, tok, style, draw);
+    snprintf(a, sizeof a, "%.*s", (int)(plus - tok), tok);
+    w = ui_prompt_icon(dc, f, x, cy, h, a, style, draw) + gap;
+    if (draw) {
+        RECT r;
+        HBRUSH br = CreateSolidBrush(UI_WHITE);
+        SetRect(&r, x + w, cy - t, x + w + 2 * arm, cy + t); FillRect(dc, &r, br);
+        SetRect(&r, x + w + arm - t, cy - arm, x + w + arm + t, cy + arm); FillRect(dc, &r, br);
+        DeleteObject(br);
+    }
+    w += 2 * arm + gap;
+    return w + ui_prompt_icon(dc, f, x + w, cy, h, plus + 1, style, draw);
+}
+
+/* ui_button with a pad button's icon (or two, "BACK+Y") before its text, centred together; the keyboard: none. */
+void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, const char *tok, int style, int primary,
+                     int selected, int hover)
+{
+    int ex = ui_px(f, 2), h = (r->bottom - r->top) * 6 / 10, gap = ui_px(f, 10), iw, tw, w, x;
     RECT t = *r;
+    if (style == PR_KEYS || !tok || !tok[0]) { ui_button(dc, f, r, text, primary, selected, hover); return; }
+    iw = combo_icon(dc, f, 0, 0, h, tok, style, 0);
+    tw = spaced_w(dc, f->head, text, ex); w = iw + gap + tw; x = (r->left + r->right - w) / 2;
     ui_button(dc, f, r, "", primary, selected, hover);
-    ui_pad_glyph(dc, f, x + rad, (r->top + r->bottom) / 2, rad, letter);
-    t.left = x + rad * 2 + gap;
+    combo_icon(dc, f, x, (r->top + r->bottom) / 2, h, tok, style, 1);
+    t.left = x + iw + gap;
     spaced(dc, f->head, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), &t, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ex);
 }
 

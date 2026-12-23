@@ -10,14 +10,14 @@
         --good:#3ecf8e; --warn:#f2b84b; --bad:#ff5d6c; --r:10px; }
 * { box-sizing:border-box; }
 html,body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
-button,input,select { font:inherit; color:inherit; }
+button,input,select, textarea { font:inherit; color:inherit; }
 button { background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:8px 12px; cursor:pointer; min-height:40px; }
 button:hover { border-color:var(--acc); }
 a button { color:var(--text); }
 button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
 button.danger { color:var(--bad); }
 button.small { min-height:32px; padding:4px 9px; font-size:13px; }
-input,select { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; min-height:40px; width:100%; }
+input,select, textarea { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; min-height:40px; width:100%; }
 label { display:block; color:var(--dim); font-size:13px; margin:10px 0 4px; }
 .hidden { display:none !important; }
 #login { max-width:340px; margin:12vh auto; padding:24px; background:var(--panel); border-radius:var(--r); }
@@ -100,6 +100,7 @@ const charName = id => CHARS[id] || ('char ' + id.toString(16));
 const team = s => s ? s.split(',').map(h => charName(parseInt(h, 16))).join(', ') : '';
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let words = null;        // the chat's word list, fetched when the settings are opened
 let lastKey = '', lastDraw = 0, statPick = null, formDirty = false;
 let S = null, tab = 'room', es = null, histView = null, histData = null, chatStick = true;
 
@@ -182,7 +183,8 @@ function render() {
 
 function personRow(p, extra) {
   const tags = (p.playing ? '<span class="tag p">playing</span>' : '') + (p.waiting ? '<span class="tag w">winner</span>' : '') +
-    (p.line ? `<span class="tag">line #${p.line}</span>` : '') + (p.muted ? '<span class="tag m">muted</span>' : '') + (p.away ? '<span class="tag">restarting</span>' : '');
+    (p.line ? `<span class="tag">line #${p.line}</span>` : '') + (p.muted ? '<span class="tag m">muted</span>' : '') + (p.away ? '<span class="tag">restarting</span>' : '') +
+    (p.slow_pc ? '<span class="tag m">slow PC</span>' : '') + (p.weak ? '<span class="tag m">weak connection</span>' : '');
   return `<div class="row"><div class="grow"><span class="name">${esc(p.name)}</span>${tags}
     <div class="sub">#${p.num} · ${p.ping} ms · streak ${p.streak} · here ${dur(p.secs)}<span class="hide-m"> · ${esc(p.ip)}</span></div></div>
     ${extra || `<button class="small" data-p="${p.num}">Actions</button>`}</div>`;
@@ -216,7 +218,7 @@ function personSheet(num) {
 function sheet(html, bind) { $('sheetBox').innerHTML = html; $('sheet').classList.remove('hidden'); bind && bind(); }
 function closeSheet() { $('sheet').classList.add('hidden'); }
 $('sheet').onclick = e => { if (e.target.id === 'sheet') closeSheet(); };
-$('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k) formDirty = true; });
+$('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k || e.target.id === 'wdText') formDirty = true; });
 
 function roomTab(m) {
   const mt = S.match;
@@ -394,6 +396,9 @@ function settingsTab(m) {
     ${f('start_secs', 'Time for both games to reach the match (s)', 'number', 'min="30" max="600"')}${f('match_mins', 'Longest match (min)', 'number', 'min="5" max="120"')}
     ${f('mod_ban_mins', 'Longest ban a moderator can give (min)', 'number', 'min="10" max="10080"')}
     ${f('resume_secs', 'Time a restarting or dropped game keeps its place (s)', 'number', 'min="2" max="300"')}
+    ${f('early_leave_secs', 'Leaving before the fight or this soon into it does not count (s)', 'number', 'min="0" max="600"')}
+    ${f('winner_secs', 'Time the winner has to leave the queue before the next match (s)', 'number', 'min="0" max="60"')}
+    ${f('pause_secs', 'Longest pause in a match, then play goes on by itself (s, from the next match)', 'number', 'min="5" max="300"')}
     <div><label>Matches run with everything unlocked (from the next match)</label><select data-k="unlock_all"><option value="1" ${r.unlock_all ? 'selected' : ''}>On</option><option value="0" ${r.unlock_all ? '' : 'selected'}>Off</option></select></div>
     <div><label>Games go to the character select by themselves (from the next match)</label><select data-k="auto_versus"><option value="1" ${r.auto_versus ? 'selected' : ''}>On</option><option value="0" ${r.auto_versus ? '' : 'selected'}>Off</option></select></div>
     <div><label>Message of the day</label><input data-k="motd" value="${esc(r.motd)}" maxlength="255"></div></div>
@@ -402,7 +407,13 @@ function settingsTab(m) {
     ${f('chat_burst', 'Most messages in a row (1-20)', 'number', 'min="1" max="20"')}${f('chat_window', '...within this many seconds', 'number', 'min="1" max="120"')}
     ${f('chat_repeat_secs', 'Same message again blocked for (s, 0 = allowed)', 'number', 'min="0" max="600"')}${f('chat_max_len', 'Longest message (characters, 10-300)', 'number', 'min="10" max="300"')}
     ${f('chat_strikes', 'Strikes within a minute before a mute (0 = never)', 'number', 'min="0" max="20"')}${f('chat_mute_mins', 'Spam mute length (min, 0 = never)', 'number', 'min="0" max="1440"')}
-    <div><label>Website links in chat</label><select data-k="chat_no_links"><option value="1" ${r.chat_no_links ? 'selected' : ''}>Blocked</option><option value="0" ${r.chat_no_links ? '' : 'selected'}>Allowed</option></select></div></div>
+    <div><label>Website links in chat</label><select data-k="chat_no_links"><option value="1" ${r.chat_no_links ? 'selected' : ''}>Blocked</option><option value="0" ${r.chat_no_links ? '' : 'selected'}>Allowed</option></select></div>
+    <div><label>Bad words in chat (chat_words.txt)</label><select data-k="chat_filter"><option value="1" ${r.chat_filter ? 'selected' : ''}>Hidden: f***</option><option value="0" ${r.chat_filter ? '' : 'selected'}>Allowed</option></select></div></div>
+    <div style="margin-top:12px"><label>Hidden words, one a line <span class="sub" id="wdCount"></span></label>
+      <textarea id="wdText" rows="12" spellcheck="false" style="width:100%;box-sizing:border-box;font-family:monospace">${esc(words ? words.text : '')}</textarea>
+      <div class="sub">A * at the end also hides longer words that start the same way. A # in front switches a line off. A - in front never hides that word.
+        Changes apply at once, without a restart.</div>
+      <div class="btns" style="margin-top:8px"><button class="primary" id="wdSave">Save the words</button><button id="wdReset">Back to the original list</button></div></div>
     <h2 style="margin-top:16px">Stages</h2><div class="grid2">
     <div><label>The stages matches are played on (from the next match)</label><select id="stMode">
       <option value="all" ${stMode === 'all' ? 'selected' : ''}>Random: any stage (the game picks)</option>
@@ -430,6 +441,12 @@ function settingsTab(m) {
   m.querySelectorAll('#stMode, #stOne, [data-st]').forEach(el => el.onchange = stSync);
   $('stAll').onclick = () => { m.querySelectorAll('[data-st]').forEach(c => c.checked = true); stSync(); };
   $('stNone').onclick = () => { m.querySelectorAll('[data-st]').forEach(c => c.checked = false); stSync(); };
+  const wdShow = () => { if ($('wdText') && words) { $('wdText').value = words.text; $('wdCount').textContent = '(' + words.words + ' in use)'; } };
+  const wdSave = async (text, done) => { try { words = await post('/api/words', { text }); wdShow(); formDirty = false; toast(done); } catch (e) { toast(e.message); } };
+  if (words) $('wdCount').textContent = '(' + words.words + ' in use)';
+  else fetch('/api/words', { credentials:'same-origin' }).then(x => x.ok ? x.json() : null).then(j => { if (j && !formDirty) { words = j; wdShow(); } }).catch(() => {});
+  $('wdSave').onclick = () => wdSave($('wdText').value, 'Word list saved');
+  $('wdReset').onclick = () => { if (confirm('Replace the list with the original one?')) wdSave('', 'The original list is back'); };
   $('saveSet').onclick = async () => {
     if ($('stMode').value === 'list' && !$('stVal').value) { toast('Tick at least one stage'); return; }
     const changed = [...m.querySelectorAll('[data-k]')].filter(el => String(el.value) !== String(r[el.dataset.k]));

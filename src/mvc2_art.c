@@ -2,7 +2,7 @@
  * mvc2_art.c -- the character select screen's portraits, for the room's window (mvc2_room.c: the board and the
  * winner's screen).
  *
- * They come from the player's own game files: game\xbox\afs02.afs holds SELTEX.BIN, the select screen's textures,
+ * They come from the player's own game files: xbox\afs02.afs holds SELTEX.BIN, the select screen's textures,
  * compressed. The compression works on 16-bit words: a 16-bit control word (little-endian) says, from its top bit
  * down, whether each of the next 16 tokens is a literal word (0) or a copy (1). A copy is one word: its low 11 bits
  * are how many words back to copy from, its top 5 bits how many words to copy; 0 there means the count is in the next
@@ -16,6 +16,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The game files' folder beside the exe, as in main.c: the player build's is game_files. */
+#ifdef MVC2_RELEASE
+#define GAME_DIR "game_files"
+#else
+#define GAME_DIR "game"
+#endif
 
 #define PORTRAITS 57
 #define PW 64
@@ -116,9 +123,9 @@ static void load(void)
     int k, ok = 0;
     BITMAPINFO bi;
     s_state = -1;
-    snprintf(afs, sizeof afs, "game\\xbox\\afs02.afs");
+    snprintf(afs, sizeof afs, GAME_DIR "\\xbox\\afs02.afs");
     if (GetFileAttributesA(afs) == INVALID_FILE_ATTRIBUTES && GetModuleFileNameA(NULL, afs, MAX_PATH - 32) && (sl = strrchr(afs, '\\')) != NULL)
-        strcpy(sl, "\\game\\xbox\\afs02.afs");
+        strcpy(sl, "\\" GAME_DIR "\\xbox\\afs02.afs");
     if (!(raw = afs_file(afs, "SELTEX.BIN", &rn))) { fprintf(stderr, "[ART] no SELTEX.BIN in %s: no portraits\n", afs); return; }
     sel = unpack(raw, rn, &sn);
     free(raw);

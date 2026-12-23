@@ -428,6 +428,18 @@ static int grid_cell(int id)                       /* row * 8 + column of a char
  * the menus (sub_0001A590, from sub_000155E0). Kept at the wanted value on every menu frame, like the teams. */
 #define OPT_DIFFICULTY 0x006538A0u
 static int s_difficulty = -1;
+/* The speed: every online match is Turbo. Game Option > SPEED (0x6538A3; 0: the players choose on a screen after the
+ * teams, 1: always Turbo, without that screen) is copied into the match settings (0x6555E0 + 0x49) when a game starts,
+ * and from there the fight's speed (+ 0x8E: 0 Normal, 1 Turbo) is set. Held on the menus of a session, on every PC of
+ * it, players and spectators, the same bytes on the same frames. */
+#define OPT_SPEED   0x006538A3u
+#define FIGHT_SPEED (0x006555E0u + 0x8Eu)
+/* The handicap (the record card before the select screen, left and right: 0-4, 2 the default) stays even online. In a
+ * room the walk closes that card by itself; this holds it for a direct match, where the card is shown. */
+#define HANDICAP(sd)  (0x005FA81Fu + 0x5C0u * (uint32_t)(sd))
+#define HANDICAP_EVEN 2
+extern int mvc2_net_session(void);
+extern int mvc2_net_watching(void);
 
 /* The stage (a room's stages setting: mvc2_room.c --stage; MVC2_STAGE=0-16 for tests). The game keeps the next fight's
  * stage at 0x5FC914, set on the select screens from its stage menu (sub_0016E59F: the cursor at 0x5C9E0F, through the
@@ -479,11 +491,18 @@ void mvc2_bot_team_hook(void)
         }
     }
     if (s_difficulty >= 0 && mode == 0 && GP(OPT_DIFFICULTY)[0] != (uint8_t)s_difficulty) GP(OPT_DIFFICULTY)[0] = (uint8_t)s_difficulty;
+    if (mode == 0 && (mvc2_net_session() || mvc2_net_watching())) {
+        if (GP(OPT_SPEED)[0] != 1) GP(OPT_SPEED)[0] = 1;
+        for (sd = 0; sd < 2; sd++)                    /* the select screen is up: each side's third slot has a character */
+            if (GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(sd, 2))[1] && GP(HANDICAP(sd))[0] != HANDICAP_EVEN)
+                GP(HANDICAP(sd))[0] = HANDICAP_EVEN;
+    }
     {
         static int last_fight;
         int fight = mvc2_match_on();
         if (fight && !last_fight)                     /* a fight starts (the CPU's level matters in Arcade) */
-            fprintf(stderr, "[BOT] a fight starts, difficulty %d of 8\n", GP(0x006555E0u + 0x4Fu)[0] + 1);
+            fprintf(stderr, "[BOT] a fight starts, difficulty %d of 8, speed %s\n", GP(0x006555E0u + 0x4Fu)[0] + 1,
+                    GP(FIGHT_SPEED)[0] == 1 ? "Turbo" : GP(FIGHT_SPEED)[0] ? "Turbo 2" : "Normal");
         last_fight = fight;
     }
     if (mode == MODE_LOADING) { s_team_loading = 1; return; }
@@ -843,7 +862,7 @@ static int pick_step(int sd, uint32_t *in)
     if (s_on) assist_learn(sd);
     if (!s_on || game_mode() != 0) { s_pk_side = -1; return 0; }
     picks = GP(SEL_PICKS + (uint32_t)sd)[0];
-    if (!member(sd, 0)[1] && !picks) return 0;                         /* not on the select screen */
+    if (!member(sd, 0)[1] && !member(sd, 2)[1] && !picks) return 0;    /* not on the select screen (00 alone is Ryu) */
     if (s_pk_side != sd) {                                             /* a new select screen */
         const char *who = getenv("MVC2_LOBBY_NAME");
         uint32_t h = 2166136261u;
@@ -906,6 +925,7 @@ static int pick_step(int sd, uint32_t *in)
         for (i = 0; i < 3; i++) theirs += GP(SEL_PICKS + (uint32_t)(1 - sd))[0] >> i & 1;
         if (theirs <= m && s_pk_frame < 150u * (uint32_t)(m + 1)) return 1;   /* give them a moment to show their pick */
         s_pk_want[m] = pick_choose(sd, m);
+        if (getenv("MVC2_BOT_SAME")) s_pk_want[m] = (int)strtol(getenv("MVC2_BOT_SAME"), NULL, 16);   /* tests: this one, three times */
         s_pk_tries = 0;
         if (s_pk_want[m] < 0) s_pk_want[m] = member(sd, m)[1];
     }

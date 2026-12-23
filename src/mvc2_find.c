@@ -12,8 +12,10 @@
  * too. Twice, 700 ms apart, then it listens until 2.2 s have passed. One search at a time, on its own thread.
  *
  * The public server is asked too. Its address is built in scrambled (CMakeLists.txt, generated/mvc2_pubsrv.h) and is
- * never shown or logged: everywhere else it is the word "public" (the address line, settings.ini, --lobby, the
- * logs), which mvc2_public_resolve turns into the address only where a socket needs it (mvc2_room.c connect_to,
+ * never shown or logged: everywhere else it is the name the server gives itself (its lobby.ini name=, remembered in
+ * settings.ini [lobby] public_name; "public" until it has answered once): the room list, the address line,
+ * settings.ini, --lobby, the logs. mvc2_public_resolve turns that name, or the word "public", into the address only
+ * where a socket needs it (mvc2_room.c connect_to,
  * mvc2_netplay.c lob_init). MVC2_PUBLIC_SERVER in the environment stands in for it (a test server), "off" for none.
  * When it answers it is listed first, so the F1 menu's address line gets it when nothing else was typed.
  */
@@ -32,7 +34,7 @@
 #define FIND_MAX    16
 #define TARGET_MAX  6000
 
-typedef struct { char addr[64], name[48], id[24]; int players, max, rank, pub; } Found;
+typedef struct { char addr[64], name[64], id[24]; int players, max, rank, pub; } Found;   /* name: a room's, up to 63 */
 
 static CRITICAL_SECTION s_cs;
 static volatile LONG s_init, s_state;          /* 0 never, 1 searching, 2 done */
@@ -46,7 +48,44 @@ static struct sockaddr_in s_pub_to;            /* the public server, looked up a
 #ifdef MVC2_HAVE_PUBSRV
 #include "mvc2_pubsrv.h"
 #endif
-#define PUBLIC_NAME "public"
+#define PUBLIC_WORD "public"         /* the public server before it has told its name, and always understood */
+
+/* The public server's name as it last gave it (settings.ini [lobby] public_name), read once. */
+static SRWLOCK s_pub_lock = SRWLOCK_INIT;
+static char s_pub_name[64];
+static int s_pub_name_read;
+static void ini_file(char *out, size_t n)
+{
+    extern const char *mvc2_data_dir(void);
+    snprintf(out, n, "%s\\settings.ini", mvc2_data_dir());
+}
+static void pub_name(char *out, size_t n)
+{
+    AcquireSRWLockExclusive(&s_pub_lock);
+    if (!s_pub_name_read) {
+        char ini[MAX_PATH];
+        ini_file(ini, sizeof ini);
+        GetPrivateProfileStringA("lobby", "public_name", "", s_pub_name, sizeof s_pub_name, ini);
+        s_pub_name_read = 1;
+    }
+    snprintf(out, n, "%s", s_pub_name[0] ? s_pub_name : PUBLIC_WORD);
+    ReleaseSRWLockExclusive(&s_pub_lock);
+}
+/* The public server answered with this name: remembered, and a saved address that named it before follows it. */
+static void pub_name_heard(const char *name)
+{
+    char old[64], ini[MAX_PATH], saved[64];
+    if (!name[0] || strlen(name) >= sizeof s_pub_name) return;
+    pub_name(old, sizeof old);
+    if (!strcmp(old, name)) return;
+    AcquireSRWLockExclusive(&s_pub_lock);
+    snprintf(s_pub_name, sizeof s_pub_name, "%s", name);
+    ReleaseSRWLockExclusive(&s_pub_lock);
+    ini_file(ini, sizeof ini);
+    WritePrivateProfileStringA("lobby", "public_name", name, ini);
+    GetPrivateProfileStringA("lobby", "server", "", saved, sizeof saved, ini);
+    if (!_stricmp(saved, old) || !_stricmp(saved, PUBLIC_WORD)) WritePrivateProfileStringA("lobby", "server", name, ini);
+}
 
 /* The public server's real address into out; 0 if there is none. */
 static int public_addr(char *out, size_t n)
@@ -67,21 +106,33 @@ static int public_addr(char *out, size_t n)
 #endif
 }
 
-/* The public server as the player sees it: "public", or "" when this build has none. */
+/* The public server as the player sees it: its name, or "" when this build has none. */
 const char *mvc2_public_server(void)
 {
+    static char name[64];
     char a[64];
     int ok = public_addr(a, sizeof a);
     SecureZeroMemory(a, sizeof a);
-    return ok ? PUBLIC_NAME : "";
+    if (!ok) return "";
+    pub_name(name, sizeof name);
+    return name;
 }
 
-/* An address as typed into the one a socket uses: "public" (any case, maybe with :port) becomes the public server's
- * address; anything else is copied. Never log what it gives for "public". */
+/* An address as typed into the one a socket uses: the public server's name or "public" (any case, maybe with :port)
+ * becomes its address; anything else is copied. Never log what it gives for those. */
+static size_t names_public(const char *addr, const char *name)   /* the length of name if addr is it (maybe :port) */
+{
+    size_t k = strlen(name);
+    return !_strnicmp(addr, name, k) && (addr[k] == 0 || addr[k] == ':') ? k : 0;
+}
 void mvc2_public_resolve(const char *addr, char *out, size_t n)
 {
-    size_t k = sizeof PUBLIC_NAME - 1;
-    if (!_strnicmp(addr, PUBLIC_NAME, k) && (addr[k] == 0 || addr[k] == ':') && public_addr(out, n)) {
+    char name[64];
+    size_t k;
+    pub_name(name, sizeof name);
+    k = names_public(addr, name);
+    if (!k) k = names_public(addr, PUBLIC_WORD);
+    if (k && public_addr(out, n)) {
         if (addr[k] == ':' && !strchr(out, ':')) snprintf(out + strlen(out), n - strlen(out), "%s", addr + k);
         return;
     }
@@ -291,7 +342,8 @@ static void parse_reply(const char *t, const struct sockaddr_in *from)
     else snprintf(f.addr, sizeof f.addr, "%u.%u.%u.%u:%d", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255, port);
     if (!f.name[0]) snprintf(f.name, sizeof f.name, "MvC2 room");
     if (s_pub_to.sin_family && from->sin_addr.s_addr == s_pub_to.sin_addr.s_addr && from->sin_port == s_pub_to.sin_port) {
-        snprintf(f.addr, sizeof f.addr, "%s", PUBLIC_NAME);   /* never its address */
+        pub_name_heard(f.name);
+        snprintf(f.addr, sizeof f.addr, "%s", f.name);     /* its name, never its address */
         f.pub = 1;
     }
     /* The address to keep when one server answers on several (this PC's LAN, VPN and virtual adapters): a home
@@ -407,9 +459,7 @@ int mvc2_find_get(int i, char *addr, size_t an, char *desc, size_t dn)
         Found *f = &s_found[i];
         if (addr) snprintf(addr, an, "%s", f->addr);
         if (desc) {
-            if (f->pub && f->max > 0) snprintf(desc, dn, "Public: %s (%d/%d)", f->name, f->players, f->max);
-            else if (f->pub) snprintf(desc, dn, "Public: %s (%d)", f->name, f->players);
-            else if (f->max > 0) snprintf(desc, dn, "%s (%d/%d)", f->name, f->players, f->max);
+            if (f->max > 0) snprintf(desc, dn, "%s (%d/%d)", f->name, f->players, f->max);
             else snprintf(desc, dn, "%s (%d)", f->name, f->players);
         }
         ok = 1;

@@ -1,0 +1,112 @@
+diff --git a/src/input/sdl3_pad.c b/src/input/sdl3_pad.c
+index e8d4129..aa4c5f2 100644
+--- a/src/input/sdl3_pad.c
++++ b/src/input/sdl3_pad.c
+@@ -141,6 +141,31 @@ static int ready_locked(void)
+     return 1;
+ }
+ 
++int sdl3pad_get_type(DWORD port)
++{
++    int t = 0;
++    if (port >= NPADS)
++        return 0;
++    AcquireSRWLockExclusive(&s_lock);
++    if (ready_locked() && s_pad[port]) {
++        switch (SDL_GetGamepadType(s_pad[port])) {
++        case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4:  t = 2; break;   /* XBOX_PAD_PS4 */
++        case SDL_GAMEPAD_TYPE_PS5:                              t = 3; break;   /* XBOX_PAD_PS5 */
++        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
++        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
++        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
++        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
++        case SDL_GAMEPAD_TYPE_GAMECUBE:                         t = 4; break;   /* XBOX_PAD_NINTENDO */
++        default:                                                t = 1; break;   /* XBOX_PAD_XBOX: Xbox, and the rest */
++        }
++    }
++    ReleaseSRWLockExclusive(&s_lock);
++    return t;
++}
++
++static volatile LONG s_swap;
++void sdl3pad_set_swap(int bits) { InterlockedExchange(&s_swap, bits & 3); }
++
+ static SHORT flip_y(Sint16 v)
+ {
+     return v == -32768 ? 32767 : (SHORT)-v;     /* SDL's Y points down, XInput's up */
+@@ -179,6 +204,10 @@ DWORD sdl3pad_get_state(DWORD port, XINPUT_STATE *st)
+         if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_WEST))           b |= XINPUT_GAMEPAD_X;
+         if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_NORTH))          b |= XINPUT_GAMEPAD_Y;
+         /* Guide, touchpad, misc and paddles are left out on purpose. */
++        if ((s_swap & 1) && ((b & XINPUT_GAMEPAD_A) != 0) != ((b & XINPUT_GAMEPAD_B) != 0))
++            b ^= XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B;           /* the title's choice: A and B the other way */
++        if ((s_swap & 2) && ((b & XINPUT_GAMEPAD_X) != 0) != ((b & XINPUT_GAMEPAD_Y) != 0))
++            b ^= XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y;
+         x.wButtons = b;
+         x.bLeftTrigger  = trigger(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+         x.bRightTrigger = trigger(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+diff --git a/src/input/sdl3_pad.h b/src/input/sdl3_pad.h
+index b308a82..506cf13 100644
+--- a/src/input/sdl3_pad.h
++++ b/src/input/sdl3_pad.h
+@@ -31,6 +31,10 @@ DWORD sdl3pad_set_state(DWORD port, XINPUT_VIBRATION *vib);
+ /* Shortest rumble in ms; a sooner stop is held to it (0 = off, the default). */
+ void sdl3pad_set_rumble_min_ms(int ms);
+ DWORD sdl3pad_get_caps(DWORD port, DWORD flags, XINPUT_CAPABILITIES *caps);
++/* The kind of pad on a port, for the title's button prompts: XBOX_PAD_* (xinput_xbox.h); 0 = none. */
++int sdl3pad_get_type(DWORD port);
++/* Face buttons swapped for every pad: bit 0 A and B, bit 1 X and Y (a pad whose labels sit the other way). */
++void sdl3pad_set_swap(int bits);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+index 7c3b79f..3c0a584 100644
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -331,6 +331,29 @@ DWORD xbox_InputHostState(DWORD dwPort, void *pState)
+     return XInputGetState(dwPort, (XINPUT_STATE *)pState);
+ }
+ 
++int xbox_InputHostType(DWORD dwPort)
++{
++    if (dwPort >= XBOX_MAX_CONTROLLERS)
++        return XBOX_PAD_NONE;
++#if defined(XBOX_INPUT_SDL3)
++    return sdl3pad_get_type(dwPort);
++#else
++    {
++        XINPUT_STATE st;
++        return XInputGetState(dwPort, &st) == ERROR_SUCCESS ? XBOX_PAD_XBOX : XBOX_PAD_NONE;
++    }
++#endif
++}
++
++void xbox_InputSetFaceSwap(int bits)
++{
++#if defined(XBOX_INPUT_SDL3)
++    sdl3pad_set_swap(bits);
++#else
++    (void)bits;
++#endif
++}
++
+ BOOL xbox_InputPadPresent(DWORD dwPort)
+ {
+     XINPUT_STATE st;
+diff --git a/src/input/xinput_xbox.h b/src/input/xinput_xbox.h
+index d140920..c4825b9 100644
+--- a/src/input/xinput_xbox.h
++++ b/src/input/xinput_xbox.h
+@@ -120,6 +120,11 @@ BOOL xbox_InputPadPresent(DWORD dwPort);
+  * only; reads SDL3 pads under XBOX_INPUT_SDL3. Safe from any thread.
+  */
+ DWORD xbox_InputHostState(DWORD dwPort, void *pState);
++/* The kind of host pad on a port, for button prompts (SDL3 tells them apart; XInput pads are all Xbox). */
++enum { XBOX_PAD_NONE, XBOX_PAD_XBOX, XBOX_PAD_PS4, XBOX_PAD_PS5, XBOX_PAD_NINTENDO };
++int xbox_InputHostType(DWORD dwPort);
++/* Face buttons swapped on every host pad: bit 0 A and B, bit 1 X and Y (SDL3 builds). */
++void xbox_InputSetFaceSwap(int bits);
+ 
+ /** Run the mapper on synthetic states and log PASS/FAIL ([PADTEST]). Returns failures. */
+ int xbox_InputSelfTest(void);

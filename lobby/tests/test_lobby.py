@@ -115,6 +115,8 @@ def inputs(match, first, count, fb=4):
 
 def main():
     data = tempfile.mkdtemp(prefix='mvc2lobby_')
+    with open(os.path.join(data, 'lobby.ini'), 'w') as f:       # the next match at once; leaving early loses too
+        f.write('winner_secs=0\nearly_leave_secs=0\nchat_burst=5\nchat_window=5\nport=%d\n' % PORT)
     srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, bufsize=1)
     out = []
@@ -184,6 +186,21 @@ def main():
         check(ga.get('side') == '1' and gc.get('side') == '2', 'the winner keeps its side, the next in line takes the other')
         check(b.wait('G', timeout=0.5) is None, 'the loser is not put back in line without Ready')
         m2 = int(ga['match'])
+        a.send('S', 'match=%d\nstate=running' % m2); c.send('S', 'match=%d\nstate=running' % m2)     # leaving before the fight counts for nobody
+
+        print('the games\' states against each other, and problems, in the log')
+        hsh = lambda f, h: struct.pack('<IIQ', m2, f, h)
+        a.send('h', hsh(60, 7)); c.send('h', hsh(60, 7)); b.send('h', hsh(60, 7))
+        c.send('h', hsh(120, 9)); a.send('h', hsh(120, 8)); time.sleep(0.3)
+        b.send('h', hsh(120, 8))
+        a.send('h', hsh(180, 5)); c.send('h', hsh(180, 5)); time.sleep(0.3)
+        b.send('h', hsh(180, 4)); b.send('B', 'crash: at x+0x1\r\nfake line'); time.sleep(0.5)
+        said = [l for l in out if 'match %d:' % m2 in l or 'PROBLEM' in l]
+        check(sum('OUT OF SYNC' in l for l in said) == 2, 'one line for each game that differs')
+        check(any('(player 2) differs' in l and 'at frame 120 ' in l for l in said), 'player 2 differs from frame 120, whoever sends first')
+        check(any('same as' in l and 'at frame 180' in l for l in said), 'and is the same again at 180')
+        check(any('(watching) differs' in l and 'at frame 180 ' in l for l in said), 'a spectator differs from frame 180')
+        check(any('crash: at x+0x1' in l for l in said) and not any('fake line' in l for l in out), 'a crash is one line, and only one')
         c.send('Q')
         x = kv(a.wait('X') or b'')
         check(x.get('result') == 'forfeit' and x.get('winner') == '1', 'leaving mid-match loses it')
@@ -365,6 +382,9 @@ def main():
 
         cmd('set resume_secs 2')
         other = b2 if host is a2 else a2
+        for u in (host, other):
+            u.send('S', 'match=%s\nstate=running' % g['match'])
+        time.sleep(0.3)
         other.close()
         x = kv(host.wait('X', timeout=8) or b'')
         check(x.get('result') == 'forfeit' and x.get('winner') == g.get('side'), 'a game that does not come back loses the match')

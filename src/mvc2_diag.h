@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-/* Player build: everything printed from here on also goes to <data_dir>\logs\mvc2-<date>-<time>.log (the last three
- * runs are kept), trimmed and with the Windows user name blanked out, and on to wherever it went before (RecompLauncher
+/* Player build: everything printed from here on also goes to <data_dir>\logs\mvc2-<date>-<time>.log (the last 20
+ * runs are kept, 60 MB at most), trimmed and with the Windows user name blanked out, and on to wherever it went before (RecompLauncher
  * captures it). Call before anything is printed. */
 void mvc2_diag_log_start(const char *data_dir);
 

@@ -1,0 +1,74 @@
+# Words the room's chat hides: the first letter stays, a * for each letter after it.
+# The room is for a mature audience: only the strongest words and slurs are hidden. Everyday swearing shows.
+#
+# One word a line. Capitals do not matter, and neither do stretched letters or look-alikes (0 for o, 1 for i, $ for s...).
+# A word matches only as a whole word: "dick" would not touch "Dickson".
+# A * at the end also takes any longer word that starts the same way: "fuck*" is also fucker, fucking, fuckyou.
+# A - in front is a word that is never hidden, whatever else matches it.
+# A # in front switches a line off.
+# The server reads this file again when it changes: chat_words.txt in its data folder.
+
+# the strongest
+fuck*
+motherfuck*
+cunt*
+
+# racial and ethnic slurs
+nigger*
+nigga*
+chink
+chinks
+spic
+spics
+kike
+kikes
+gook
+gooks
+wetback*
+beaner
+beaners
+coon
+coons
+paki
+pakis
+raghead*
+towelhead*
+
+# slurs against gay and transgender people
+fag
+fags
+faggot*
+dyke
+dykes
+tranny
+trannies
+
+# slurs against disabled people
+retard
+retards
+retarded
+
+# everyday swearing, shown: take the # away to hide one
+#shit
+#shits
+#shitty
+#shitting
+#shithead*
+#bullshit*
+#bitch*
+#asshole*
+#arsehole*
+#dick
+#dicks
+#dickhead*
+#cock
+#cocks
+#cocksuck*
+#pussy
+#pussies
+#bastard*
+#whore*
+#slut*
+#wank
+#wanker*
+#twat*

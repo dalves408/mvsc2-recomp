@@ -150,12 +150,64 @@ Edit-Sub 'sub_001FEBE0' 'mvc2_net_read_poll' {
   param($c)
   return (Sub1 $c '(void sub_001FEBE0\(void\)\r?\n\{\r?\n(?:[^\r\n]*\r?\n){3,6}?    \(void\)_fa; \(void\)_fb; \(void\)_fas; \(void\)_fbs;\r?\n)' ('$1    { extern void mvc2_net_read_poll(uint32_t); mvc2_net_read_poll(MEM32(esp + 4)); }' + "`n") 'read poll')
 }
+# Where rumble goes out (src/mvc2_vibrate.c, mvc2_vibrate_out): sub_001F61A0(pad, big motor, small motor). In an online
+# match only this PC's player's, to its own pad, and only with its own setting on.
+Edit-Sub 'sub_001F61A0' 'mvc2_vibrate_out' {
+  param($c)
+  return (Sub1 $c '(loc_001F61A0: ;\r?\n)' ('$1    { extern int mvc2_vibrate_out(uint32_t); int p_ = mvc2_vibrate_out(MEM32(esp + 4)); if (p_ < 0) { esp += 4; return; } MEM32(esp + 4) = (uint32_t)p_; } /* mvc2: online, to its own pad */' + "`n") 'rumble out')
+}
+# The sound loader's wait for the music (src/mvc2_netplay.c, mvc2_net_music_ready): a sound bank is not read while the
+# music is being prepared (sub_001E7540), which takes as many frames as the PC needs. In a netplay session it is not waited
+# for, so the load, and what the menus do after it, falls on the same frame on every PC.
+Edit-Sub 'sub_001E7540' 'mvc2_net_music_ready' {
+  param($c)
+  return (Sub1 $c '(loc_001E7540: ;\r?\n)' ('$1    { extern int mvc2_net_music_ready(void); int r_ = mvc2_net_music_ready(); if (r_ >= 0) { eax = (uint32_t)r_; esp += 4; return; } } /* mvc2: not by the music in netplay */' + "`n") 'music ready')
+}
 # The clock (src/mvc2_netplay.c, mvc2_net_local_time): the Clock tower stages set their clock's hands from the local time
 # (sub_001EC420, the game's one GetLocalTime). In a netplay session two PCs' clocks differ by a second or so, and the
 # hands then differ in the state the two compare; there the time comes from the frame being run.
 Edit-Sub 'sub_001EC420' 'mvc2_net_local_time' {
   param($c)
   return (Sub1 $c '    PUSH32\(esp, 0x001EC42Du\); RECOMP_ABI_CALL\(0x0020D465u, sub_0020D465\);[^\r\n]*' '    { extern void mvc2_net_local_time(void); mvc2_net_local_time(); } /* mvc2: GetLocalTime, from the frame in netplay */' 'local time')
+}
+# The pause menu in a session (src/mvc2_netplay.c, pause_rule): closing it (Continue or Start: sub_001DBE80) waits for the
+# 3 seconds counted on both screens. Its items (sub_001DDF60) are CONTINUE and BUTTON CONFIG only: COMMAND LIST and MODE
+# MENU (the way out of the match) are neither drawn nor reached by the cursor, and do nothing.
+Edit-Sub 'sub_001DBE80' 'mvc2_net_pause_close' {
+  param($c)
+  return (Sub1 $c '(loc_001DBE80: ;\r?\n)' ('$1    { extern int mvc2_net_pause_close(void); if (mvc2_net_pause_close()) { esp += 4; return; } } /* mvc2: netplay counts to 3 first */' + "`n") 'pause close')
+}
+Edit-Sub 'sub_001DDF60' 'mvc2_net_no_mode_menu' {
+  param($c)
+  return (Sub1 $c '(loc_001DE05D: ;\r?\n)' ('$1    { extern int mvc2_net_no_mode_menu(void); if (mvc2_net_no_mode_menu()) goto loc_001DE064; } /* mvc2: not out of a netplay match */' + "`n") 'mode menu')
+}
+Edit-Sub 'sub_001DDF60' 'mvc2: two items in netplay' {
+  param($c)
+  $c = Sub1 $c '(loc_001DDFB7: ;\r?\n)' ('$1    { extern int mvc2_net_no_mode_menu(void); if (eax >= 2 && eax <= 3 && mvc2_net_no_mode_menu()) eax = eax == 3 ? 1 : 0; } /* mvc2: two items in netplay */' + "`n") 'pause cursor'
+  $c = Sub1 $c '(    esi = 0x2D3F43;\r?\n    edi = 4;\r?\n)' ('$1    { extern int mvc2_net_no_mode_menu(void); if (mvc2_net_no_mode_menu()) edi = 2; }' + "`n") 'pause items'
+  return (Sub1 $c '(loc_001DE034: ;\r?\n)' ('$1    { extern int mvc2_net_no_mode_menu(void); if (mvc2_net_no_mode_menu()) goto loc_001DE064; }' + "`n") 'command list')
+}
+# MODE SELECT (src/mvc2_netplay.c, mvc2_net_mode_normal): after the third pick (sub_00170B10) the game asks Normal or Easy,
+# except in two modes; a netplay session takes their way, with both players on Normal.
+Edit-Sub 'sub_00170B10' 'mvc2_net_mode_normal' {
+  param($c)
+  return (Sub1 $c '(loc_00170B91: ;\r?\n)' ('$1    { extern int mvc2_net_mode_normal(uint32_t); if (mvc2_net_mode_normal(eax)) goto loc_00170BBD; } /* mvc2: always Normal in netplay */' + "`n") 'mode select')
+}
+# The same character twice on a team (src/mvc2_netplay.c, mvc2_net_no_repeats): the select screens allow it (0x5C9DCD = 1)
+# once every character is unlocked, which a room's games are. In a netplay session it stays off: a picked character leaves
+# that player's list, and the cursor passes over it.
+foreach ($f in 'sub_0016E2B0', 'sub_0016FD40') {
+Edit-Sub $f 'mvc2_net_no_repeats' {
+  param($c)
+  return (Sub1 $c '    MEM8\(0x5C9DCD\) = 1;\r?\n' ('    { extern int mvc2_net_no_repeats(void); MEM8(0x5C9DCD) = mvc2_net_no_repeats() ? 0 : 1; } /* mvc2: no repeats in netplay */' + "`n") 'no repeats')
+}
+}
+# The save screens' timer (sub_001E72A0, through sub_001EC470: GetTickCount, used for nothing else): the boot's "checking
+# the save" message stays up 3.2 s by the clock. In a netplay session it counts frames, so it ends on the same frame on
+# every PC, whatever its speed, and in the fast walk to the character select (src/mvc2_netplay.c, mvc2_net_ticks).
+Edit-Sub 'sub_001EC470' 'mvc2_net_ticks' {
+  param($c)
+  return (Sub1 $c '(loc_001EC470: ;\r?\n)' ('$1    { extern int mvc2_net_ticks(uint32_t *); uint32_t t_; if (mvc2_net_ticks(&t_)) { eax = t_; esp += 4; return; } } /* mvc2: the time by frames in netplay */' + "`n") 'net ticks')
 }
 if ($DpcGuard) {   # opt-in: P0 alone gave 0 crashes / 80 loaded launches; P1 can touch a stale ED, so it is not default
 Edit-Sub 'sub_002C6908' 'mvc2_cancel_notfound' {

@@ -9,6 +9,12 @@
  * mask), and the after-load hooks (the same ones as Unlock everything) put it back over the game's defaults or save.
  * With no setting yet the game's own value stands (off).
  *
+ * In an online match the game's own switch is on for both players on every PC, whatever they have set: it is part of the
+ * match's state, and two players who had it differently were called out of sync (the switch itself, the requests for
+ * rumble at each hit, the ON or OFF drawn in Button Config). This PC's setting (player 1's) decides where the rumble goes
+ * out instead (mvc2_vibrate_out, from the game's one place for it, sub_001F61A0): its own player's, to its first pad. A
+ * change in the pause's Button Config is this player's setting from then on.
+ *
  * Strong rumble (settings.ini [input] rumble_strong, default on): the game drives mostly the Duke's big motor (65535 /
  * 257 on a heavy hit), which feels faint on a modern pad; with it on both motors run at the stronger level
  * (xbox_InputSetRumbleStrong in the toolkit, patch 0028). It applies at once.
@@ -19,9 +25,11 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 extern ptrdiff_t g_xbox_mem_offset;
 extern const char *mvc2_data_dir(void);
+extern int mvc2_net_seat(void);          /* -1 not an online match, 0 or 1 this PC's player, 2 a spectator */
 extern void xbox_InputSetRumbleStrong(int on);
 extern void xbox_InputSetRumbleMinMs(int ms);
 
@@ -57,6 +65,7 @@ void mvc2_vibrate_after_load(void)
     int m = saved_mask(), p, live;
     if (!g_xbox_mem_offset)
         return;
+    if (mvc2_net_seat() >= 0) m = 3;
     if (m >= 0) {
         G8(VIB_MASK) = (uint8_t)((G8(VIB_MASK) & ~3u) | (unsigned)m);
         for (p = 0; p < PLAYERS; p++)
@@ -80,6 +89,13 @@ void mvc2_vibrate_packed(void)
         return;
     { extern void mvc2_buttons_packed(void); mvc2_buttons_packed(); }           /* your Button Config (mvc2_buttons.c) */
     m = G8(VIB_MASK) & 3;
+    if (mvc2_net_seat() >= 0) {              /* only what this player changed there */
+        static int was = 1;
+        int seat = mvc2_net_seat(), on = seat < 2 ? (m >> seat) & 1 : was;
+        if (on == was) return;
+        was = on;
+        m = ((saved_mask() < 0 ? 0 : saved_mask()) & ~1) | on;
+    }
     if (m == saved_mask())
         return;
     ini_path(path, sizeof path);
@@ -87,6 +103,18 @@ void mvc2_vibrate_packed(void)
     WritePrivateProfileStringA("input", "vibrate", v, path);
     s_saved = m;
     fprintf(stderr, "[VIBRATE] P1 %s, P2 %s (kept for the next start)\n", (m & 1) ? "on" : "off", (m & 2) ? "on" : "off");
+}
+
+/* The game sends rumble to a pad: the pad it goes to, or -1 for none. */
+int mvc2_vibrate_out(uint32_t pad)
+{
+    static uint32_t in[2], out;                 /* MVC2_VIB_LOG=1 (tests): how many came and went out */
+    int seat = mvc2_net_seat(), to;
+    if (seat < 0) return (int)pad;
+    to = seat == (int)pad && saved_mask() > 0 && (saved_mask() & 1) ? 0 : -1;
+    in[pad & 1]++; out += to >= 0;
+    if ((in[0] + in[1]) % 20 == 0 && getenv("MVC2_VIB_LOG")) fprintf(stderr, "[VIBRATE] seat %d: asked P1 %u P2 %u, sent %u\n", seat, in[0], in[1], out);
+    return to;
 }
 
 int mvc2_rumble_strong_setting(void)

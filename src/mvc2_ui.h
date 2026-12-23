@@ -53,6 +53,10 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
 
 /* Outlined comic type: black outline (outline px), colour fill, a red drop shadow. fmt: DT_LEFT / DT_CENTER / DT_RIGHT,
  * centred vertically. */
+/* Signs beside a player's name who holds a match back: a weak connection (one bar of four), a slow PC (a gauge, its
+ * needle low). flags UI_WEAK_NET | UI_SLOW_PC; from x, centred on cy, h high. The width, and drawn if draw. */
+enum { UI_WEAK_NET = 1, UI_SLOW_PC = 2 };
+int  ui_trouble_icons(HDC dc, int x, int cy, int h, int flags, int draw);
 void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const char *s, UINT fmt, int outline);
 
 /* The art column: the front cover's colour panels with halftone dots around a dark diamond with the back cover's
@@ -73,8 +77,26 @@ void ui_option_row(HDC dc, const UiFonts *f, const RECT *row, const char *label,
 
 /* A button. primary: the red one (Save, Yes). */
 void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int primary, int selected, int hover);
-void ui_pad_glyph(HDC dc, const UiFonts *f, int cx, int cy, int rad, char letter);   /* A, B, X, Y: a face button */
-void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, char letter, int primary, int selected, int hover);
+
+/* Button prompts that match the device in use (mvc2_prompt.c): the keyboard, or an Xbox, PlayStation or Nintendo pad. */
+enum { PR_KEYS, PR_XBOX, PR_PS4, PR_PS5, PR_NINTENDO };
+int  mvc2_prompt_style(void);        /* the device used last */
+int  mvc2_prompt_pad_style(void);    /* the pad used last (Xbox until one is): for what only a pad does */
+void mvc2_prompt_set(int style);
+void mvc2_prompt_key(void);          /* a key or a click: the keyboard */
+void mvc2_prompt_poll(void);         /* the game's process: the pads */
+int  mvc2_face_swap(void);           /* face buttons swapped: bit 0 A and B, bit 1 X and Y (settings.ini [input] face_swap) */
+void mvc2_face_swap_set(int bits);
+extern int ui_face_swap;             /* the same, for the prompts: {A} shows the button pressed for A */
+/* A pad button's icon, by the Xbox name of its place (A bottom, B right, X left, Y top; LB RB LT RT START BACK DPAD),
+ * or a key ("k:Esc"), centred on cy, h high, from x; its width. draw 0: only measures. */
+int  ui_prompt_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw);
+/* Text with icons in it: {A}, {LB}, {START}, {k:Enter}... DT_LEFT, DT_CENTER or DT_RIGHT; DT_VCENTER; DT_WORDBREAK
+ * for more than one line. */
+void ui_prompt_text(HDC dc, const UiFonts *f, HFONT font, COLORREF color, const RECT *r, const char *s, UINT fmt, int style);
+/* ui_button with a pad button's icon before its text (tok as for ui_prompt_icon; none for the keyboard). */
+void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, const char *tok, int style, int primary,
+                     int selected, int hover);
 
 /* A dark box with wrapped text in it (the guide's description boxes). Returns the height used. */
 int  ui_note_box(HDC dc, const UiFonts *f, const RECT *r, const char *text);
