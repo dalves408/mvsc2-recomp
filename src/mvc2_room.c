@@ -794,7 +794,7 @@ int mvc2_room_match_done(void) { return s_role != ROLE_GAME || !s_match_arg ? 0 
  * shown, then the room's winner screen comes up over it all the same ('w'), where X leaves the queue and Y gets in line;
  * the pads are the room's from here. Still nothing after OVER_MS: a game in the room again, in no match. */
 #define GRAB_MS 2000                      /* the picture for the winner's screen: this long after the result held */
-#define OVER_MS 20500
+#define OVER_MS 10500
 static void idle_extra(char *out, size_t n);
 static void over_frame(void)
 {
@@ -838,6 +838,7 @@ static Board s_board;
 /* The match just over ('X'): the winner's screen, then the board, until the next game is ready ('r'). */
 static struct { int have, winner, forfeit, ko, life[2]; uint32_t match; char name[2][40]; DWORD t; } s_win;   /* ko: 1 K.O., 0 time over, -1 not known */
 static struct { uint32_t match, *px; int w, h; } s_last;   /* the frame the fight was decided on, from the game ('f'); under s_view_cs */
+static int   s_ready;                 /* the game is ready to be seen ('r') */
 static int   s_cover;                     /* the room's window covers the game's (a restart, a boot) */
 static DWORD s_cover_from, s_cover_t;     /* from when, and since when (a game that never says it is ready) */
 static uint32_t s_catch_f, s_catch_have;  /* a spectator's game catching up ('c'): its frame, the frames it has */
@@ -853,6 +854,7 @@ static void win_cover(void)
     s_win_pending = 0;
     if (now - s_win.t > 30000) { s_win.have = 0; return; }
     s_win.t = now;
+    s_ready = 0;                          /* not this game any more: the next one says when */
     s_cover = 1;
     s_cover_from = s_cover_t = now;
 }
@@ -862,10 +864,18 @@ static int   s_mute_want = -1, s_mute_done = -1;   /* the game: what the room wa
 extern void  xa2_set_muted(int muted);
 extern int   xa2_is_active(void);
 #define WIN_DELAY 0                       /* (the game shows its own finish first; then win_cover) */
-#define WIN_SHOW  20000                   /* the winner's screen; then the board */
+#define WIN_SHOW  10000                   /* the winner's screen; then the board */
+#define WIN_LEAST 4000                    /* of it, for those who have nothing to decide */
 static volatile LONG s_board_seq;
 static DWORD s_board_drawn_t;
 static int board_up(void);            /* the loading screen's last frame */
+static int deciding(const RoomView *v)   /* this player won and the server waits to hear whether they stay */
+{
+    int i;
+    if (!v->choosing || v->match_id || (int32_t)(v->choose_t - GetTickCount()) <= 0) return 0;
+    for (i = 0; i < v->npeople; i++) if (v->people[i].num == v->you) return strchr(v->people[i].flags, 'W') != NULL;
+    return 0;
+}
 
 static int split_tabs_(char *s, char **f, int max)
 {
@@ -1492,6 +1502,7 @@ static void start_game(const char *extra)
     s_match_arg = arg_u32(extra, "--lobby-match ");
     s_watch_arg = arg_u32(extra, "--lobby-watch ");
     s_side_arg = (int)arg_u32(extra, "--lobby-side ");
+    s_ready = 0;
     s_next_set = 0; s_fallback[0] = 0; s_fallback_t = 0; s_fallback_play = 0;
     s_gpad = 0; s_gplay = 0; s_typing_sent = -1; s_game_wnd = NULL;
 fail:
@@ -1521,7 +1532,7 @@ static void lobby_from_game(Msg *m)
     switch (m->type) {
     case 'z': snprintf(s_next, sizeof s_next, "%s", (const char *)m->d); s_next_set = 1; win_cover(); break;
     case 'w': win_cover(); break;                          /* its match's finish is shown, nothing next yet */
-    case 'r': s_cover = 0; break;                          /* the game is ready to be seen */
+    case 'r': s_ready = 1; break;                          /* the game is ready to be seen */
     case 'f': {                                             /* the frame the fight was decided on: match, w | h << 16, pixels */
         uint32_t hd[2], w, h;
         if (m->n < 8) break;
@@ -1914,6 +1925,16 @@ static void lobby_tick(void)
     char idle[700];
     int t;
     lobby_drain();
+    if (s_ready && s_cover && !deciding(&s_view)) s_cover = 0;    /* the game comes up, but not over the winner's choice */
+    {   /* The winner's screen gives way to the board, with its stats, as soon as it has done its work: the winner has
+         * answered, or their time is up; the others go with them, once they have seen it WIN_LEAST. */
+        static int was;
+        int now = s_win.have && s_cover && deciding(&s_view);
+        int open = s_view.choosing && !s_view.match_id && (int32_t)(s_view.choose_t - GetTickCount()) > 0;
+        if (s_win.have && !s_win_pending && ((was && !now) || (!open && GetTickCount() - s_win.t > WIN_LEAST)))
+            s_win.have = 0;
+        was = now;
+    }
     banner_tick();
     if (s_game_in) {   /* the game: silent while covered */
         int cov = s_cover && GetTickCount() - s_cover_from < 0x80000000u;
@@ -2123,12 +2144,12 @@ static void win_how(HDC dc, const UiFonts *f, int x0, int y0, int x1, int w)
 /* The winner's choice, over the foot of their screen while the server waits for it: a box that flashes, the seconds left
  * large, a bar running out, and the two buttons, for the pad and the mouse. */
 static RECT s_dec_leave, s_dec_stay;     /* the buttons (frame_proc); empty when the box is not up */
-#define DECIDE_MS 20000
+#define DECIDE_MS 10000
 static void draw_decide(HDC dc, const UiFonts *f, int dx, int dy, DWORD left, int challenger)
 {
     RECT b, r;
     char t[80];
-    int hot = left < 6000, on = (left / (hot ? 250 : 500)) & 1, st = mvc2_prompt_style(), x1;
+    int hot = left < 4000, on = (left / (hot ? 250 : 500)) & 1, st = mvc2_prompt_style(), x1;
 #define DX(v_) (dx + ui_px(f, (v_)))
 #define DY(v_) (dy + ui_px(f, (v_)))
     SetRect(&b, DX(50), DY(513), DX(850), DY(638));
@@ -2160,9 +2181,7 @@ static void draw_winner(HDC dc, const UiFonts *f, const Board *b, const RoomView
     RECT r;
     DWORD age = now - s_win.t - WIN_DELAY;
     int shot = s_last.px && s_last.match == s_win.match && s_last.w > 0 && s_last.h > 0;
-    int decide = 0;                      /* this player won, and the server waits to hear whether they stay */
-    if (v->choosing && !v->match_id && (int32_t)(v->choose_t - now) > 0)
-        for (i = 0; i < v->npeople; i++) if (v->people[i].num == v->you && strchr(v->people[i].flags, 'W')) decide = 1;
+    int decide = deciding(v);
 #define WX(v_) (dx + ui_px(f, (v_)))
 #define WY(v_) (dy + ui_px(f, (v_)))
     if (w < 0 || w > 1) w = 0;
@@ -2459,7 +2478,7 @@ static void draw_board(HDC dc, const RECT *area)
 #define Y(v_) (dy + ui_px(f, (v_)))
 
     SetRectEmpty(&s_dec_leave); SetRectEmpty(&s_dec_stay);
-    if (s_win.have && now - s_win.t < WIN_DELAY + WIN_SHOW) {
+    if (s_win.have && (now - s_win.t < WIN_DELAY + WIN_SHOW || deciding(v))) {
         draw_winner(dc, f, &b, v, dx, dy, now);
         free(v);
         s_board_drawn_t = now;

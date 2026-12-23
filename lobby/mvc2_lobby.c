@@ -304,7 +304,7 @@ static void settings_defaults(void)
     S.resume_secs = 60;
     S.early_leave_secs = 30;
     S.pause_secs = 30;
-    S.winner_secs = 25;               /* 5 s of the finish, then 20 on the winner's screen */
+    S.winner_secs = 15;               /* 5 s of the finish, then 10 on the winner's screen */
     S.chat_burst = 8;
     S.chat_window = 10;
     S.chat_repeat_secs = 10;

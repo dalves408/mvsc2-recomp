@@ -1008,9 +1008,8 @@ static uint32_t remote_input(uint32_t f)
 
 /* ---- a pause in a match ------------------------------------------------------------------------------------------
  * Start in a fight opens the game's pause menu (0x5FA280: the player who paused, 1 or 2; 0 none), for as long as that
- * player likes. In a session it is theirs alone (Button Config, Command List; the other player's buttons do nothing),
- * for at most s_pause_secs (the room's pause_secs), and MODE MENU, the way out of the match, does nothing. Continue, or
- * Start, does not close it at once: the game's own close (sub_001DBE80, scripts/patch_gen.ps1) only asks for it here
+ * player likes. In a session it is theirs alone (the other player's buttons do nothing), for at most s_pause_secs (the
+ * room's pause_secs), and has two items, CONTINUE and BUTTON CONFIG (mvc2_net_no_mode_menu). Continue, or Start, does not close it at once: the game's own close (sub_001DBE80, scripts/patch_gen.ps1) only asks for it here
  * (mvc2_net_pause_close); then, as when the time is up, there are 3 seconds, counted on both screens, and it is closed
  * from whatever page it is on (pause_close). All of it follows from the match's state and the inputs, by frame, so every
  * PC does the same, the spectators too; a rollback works it out again. */
@@ -1020,7 +1019,14 @@ typedef struct { uint32_t frame, since; uint8_t phase, by, ask; } PauseRow;     
 static PauseRow s_pz[RING];
 static int s_pause_secs = 30, s_pause_closing;
 void mvc2_net_pause_limit(int secs) { s_pause_secs = secs < 5 ? 5 : secs > 300 ? 300 : secs; }
-static void pause_rule(uint32_t f)           /* before frame f runs, its inputs in s_cur_in */
+static void pause_hold(uint32_t f)           /* the buttons that do nothing in frame f, by its row (pause_rule) */
+{
+    const PauseRow *r = &s_pz[f % RING];
+    if (r->frame != f || !r->phase) return;
+    s_cur_in[2 - r->by] = 0;                 /* the other player */
+    if (r->phase == 2) s_cur_in[r->by - 1] = 0;
+}
+static void pause_rule(uint32_t f)           /* before frame f runs, its inputs in s_cur_in: once a run (the menu may close in it) */
 {
     PauseRow *r = &s_pz[f % RING], p = s_pz[(f + RING - 1) % RING];
     uint8_t by = GP(PAUSE_BLOCK)[0] & 3u;
@@ -1032,8 +1038,7 @@ static void pause_rule(uint32_t f)           /* before frame f runs, its inputs 
     if (p.phase && p.by == by) { r->phase = p.phase; r->since = p.since; }
     else r->phase = 1;
     if (r->phase == 1 && (p.ask || f - r->since >= (uint32_t)s_pause_secs * 60u)) { r->phase = 2; r->since = f; }
-    s_cur_in[2 - by] = 0;                    /* the other player */
-    if (r->phase == 2) s_cur_in[by - 1] = 0;
+    pause_hold(f);
 }
 int mvc2_net_pause_close(void)               /* the game is about to close its pause menu: 1, not now */
 {
@@ -1042,6 +1047,7 @@ int mvc2_net_pause_close(void)               /* the game is about to close its p
     r->ask = 1;
     return 1;
 }
+/* COMMAND LIST and MODE MENU, the way out of the match, are not in the pause menu of a session. */
 int mvc2_net_no_mode_menu(void) { return s_mode == M_NET || s_mode == M_WATCH; }
 static void pause_close(uint32_t f)          /* in run_one, before the frame: the 3 seconds are over */
 {
@@ -1160,6 +1166,7 @@ static void walk_pace(void)
 
 #define WALK_AHEAD 24                         /* the walk's inputs are known: sent this many frames ahead */
 static void pause_rule(uint32_t f);
+static void pause_hold(uint32_t f);
 static int net_delay_now(void)
 {
     int d = s_delay;
@@ -1232,7 +1239,10 @@ void mvc2_net_local_input(uint32_t p0, uint32_t p1)
     if (in_has(s_local_p, s_frame)) {         /* with no input delay this frame's own input is only known now */
         s_cur_in[s_local_p] = s_in[s_local_p][s_frame % RING];
         s_cur_in[1 - s_local_p] = s_used[s_frame % RING];
-        pause_rule(s_frame);                  /* a pause holds this player's buttons too */
+        /* A pause holds this player's buttons too: as pause_rule settled it before the frame, not worked out again. In the
+         * frame that ends the 3 seconds the menu has closed by now, and a button held just then went through here, but not
+         * in a spectator's game, nor when a rollback ran the frame again. */
+        pause_hold(s_frame);
     }
     (void)p1;
 }
@@ -1483,6 +1493,32 @@ void mvc2_net_read_poll(uint32_t req)
     if ((int8_t)GP(req + 1)[0] == 2 && s_lw_timeouts++ < 10) logf_("frame %u: a read was still in flight after 3 s", s_frame);
 }
 
+/* Before it reads a sound bank, the game waits until its music player (ADX, 0x5C9B1C) is not preparing a track
+ * (sub_001E7540: the status is not 1 or 2), for the disc drive's sake: once a frame in the loader's sound channel
+ * (sub_000196F0), in a loop in the loads the game waits for (sub_00019480). The player prepares on its own thread, in real
+ * time, so the bank's load, and all that is queued behind it, fell on another frame from PC to PC: 1 to 14 frames in the
+ * boot and at the character select. No test game went out of step by it, but nothing should run by the clock here. In a
+ * session it is always ready: the game reads banks while music plays anyway. Called from the top of the generated sub_001E7540 (scripts/patch_gen.ps1); -1: the game's own check.
+ * MVC2_NET_MUSICWAIT (tests): 0 the game's own check, late:<n> the same with up to n polls more. */
+int mvc2_net_music_ready(void)
+{
+    static int mode = -1;
+    static uint32_t late, left, rnd;
+    if ((s_mode != M_NET && s_mode != M_WATCH) || GetCurrentThreadId() != s_main_tid) return -1;
+    if (mode < 0) {
+        const char *v = getenv("MVC2_NET_MUSICWAIT");
+        mode = !v ? 1 : 0;
+        if (v && !strncmp(v, "late:", 5)) late = (uint32_t)atoi(v + 5);
+        rnd = GetCurrentProcessId() * 2654435761u | 1u;
+    }
+    if (mode) return 1;
+    if (late) {
+        if (!left) { rnd = rnd * 1664525u + 1013904223u; left = 1 + (rnd >> 8) % late; }
+        if (--left) return 0;
+    }
+    return -1;
+}
+
 /* MODE SELECT (Normal or Easy), a player's last step on the select screen: not asked in a session, both are Normal. From
  * the step before it (sub_00170B10, scripts/patch_gen.ps1), which then ends the player's selection as it does in the
  * modes without the question. The choice is in the match settings, 0x6555E0 + 0x10A, u16 per player: 1 Normal, 0 Easy. */
@@ -1623,11 +1659,48 @@ static void desync_ring_write(void)
     logf_("desync ring: the states of the last %u confirmed frames are in %s", s_ring_n, s_dump_dir);
 }
 
+/* MVC2_NET_TRACE=<file>: every dword of the state that changed, frame by frame (only frames that ran with both real
+ * inputs), so two runs of a match can be compared to the first frame and address that differ. Tests only. The file:
+ * "MVTR", then per frame: frame, in0, in1, rand seed, file operations so far, read waits so far, n, n * (address, value). */
+static void trace_state(uint32_t f)
+{
+    static FILE *o;
+    static int tried;
+    static uint8_t *old;
+    static uint32_t *out;
+    uint32_t n = 0, head[7];
+    size_t off = 0;
+    int i;
+    if (!tried) {
+        const char *v = getenv("MVC2_NET_TRACE");
+        tried = 1;
+        if (v && (old = (uint8_t *)calloc(1, s_state_size)) != NULL && (out = (uint32_t *)malloc(s_state_size * 2)) != NULL &&
+            (o = fopen(v, "wb")) != NULL) { setvbuf(o, NULL, _IOFBF, 1 << 20); fwrite("MVTR", 1, 4, o); }
+    }
+    if (!o) return;
+    for (i = 0; i < s_nranges; i++) {
+        uint32_t a = s_ranges[i].lo, k, m;
+        for (; a < s_ranges[i].hi; a += m, off += m) {
+            m = s_ranges[i].hi - a > 256 ? 256 : s_ranges[i].hi - a;
+            if (!memcmp(old + off, GP(a), m)) continue;
+            for (k = 0; k < m; k += 4)
+                if (memcmp(old + off + k, GP(a + k), 4)) { out[n * 2] = a + k; out[n * 2 + 1] = G32(a + k); n++; }
+            memcpy(old + off, GP(a), m);
+        }
+    }
+    head[0] = f; head[1] = s_cur_in[0]; head[2] = s_cur_in[1]; head[3] = rng_get();
+    head[4] = (uint32_t)xbox_file_ops_all; head[5] = s_lw_waits; head[6] = n;
+    fwrite(head, 4, 7, o);
+    fwrite(out, 8, n, o);
+    if (f % 60 == 0) fflush(o);
+}
+
 static void dump_state(uint32_t f)
 {
     char path[MAX_PATH];
     FILE *o;
     int i;
+    trace_state(f);
     desync_ring_keep(f);
     if (!s_dump_dir || f % s_dump_every || s_ring_n) return;
     snprintf(path, sizeof path, "%s\\state_%06u.bin", s_dump_dir, f);
