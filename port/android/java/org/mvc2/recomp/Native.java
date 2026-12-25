@@ -1,0 +1,40 @@
+package org.mvc2.recomp;
+
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+
+/* What Java and port/src/android.c call in each other. */
+final class Native {
+    /* before the game's main: its folder, and settings a test passes on */
+    static native void setup(String base, String[] env);
+    /* a room's game, in GameService's process; does not return */
+    static native void runGame(String base, String[] args, String[] env, int[] fds);
+    static native boolean httpGot(long user, byte[] p, int n, int status);
+
+    /* The texture pack's download: 0 done, 1 broken off. */
+    static int http(String url, long from, long user) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(20000);
+            c.setRequestProperty("User-Agent", "MvC2Recomp/1.0");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            if (from > 0) c.setRequestProperty("Range", "bytes=" + from + "-");
+            int status = c.getResponseCode();
+            if (status >= 400 || !"https".equals(c.getURL().getProtocol())) return 1;
+            byte[] b = new byte[1 << 17];
+            try (InputStream in = c.getInputStream()) {
+                for (int n; (n = in.read(b)) > 0; )
+                    if (!httpGot(user, b, n, status)) return 1;
+            }
+            return 0;
+        } catch (Exception e) {
+            android.util.Log.w("mvc2", "download: " + e);
+            return 1;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+}

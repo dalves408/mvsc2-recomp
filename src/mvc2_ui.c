@@ -464,6 +464,11 @@ void ui_header(HDC dc, const UiFonts *f, const RECT *band, const char *strip_tex
                 pad = ui_px(f, 12);
                 gap = ui_px(f, 4);
                 x = t.left + ui_text_w(dc, f->title, title) + ui_px(f, 14);
+                for (total = 0, i = 0; i < ntabs; i++) total += spaced_w(dc, f->head, tabs[i], ex) + pad + gap;
+                if (ntabs && x + total - gap > band->right) {          /* a wide typeface: what is left around the letters */
+                    pad -= (x + total - gap - band->right + ntabs - 1) / ntabs;
+                    if (pad < ui_px(f, 4)) pad = ui_px(f, 4);
+                }
             }
         }
         tab_pad = pad;

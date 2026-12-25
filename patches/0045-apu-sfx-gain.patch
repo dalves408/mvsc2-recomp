@@ -1,0 +1,63 @@
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 1d20174..7459b7a 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -129,8 +129,29 @@ static void voice_set_mask(MCPXAPUState *d, uint16_t voice_handle,
+  * ============================================================ */
+ 
+ static int apu_statelog_on(void);
++/* The title's sound effects level (a host setting, apu_set_sfx_gain): every voice but the music's is scaled by it.
++ * A voice is the music's when its volume is set inside apu_music_begin/end (the title's music volume call, on the
++ * calling thread); it stops being so when it goes off, and apu_music_voice_offs() counts that, so the title can set
++ * its music's volume again and mark the voice the music plays on now. */
++static volatile float s_sfx_gain = 1.0f;
++static __declspec(thread) int t_music_call;
++static volatile uint8_t s_music_voice[MCPX_HW_MAX_VOICES];
++static volatile LONG s_music_offs;
++void apu_set_sfx_gain(float g) { s_sfx_gain = g < 0.0f ? 0.0f : g > 1.0f ? 1.0f : g; }
++void apu_music_begin(void) { t_music_call = 1; }
++void apu_music_end(void) { t_music_call = 0; }
++long apu_music_voice_offs(void) { return s_music_offs; }
++static void music_mark(uint32_t v)
++{
++    if (t_music_call && v < MCPX_HW_MAX_VOICES && !s_music_voice[v]) {
++        s_music_voice[v] = 1;
++        fprintf(stderr, "[APU] voice %u is the music's\n", v);
++    }
++}
++
+ static void voice_off(MCPXAPUState *d, uint16_t v)
+ {
++    if (s_music_voice[v]) { s_music_voice[v] = 0; InterlockedIncrement(&s_music_offs); }
+     if (apu_statelog_on() && voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_LOOP))
+         fprintf(stderr, "[APU-ST] t=%llu OFF looping v=%u fmt %08X\n", (unsigned long long)GetTickCount64(), v,
+                 voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFFu));
+@@ -423,14 +444,17 @@ static void fe_method(MCPXAPUState *d, uint32_t method, uint32_t argument)
+     }
+ 
+     case NV1BA0_PIO_SET_VOICE_TAR_VOLA:
++        music_mark(FE_CV(d));
+         voice_set_mask(d, (uint16_t)FE_CV(d),
+                        NV_PAVS_VOICE_TAR_VOLA, 0xFFFFFFFF, argument);
+         break;
+     case NV1BA0_PIO_SET_VOICE_TAR_VOLB:
++        music_mark(FE_CV(d));
+         voice_set_mask(d, (uint16_t)FE_CV(d),
+                        NV_PAVS_VOICE_TAR_VOLB, 0xFFFFFFFF, argument);
+         break;
+     case NV1BA0_PIO_SET_VOICE_TAR_VOLC:
++        music_mark(FE_CV(d));
+         voice_set_mask(d, (uint16_t)FE_CV(d),
+                        NV_PAVS_VOICE_TAR_VOLC, 0xFFFFFFFF, argument);
+         break;
+@@ -1702,6 +1726,10 @@ static void voice_process(MCPXAPUState *d,
+     }
+ 
+     if (voice_should_mute(v)) return;
++    if (!s_music_voice[v] && s_sfx_gain < 1.0f) {   /* a sound effect: the player's level */
++        float g = s_sfx_gain;
++        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) { samples[i][0] *= g; samples[i][1] *= g; }
++    }
+ 
+     /* Low-pass filter */
+     int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,

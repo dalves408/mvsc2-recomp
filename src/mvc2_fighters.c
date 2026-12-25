@@ -85,6 +85,7 @@ int mvc2_fighter_read(int slot, Mvc2Fighter *o)
     return 1;
 }
 
+#ifdef _WIN32
 /* ---- the F9 panel ---------------------------------------------------------------------------- */
 
 static HWND s_win;
@@ -220,3 +221,7 @@ void mvc2_fighters_tick(void)
     last = GetTickCount();
     panel_draw();
 }
+#else
+void mvc2_fighters_toggle(void) {}
+void mvc2_fighters_tick(void) {}
+#endif

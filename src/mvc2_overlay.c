@@ -396,13 +396,17 @@ static int tab_rows(int *out)
         out[n++] = IT_FIND;                         /* the buttons, under the settings */
         out[n++] = IT_JOIN;
         if (mvc2_room_active()) out[n++] = IT_LEAVE;
+#ifdef _WIN32
         out[n++] = IT_FW;
+#endif
     } else {
         out[n++] = IT_NMODE;
         out[n++] = IT_NADDR;
         out[n++] = IT_DELAY;
         out[n++] = IT_NSTART;                       /* buttons */
+#ifdef _WIN32
         out[n++] = IT_FW;
+#endif
     }
     out[n++] = IT_CLOSE;
     out[n++] = IT_QUIT;
@@ -797,7 +801,13 @@ static HICON badge(void)
 
 static void art_column(Canvas *c, const UiFonts *f, int x, int top, int right, int bottom, int with_plate)
 {
+#if defined(__ANDROID__)
+    static const char *const LINES[] = { "Recompiled for Android" };
+#elif defined(__linux__)
+    static const char *const LINES[] = { "Recompiled for Linux" };
+#else
     static const char *const LINES[] = { "Recompiled for Windows" };
+#endif
     RECT art;
     SetRect(&art, x, top, right, bottom);
     ui_art_panel(c->mdc, f, &art, badge(), with_plate ? "MvC2 RECOMP" : NULL, LINES, with_plate ? 1 : 0);

@@ -1,0 +1,5 @@
+CORE-MATH, https://gitlab.inria.fr/core-math/core-math, commit 441f0ee (2026-12-22), MIT license (LICENSE).
+Correctly rounded functions for 64-bit floats, unchanged: sin.c, cos.c, tan.c, atan2.c with tint.h, log2.c, from
+src/binary64/<name>/. Why the game uses them: src/mvc2_math.h.
+They need 128-bit integers (GCC or Clang). On Windows CMakeLists.txt compiles them with the clang-cl that comes with
+Visual Studio ("C++ Clang tools for Windows" in its installer).
