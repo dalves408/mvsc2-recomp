@@ -3,6 +3,7 @@
 #   SDL_SRC  SDL3's source (its Java)          SDL_LIB  libSDL3.so for arm64-v8a, of the same version
 #   BUILD    the CMake build folder            OUT      where the APK goes      VER  the version, as 1.2.0
 #   KEYSTORE / KEYSTORE_PASS / KEY_ALIAS   the signing key (else a debug key made in OUT)
+#   SYNC_ID  the Windows release's sync ID (build_installer.py prints it): an app with another one is refused
 #   DEBUGGABLE=1   a test build: `am start --esa env ...` works, and adb run-as
 set -e
 APP=$(cd "$(dirname "$0")" && pwd)
@@ -20,6 +21,8 @@ $BT/d8 --release --min-api 29 --lib "$JAR" --output "$OUT/stage" $(find "$OUT/cl
 for l in "$BUILD/libmain.so" "$SDL_LIB"; do $STRIP --strip-debug -o "$OUT/stage/lib/arm64-v8a/$(basename "$l")" "$l"; done
 # the public server's address must not be readable in what goes out
 if [ -f "$APP/../../private/public_server.txt" ] && grep -a -q -F "$(tr -d '\r\n ' < "$APP/../../private/public_server.txt")" "$OUT/stage/lib/arm64-v8a/libmain.so"; then echo "the public server's address is readable in the program"; exit 1; fi
+SYNC=$(python3 "$APP/../../scripts/build_id.py" --shared "$OUT/stage/lib/arm64-v8a/libmain.so")
+[ "${SYNC_ID:-$SYNC}" = "$SYNC" ] || { echo "this game's sync ID is $SYNC, not $SYNC_ID: it could not play the other systems' games"; exit 1; }
 mkdir -p "$OUT/stage/assets"; cp -r "$APP/../../installer/borders" "$APP/../../installer/music" "$OUT/stage/assets/"
 (cd "$OUT" && python3 - <<'PY'
 import os, zipfile
@@ -35,4 +38,4 @@ if [ -z "$KEYSTORE" ]; then
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MvC2 Recomp debug" > /dev/null 2>&1
 fi
 $BT/apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KEYSTORE_PASS" --ks-key-alias "$KEY_ALIAS" --out "$OUT/mvc2-recomp-$VER.apk" "$OUT/aligned.apk"
-ls -la "$OUT/mvc2-recomp-$VER.apk"
+ls -la "$OUT/mvc2-recomp-$VER.apk"; echo "Sync ID $SYNC"

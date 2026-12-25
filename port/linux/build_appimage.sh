@@ -4,6 +4,7 @@
 # folder and of the toolkit. No "linux" in the file name and nothing newer than glibc 2.35: the AppImage catalog's rules.
 #   VER  1.2.0          TOOLKIT  xboxrecomp         OUT  where it goes        JAMMY  the chroot (clang-15, cmake, ninja,
 #   patchelf, zsync; SDL3 built in it: SDL3_BUILD)      APPIMAGETOOL, APPIMAGE_RUNTIME
+#   SYNC_ID  the Windows release's sync ID (build_installer.py prints it): a package with another one is refused
 # Not inside: the Vulkan loader and drivers, X11, Wayland, PipeWire (SDL3 opens the system's), and the game's files.
 set -e
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
@@ -55,6 +56,8 @@ if p[:4] == b'\x89PNG': open(sys.argv[2], 'wb').write(p)
 PY
 # the public server's address must not be readable in what goes out
 if [ -f "$SRC/private/public_server.txt" ] && grep -a -q -F "$(tr -d '\r\n ' < "$SRC/private/public_server.txt")" "$A/usr/bin/mvc2_recomp"; then echo "the public server's address is readable in the program"; exit 1; fi
+SYNC=$(python3 "$SRC/scripts/build_id.py" --shared "$A/usr/bin/mvc2_recomp")
+[ "${SYNC_ID:-$SYNC}" = "$SYNC" ] || { echo "this game's sync ID is $SYNC, not $SYNC_ID: it could not play the other systems' games"; exit 1; }
 chmod 755 "$A/AppRun" "$A/usr/bin/mvc2_recomp"
 bad=$(for f in "$A/usr/bin/mvc2_recomp" "$A/usr/lib/libSDL3.so.0"; do readelf --version-info -W "$f" | grep -o "GLIBC_2\.[0-9]*" | sort -t. -k2 -n -u | tail -1; done | awk -F. '$2 > 35')
 [ -z "$bad" ] || { echo "needs a glibc newer than 2.35: $bad"; exit 1; }
@@ -62,4 +65,4 @@ command -v zsyncmake > /dev/null || { Z=$(mktemp -d); ln -s "$J/usr/bin/zsyncmak
 cd "$OUT"; rm -f "$NAME" "$NAME.zsync"
 ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream --runtime-file "$RT" \
     -u 'gh-releases-zsync|dalves408|mvsc2-recomp|latest|MvC2-Recomp-*-x86_64.AppImage.zsync' "$A" "$NAME" > "$OUT/tool.log" 2>&1 || { tail "$OUT/tool.log"; exit 1; }
-sha256sum "$NAME" > "$NAME.sha256"; ls -la "$NAME"*
+sha256sum "$NAME" > "$NAME.sha256"; ls -la "$NAME"*; echo "Sync ID $SYNC"
