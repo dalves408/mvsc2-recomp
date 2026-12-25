@@ -87,6 +87,7 @@ build_release.log
 !/scripts/regen.ps1
 !/scripts/patch_gen.ps1
 !/scripts/build_installer.py
+!/scripts/build_id.py
 !/scripts/recomplauncher_manifest.py
 !/scripts/build_texture_pack.py
 !/scripts/symbolize_log.py

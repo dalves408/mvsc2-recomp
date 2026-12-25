@@ -15,5 +15,20 @@ endforeach()
 list(SORT _all)
 string(SHA256 _h "${_all}")
 string(SUBSTRING ${_h} 0 8 _id)
-file(WRITE ${OUT} "#define MVC2_SYNC_ID 0x${_id}u\n")
+# The tag is for scripts/build_id.py, which reads the ID from a finished game; nothing in the game uses it, so the
+# compilers and linkers are told to keep it. Only mvc2_netplay.c includes this header.
+file(WRITE ${OUT} "#define MVC2_SYNC_ID 0x${_id}u
+#if defined(_MSC_VER)
+extern const char mvc2_sync_tag[];
+#pragma comment(linker, \"/include:mvc2_sync_tag\")
+#else
+#if defined(__has_attribute)
+#if __has_attribute(retain)
+__attribute__((retain))
+#endif
+#endif
+__attribute__((used, visibility(\"default\")))
+#endif
+const char mvc2_sync_tag[] = \"MVC2-SYNC-ID:${_id}\";
+")
 message(STATUS "Sync ID ${_id}")

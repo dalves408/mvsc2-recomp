@@ -17,6 +17,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+import build_id
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / 'build_release'
 INSTALLER = ROOT / 'installer'
@@ -186,7 +188,7 @@ def wizard_images():
         canvas.save(INSTALLER / f'wizard_small_{size}.png')
 
 
-def keep_symbols(version):
+def keep_symbols(version, sync):
     """The exe and its .pdb, kept on this PC and never shipped: scripts/symbolize_log.py names the code offsets in a
     player's [FREEZE] or [CRASH] report with them. out/ is git-ignored."""
     release = BUILD / 'Release'
@@ -197,6 +199,7 @@ def keep_symbols(version):
     keep.mkdir(parents=True, exist_ok=True)
     for name in ('mvc2_recomp.exe', 'mvc2_recomp.pdb'):
         shutil.copyfile(release / name, keep / name)
+    (keep / 'sync_id.txt').write_text(sync + '\n')
     print(f'Symbols kept in {keep}', flush=True)
 
 
@@ -228,7 +231,11 @@ def main():
         run('cmake', '-S', ROOT, '-B', BUILD, '-DMVC2_RELEASE=ON')
         run('cmake', '--build', BUILD, '--config', 'Release', '-j', '12', '--target', 'mvc2_recomp', 'mvc2_import', 'mvc2_config',
             'mvc2_texture_download', 'mvc2_server', 'mvc2_server_cli')
-    keep_symbols(args.version)
+    try:                                     # what a room compares, the same for the Linux and Android packages
+        sync = build_id.build_id(BUILD / 'Release' / 'mvc2_recomp.exe', shared=True)
+    except (OSError, ValueError) as e:
+        sys.exit(f'{e}\nBuild it again without --skip-build.')
+    keep_symbols(args.version, sync)
     wizard_images()
     import borders_art                        # the built-in borders, installed as <game>\borders
     borders_art.make_all(INSTALLER / 'borders')
@@ -252,6 +259,8 @@ def main():
     for part in parts:
         shutil.copyfile(part, OUTPUT / part.name)
         print(f'{part.name}: {part.stat().st_size:,} bytes')
+    print(f'Sync ID {sync}: build the Linux and Android packages with SYNC_ID={sync}, and set build={sync} in the public '
+          "room's lobby.ini when this release goes out.")
 
 
 if __name__ == '__main__':
