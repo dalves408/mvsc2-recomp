@@ -1,0 +1,37 @@
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 4584d7f..188cafa 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -419,6 +419,10 @@ static HANDLE g_nv2a_ack_thread = NULL;
+ /* Signalled by the game-side kickoff override (mvc2 recomp_manual.c) after it
+  * writes DMA_PUT, so the pushbuffer thread wakes at once instead of polling. */
+ void *g_nv2a_kick_event = NULL;
++/* Set each time this thread clears the PFB flush bit, so a KickOff waiting for that (mvc2 recomp_manual.c) can block
++ * instead of yielding its core: a yield hands the core to any ready thread, other programs' included, for a whole
++ * time slice, and with the title's threads all on one core that lost frames whenever that core was busy. */
++void *g_nv2a_flush_event = NULL;
+ /* Hot window: the XDK's KickOff sets the PFB flush bit and spins until the ack thread clears it,
+  * and the ORIG guest path never signals g_nv2a_kick_event, so the ack thread was found asleep
+  * (up to ~1-2 ms per kick, ~14 kicks per fight frame). The generated KickOff calls
+@@ -1485,8 +1489,11 @@ static void nv2a_ack_busy_bits(int flip_held)
+         }
+         /* Interlocked: the vblank-ack thread and the guest change other
+          * bits of the same word meanwhile. */
+-        if (*r & mask)
+-            InterlockedAnd((volatile LONG *)r, (LONG)~mask);
++        if (*r & mask) {
++            LONG was = InterlockedAnd((volatile LONG *)r, (LONG)~mask);
++            if (NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH && (was & 0x10000) && g_nv2a_flush_event)
++                SetEvent((HANDLE)g_nv2a_flush_event);
++        }
+     }
+ }
+ 
+@@ -1768,6 +1775,7 @@ static void xbox_Nv2aAckStart(void)
+ {
+     if (!getenv("RECOMP_NO_TIMERES")) timeBeginPeriod(1);
+     if (!g_nv2a_kick_event) g_nv2a_kick_event = CreateEventA(NULL, FALSE, FALSE, NULL);
++    if (!g_nv2a_flush_event) g_nv2a_flush_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+     dsp_ack_init();
+     poke_init();
+     g_nv2a_ack_stop = 0;
