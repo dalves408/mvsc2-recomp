@@ -21,6 +21,8 @@
  * Modes, from the environment (MVC2_NET_*), all off by default:
  *   MVC2_NET_RECORD=<file>    inputs of pads 1 and 2 by frame, plus a state hash per frame
  *   MVC2_NET_PLAY=<file>      play those inputs back and compare the hashes: the determinism test
+ *   MVC2_NET_PLAY_OUT=<file>  with MVC2_NET_PLAY: the rows again with this system's hashes, then the game ends (compare
+ *                             Windows, Linux and Android: scripts/port_compare.py)
  *   MVC2_NET_SYNCTEST=<n>     every frame: go back n frames, run them again, compare (local, no network)
  *   MVC2_NET=host:<port> | join:<address>:<port>     two-player rollback netplay over UDP
  *   MVC2_NET_DELAY=<frames>   input delay in a match (default 2), MVC2_NET_MAXRB=<frames> rollback window (default 7)
@@ -602,6 +604,7 @@ static FILE *s_rec;
 typedef struct { uint32_t frame, in0, in1, pad; uint64_t hash; } RecRow;
 static RecRow s_row;
 static int    s_play_mismatch;
+static FILE  *s_play_out;                    /* MVC2_NET_PLAY_OUT: the same rows with this PC's hashes */
 
 /* ---- netplay ------------------------------------------------------------------------------------ */
 static SOCKET   s_sock = INVALID_SOCKET;
@@ -667,9 +670,13 @@ static void stage_take(uint32_t flags, int always)   /* the peer's stage, if it 
  * other.) mvc2_room.c's room check uses the same. */
 uint32_t mvc2_net_build_id(void)
 {
+#ifdef MVC2_SYNC_ID                       /* the same for Windows, Linux and Android: cmake/sync_id.cmake */
+    return MVC2_SYNC_ID;
+#else
     const IMAGE_DOS_HEADER *d = (const IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
     const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)d + d->e_lfanew);
     return nt->FileHeader.TimeDateStamp ^ (nt->OptionalHeader.SizeOfImage * 2654435761u) ^ nt->OptionalHeader.CheckSum;
+#endif
 }
 static uint32_t build_id(void) { return mvc2_net_build_id(); }
 
@@ -2018,13 +2025,22 @@ void mvc2_net_run_frame(void)
             dump_state(s_frame);
             {
                 uint64_t h = hash_live_np();
+                if (s_play_out) {
+                    RecRow o = s_row;
+                    o.hash = h; o.pad = rng_get();
+                    fwrite(&o, sizeof o, 1, s_play_out);
+                    if (s_frame % 60 == 0) fflush(s_play_out);
+                }
                 if (h != s_row.hash && !s_play_mismatch++)
                     logf_("PLAY: first state mismatch after frame %u (game frame counter %u)", s_frame, G32(GAME_FRAMES));
                 if (s_frame % 600 == 0) logf_("play frame %u, mismatching frames so far %d", s_frame, s_play_mismatch);
             }
             s_frame++;
             s_row_ok = fread(&s_row, sizeof s_row, 1, s_rec) == 1;
-            if (!s_row_ok) logf_("PLAY: end of recording at frame %u, %d mismatching frames", s_frame, s_play_mismatch);
+            if (!s_row_ok) {
+                logf_("PLAY: end of recording at frame %u, %d mismatching frames", s_frame, s_play_mismatch);
+                if (s_play_out) { fclose(s_play_out); s_play_out = NULL; fflush(stderr); _exit(0); }     /* a test run ends here */
+            }
         } else {
             s_cur_in[0] = s_cur_in[1] = 0;
             run_one(0, s_frame);
@@ -2089,7 +2105,9 @@ static void fresh_save(void)
 {
     extern const char *mvc2_data_dir(void);
     char sd[MAX_PATH + 2];
+#ifdef _WIN32
     SHFILEOPSTRUCTA op;
+#endif
     if (!s_save_env_kept) {
         const char *v = getenv("RECOMP_SAVE_DIR");
         snprintf(s_save_env, sizeof s_save_env, "%s", v ? v : "-");
@@ -2097,9 +2115,13 @@ static void fresh_save(void)
     }
     memset(sd, 0, sizeof sd);
     snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
+#ifdef _WIN32
     memset(&op, 0, sizeof op);
     op.wFunc = FO_DELETE; op.pFrom = sd; op.fFlags = FOF_NO_UI;
     if (GetFileAttributesA(sd) != INVALID_FILE_ATTRIBUTES) SHFileOperationA(&op);
+#else
+    port_rmtree(sd);
+#endif
     CreateDirectoryA(sd, NULL);
     _putenv_s("RECOMP_SAVE_DIR", sd);
 }
@@ -2168,6 +2190,7 @@ void mvc2_net_init(void)
         s_rec = fopen(v, "rb");
         if (!s_rec) { fprintf(stderr, "[NET] cannot read %s\n", v); s_mode = M_OFF; }
         else s_row_ok = fread(&s_row, sizeof s_row, 1, s_rec) == 1;
+        if ((v = getenv("MVC2_NET_PLAY_OUT")) != NULL && (s_play_out = fopen(v, "wb")) == NULL) fprintf(stderr, "[NET] cannot write %s\n", v);
     } else if ((v = getenv("MVC2_NET_SYNCTEST")) != NULL) {
         s_mode = M_SYNCTEST;
         s_synctest_n = atoi(v);

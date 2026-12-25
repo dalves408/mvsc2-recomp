@@ -183,7 +183,12 @@ static char *vpn_cli(const char *rel, const char *args)
     char *buf;
     size_t n = 0, cap = 1 << 20;
     DWORD t0 = GetTickCount(), got;
+#ifdef _WIN32
     snprintf(exe, sizeof exe, "%s\\%s", pf ? pf : "C:\\Program Files", rel);
+#else
+    (void)pf;
+    snprintf(exe, sizeof exe, "/usr/bin/%s", rel[0] == 'T' ? "tailscale" : "netbird");
+#endif
     if (GetFileAttributesA(exe) == INVALID_FILE_ATTRIBUTES) return NULL;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return NULL;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);

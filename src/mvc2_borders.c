@@ -80,6 +80,10 @@ static void scan(void)
 }
 
 /* A picture as B8G8R8A8 (straight alpha), or NULL. */
+#ifndef _WIN32
+extern uint32_t *port_load_picture(const char *path, UINT *w, UINT *h);   /* port/src/win_extra.c */
+#define load_picture port_load_picture
+#else
 static uint32_t *load_picture(const char *path, UINT *w, UINT *h)
 {
     IWICImagingFactory *fac = NULL;
@@ -112,6 +116,7 @@ static uint32_t *load_picture(const char *path, UINT *w, UINT *h)
     if (SUCCEEDED(co)) CoUninitialize();
     return px;
 }
+#endif
 
 static void ini_path(char *out, size_t n)
 {

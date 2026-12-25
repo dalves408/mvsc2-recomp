@@ -187,7 +187,13 @@ void mvc2_kick_flush_wait(uint32_t regs)
     QueryPerformanceCounter(&a);
     while (*fl & 0x10000u) {
         if (++n < 64u) YieldProcessor();
-        else if (yield || !g_nv2a_flush_event) { if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); } }
+        else if (yield || !g_nv2a_flush_event) {
+#ifdef _WIN32
+            if (!SwitchToThread()) { YieldProcessor(); YieldProcessor(); }
+#else
+            sched_yield();
+#endif
+        }
         /* Blocked, not yielding: SwitchToThread gave this core to any ready thread, another program's at any
          * priority included, for a whole time slice. All the title's threads share this one core, so a busy
          * background program cost 1-2 frames each time (60 fps down to 43 with one at 50% on the core). The

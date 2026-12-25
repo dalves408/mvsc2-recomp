@@ -1,0 +1,197 @@
+package org.mvc2.recomp;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.ApplicationInfo;
+import android.net.wifi.WifiManager;
+import android.os.Bundle;
+import android.os.IBinder;
+import android.os.Message;
+import android.os.Messenger;
+import android.os.ParcelFileDescriptor;
+import android.view.WindowManager;
+import java.io.File;
+import org.libsdl.app.SDLActivity;
+
+/* The game's window: SDL's activity running libmain.so (port/src). */
+public class GameActivity extends SDLActivity {
+    private static GameActivity sIt;
+    private WifiManager.MulticastLock mBroadcasts;
+    private WifiManager.WifiLock mFast;
+    private int mTurn;
+
+    @Override
+    protected String[] getLibraries() { return new String[] { "SDL3", "main" }; }
+
+    @Override
+    protected String[] getArguments() {
+        String[] a = getIntent().getStringArrayExtra("args");
+        return a != null ? a : new String[0];
+    }
+
+    static String base(Context c) {
+        File f = c.getExternalFilesDir(null);           /* where a file manager or a cable reaches it */
+        return (f != null ? f : c.getFilesDir()).getAbsolutePath();
+    }
+
+    @Override
+    protected void onCreate(Bundle state) {
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        getWindow().setAttributes(lp);
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        sIt = this;
+        if (mBrokenLibraries) return;
+        boolean ours = getIntent().getBooleanExtra("again", false) && !Intent.ACTION_MAIN.equals(getIntent().getAction());
+        boolean debug = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        Native.setup(base(this), ours || debug ? getIntent().getStringArrayExtra("env") : null);
+        if (mSurface != null) mSurface.setDefaultFocusHighlightEnabled(false);      /* no frame around the picture */
+        ship("borders");
+        ship("music");
+        setScreenRate(60);
+        online(true);
+    }
+
+    /* What comes with the game and belongs in the player's folder: put there at the first start of each version. */
+    private void ship(String name) {
+        File dir = new File(base(this), name), mark = new File(dir, ".shipped");
+        try {
+            String now = String.valueOf(getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime), was = "";
+            byte[] b = new byte[65536];
+            if (mark.exists()) try (java.io.FileInputStream i = new java.io.FileInputStream(mark)) { was = new String(b, 0, Math.max(0, i.read(b))); }
+            String[] files = getAssets().list(name);
+            if (was.equals(now) || files == null || files.length == 0) return;
+            dir.mkdirs();
+            for (String f : files)
+                try (java.io.InputStream i = getAssets().open(name + "/" + f); java.io.FileOutputStream o = new java.io.FileOutputStream(new File(dir, f))) {
+                    for (int k; (k = i.read(b)) > 0; ) o.write(b, 0, k);
+                }
+            try (java.io.FileOutputStream o = new java.io.FileOutputStream(mark)) { o.write(now.getBytes()); }
+        } catch (Exception e) { android.util.Log.w("mvc2", "shipped files: " + e); }
+    }
+
+    /* The game makes 60 pictures a second: a 90 or 120 Hz screen shows each for the same time at 60, on less power. */
+    private void setScreenRate(int hz) {
+        android.view.Display d = getWindowManager().getDefaultDisplay();
+        android.view.Display.Mode now = d.getMode();
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        for (android.view.Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight()
+                && Math.abs(m.getRefreshRate() - hz) < 0.6f)
+                lp.preferredDisplayModeId = m.getModeId();
+        getWindow().setAttributes(lp);
+    }
+
+    /* Wi-Fi drops the broadcasts rooms are found by, and naps between packets, unless asked not to. */
+    static void online(boolean on) {
+        GameActivity a = sIt;
+        if (a == null) return;
+        try {
+            if (a.mBroadcasts == null) {
+                WifiManager w = (WifiManager) a.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                a.mBroadcasts = w.createMulticastLock("mvc2:online");
+                a.mBroadcasts.setReferenceCounted(false);
+                a.mFast = w.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "mvc2:online");
+                a.mFast.setReferenceCounted(false);
+            }
+            if (on) { a.mBroadcasts.acquire(); a.mFast.acquire(); }
+            else { a.mBroadcasts.release(); a.mFast.release(); }
+        } catch (RuntimeException e) {
+            android.util.Log.w("mvc2", "Wi-Fi locks: " + e);
+        }
+    }
+
+    /* This app again with other arguments, once this process has ended (it ends itself). */
+    static boolean again(String[] args, String[] env) {
+        GameActivity a = sIt;
+        if (a == null) return false;
+        a.startActivity(new Intent(a, RestartActivity.class).putExtra("pid", android.os.Process.myPid())
+            .putExtra("args", args).putExtra("env", env).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        return true;
+    }
+
+    /* A room's game in a process of its own. fds are the caller's to close, so copies travel. */
+    static boolean game(final String[] args, final String[] env, int[] fds) {
+        final GameActivity a = sIt;
+        if (a == null) return false;
+        final Bundle b = new Bundle();
+        b.putStringArray("args", args);
+        b.putStringArray("env", env);
+        b.putString("base", base(a));
+        final ParcelFileDescriptor[] p = new ParcelFileDescriptor[fds.length];
+        try {
+            for (int i = 0; i < fds.length; i++) p[i] = fds[i] >= 0 ? ParcelFileDescriptor.fromFd(fds[i]) : null;
+        } catch (java.io.IOException e) {
+            android.util.Log.w("mvc2", "game: " + e);
+            return false;
+        }
+        b.putParcelableArray("fds", p);
+        ServiceConnection c = new ServiceConnection() {
+            private boolean done, gone;
+            @Override public void onServiceConnected(ComponentName n, IBinder s) {
+                if (done) return;
+                done = true;
+                try {
+                    Message m = Message.obtain();
+                    m.setData(b);
+                    new Messenger(s).send(m);
+                } catch (android.os.RemoteException e) { android.util.Log.w("mvc2", "game: " + e); }
+                shut();
+            }
+            @Override public void onServiceDisconnected(ComponentName n) { leave(); }
+            @Override public void onBindingDied(ComponentName n) { leave(); }
+            private void shut() { for (ParcelFileDescriptor f : p) if (f != null) try { f.close(); } catch (java.io.IOException e) { } }
+            private void leave() {
+                if (gone) return;
+                gone = true;
+                if (!done) { done = true; shut(); }
+                try { a.unbindService(this); } catch (RuntimeException e) { }
+            }
+        };
+        Class<?> k = (a.mTurn++ & 1) == 0 ? GameService.class : GameService2.class;
+        return a.bindService(new Intent(a, k), c, BIND_AUTO_CREATE | BIND_IMPORTANT | BIND_ABOVE_CLIENT);
+    }
+
+    static void immersive() {
+        final GameActivity a = sIt;
+        if (a == null) return;
+        Runnable r = new Runnable() { public void run() {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController c = a.getWindow().getInsetsController();
+                if (c != null) {
+                    c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    c.hide(android.view.WindowInsets.Type.systemBars());
+                }
+            }
+            a.getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            if (mSurface != null) {     /* the window's cut-out for the picture, at its full size again; no focus frame around it */
+                if (android.os.Build.VERSION.SDK_INT >= 26) mSurface.setDefaultFocusHighlightEnabled(false);
+                mSurface.requestLayout();
+                mSurface.invalidate();
+                a.getWindow().getDecorView().invalidate();
+            }
+        } };
+        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(r, 100);
+        h.postDelayed(r, 700);
+    }
+
+    /* Something the player has to know when nothing can be drawn. */
+    static void say(final String text) {
+        final GameActivity a = sIt;
+        if (a != null) a.runOnUiThread(new Runnable() { public void run() {
+            android.widget.Toast.makeText(a, text, android.widget.Toast.LENGTH_LONG).show(); } });
+    }
+
+    @Override
+    protected void onDestroy() {
+        online(false);
+        super.onDestroy();
+    }
+}

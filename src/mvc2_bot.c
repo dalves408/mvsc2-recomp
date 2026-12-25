@@ -81,6 +81,8 @@ static void watch_opponent(const Mvc2Fighter *o)
     s_opp_busy = busy;
 }
 
+static int react_frames(void);
+
 /* The opponent's move once the bot has had time to notice it, else NULL. */
 static const Mvc2Move *opp_move_noticed(void)
 {
