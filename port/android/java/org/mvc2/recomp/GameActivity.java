@@ -50,6 +50,7 @@ public class GameActivity extends SDLActivity {
         if (mBrokenLibraries) return;
         boolean ours = getIntent().getBooleanExtra("again", false) && !Intent.ACTION_MAIN.equals(getIntent().getAction());
         boolean debug = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        Native.sound(this);
         Native.setup(base(this), ours || debug ? getIntent().getStringArrayExtra("env") : null);
         if (mSurface != null) mSurface.setDefaultFocusHighlightEnabled(false);      /* no frame around the picture */
         layer();

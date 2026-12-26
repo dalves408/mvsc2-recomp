@@ -25,7 +25,7 @@ extern volatile uint32_t g_nv2a_flip_va;
 typedef struct { uint32_t va, w, h, bpp, pitch, used, sampled; int dirty, shown_dirty;
                  SDL_GPUTexture *tex, *down; SDL_GPUTransferBuffer *rb; int pend; uint32_t pva, ppitch, pbpp; } Rt;
 typedef struct { uint32_t va, w, h, used; SDL_GPUTexture *tex; } Ds;
-typedef struct { uint32_t offset, w, h, color, pitch, used, vframe, redecodes, tw, th, from_pack; uint64_t hash, thash, sig; SDL_GPUTexture *tex; } TexEnt;
+typedef struct { uint32_t offset, w, h, color, pitch, used, vframe, redecodes, tw, th, from_pack, walk, pal; uint64_t hash, thash, sig; SDL_GPUTexture *tex; } TexEnt;
 typedef struct { uint32_t key[13]; SDL_GPUGraphicsPipeline *p; } Pipe;
 typedef struct { uint32_t key; SDL_GPUSampler *s; } Smp;
 typedef struct { float tw, th; uint32_t textured, afunc; float aref; uint32_t flags, pad[2]; } FragU;
@@ -439,6 +439,7 @@ static void tex_drop(TexEnt *e)
     e->tex = NULL;
 }
 
+extern unsigned g_pb_walks;             /* nv2a_pb_scan.c */
 static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -465,12 +466,17 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
         if (SAME(&s_tx[i])) { e = &s_tx[i]; idx[k] = (uint16_t)i; break; }
         if (!s_tx[i].tex) { if (f < 0) f = i; } else if (s_tx[i].used < s_tx[lru].used) lru = i;
     }
+    /* Checked for an earlier draw of the same stretch of commands: the game cannot have changed it since, as it would be
+     * changing what the console's card had still to draw. The check reads much of the picture, for every draw. */
+    if (e && e->walk == g_pb_walks && e->pal == t->palette && e->vframe == s_frame + 1) {
+        e->used = s_tick; s_from_pack = (int)e->from_pack; return e->tex;
+    }
     if (t->color == 0x0B && t->palette) ph = hash_bytes(mem + t->palette, 1024) * 31u;
-    if (e && e->vframe == s_frame + 1 && sample_sig(mem + t->offset, n) == e->sig && (e->thash ^ ph) == e->hash) { e->used = s_tick; s_from_pack = (int)e->from_pack; return e->tex; }
+    if (e && e->vframe == s_frame + 1 && sample_sig(mem + t->offset, n) == e->sig && (e->thash ^ ph) == e->hash) { e->used = s_tick; e->walk = g_pb_walks; e->pal = t->palette; s_from_pack = (int)e->from_pack; return e->tex; }
     th = hash_bytes(mem + t->offset, n); h = th ^ ph;
     if (e) {
         e->used = s_tick;
-        if (e->hash == h) { e->thash = th; e->sig = sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; s_from_pack = (int)e->from_pack; return e->tex; }
+        if (e->hash == h) { e->thash = th; e->walk = g_pb_walks; e->pal = t->palette; e->sig = sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; s_from_pack = (int)e->from_pack; return e->tex; }
         e->redecodes++;
         tex_drop(e);
     } else {
@@ -491,7 +497,7 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
     free(argb);
     st_decodes++;
     e->offset = t->offset; e->w = t->width; e->h = t->height; e->color = t->color; e->pitch = t->pitch; e->hash = h; e->thash = th; e->used = s_tick;
-    e->sig = sample_sig(mem + t->offset, n); e->vframe = s_frame + 1;
+    e->sig = sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; e->walk = g_pb_walks; e->pal = t->palette;
     return e->tex;
 }
 
@@ -696,6 +702,7 @@ static void rb_copy(void)
         if (!r->pend || !r->rb) continue;
         r->pend = 0;
         if (!range_ok(r->pva, r->ppitch * r->h) || !(px = SDL_MapGPUTransferBuffer(g_port_gpu, r->rb, false))) continue;
+        port_download_ready(px, r->w * r->h * 4);
         for (y = 0; y < r->h; y++, px += r->w) {
             uint8_t *d = mem + r->pva + (size_t)y * r->ppitch;
             if (r->pbpp == 4 && r->ppitch >= r->w * 4) memcpy(d, px, (size_t)r->w * 4);
@@ -862,11 +869,7 @@ pass_open:
             if (!r->tex || !r->dirty) continue;
             r->dirty = 0;
             if (r->sampled + 2 >= s_frame) continue;
-            if (!r->rb) {
-                SDL_GPUTransferBufferCreateInfo c;
-                memset(&c, 0, sizeof c); c.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD; c.size = r->w * r->h * 4;
-                if (!(r->rb = SDL_CreateGPUTransferBuffer(g_port_gpu, &c))) continue;
-            }
+            if (!r->rb && !(r->rb = port_download_buffer(g_port_gpu, r->w * r->h * 4))) continue;
             if (r->down) blit(cb, r->tex, r->w * (uint32_t)s_scale, r->h * (uint32_t)s_scale, r->down, r->w, r->h);
             r->pend = 1; r->pva = r->va; r->ppitch = r->pitch; r->pbpp = r->bpp; nrb++;
         }

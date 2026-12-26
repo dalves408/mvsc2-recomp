@@ -416,10 +416,8 @@ static int read_back(SDL_GPUTexture *t, uint32_t w, uint32_t h, void *out)
     static SDL_GPUTransferBuffer *tb; static uint32_t cap;
     SDL_GPUCommandBuffer *cb; SDL_GPUCopyPass *cp; SDL_GPUTextureRegion rg; SDL_GPUTextureTransferInfo ti; SDL_GPUFence *f; void *m;
     if (cap < w * h * 4) {
-        SDL_GPUTransferBufferCreateInfo ci;
         if (tb) SDL_ReleaseGPUTransferBuffer(g_port_gpu, tb);
-        memset(&ci, 0, sizeof ci); ci.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD; ci.size = w * h * 4;
-        tb = SDL_CreateGPUTransferBuffer(g_port_gpu, &ci); cap = tb ? ci.size : 0;
+        tb = port_download_buffer(g_port_gpu, w * h * 4); cap = tb ? w * h * 4 : 0;
     }
     if (!tb || !(cb = SDL_AcquireGPUCommandBuffer(g_port_gpu))) return 0;
     cp = SDL_BeginGPUCopyPass(cb);
@@ -431,6 +429,7 @@ static int read_back(SDL_GPUTexture *t, uint32_t w, uint32_t h, void *out)
     SDL_WaitForGPUFences(g_port_gpu, true, &f, 1);
     SDL_ReleaseGPUFence(g_port_gpu, f);
     if (!(m = SDL_MapGPUTransferBuffer(g_port_gpu, tb, false))) return 0;
+    port_download_ready(m, w * h * 4);
     memcpy(out, m, (size_t)w * h * 4);
     SDL_UnmapGPUTransferBuffer(g_port_gpu, tb);
     return 1;
@@ -675,7 +674,8 @@ static int child_main(int (*guest)(void))
     SDL_SetAppMetadata("Marvel vs. Capcom 2", NULL, "mvc2_recomp");
 #ifdef __ANDROID__
     { const char *v = getenv("MVC2_PRESENT_HERE"); s_here = !(v && *v == '0'); }
-    if (s_here) { SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen"); SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libmain.so"); }
+    if (s_here) { { extern int port_layer_on; port_layer_on = 1; } SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen"); }
+    SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libmain.so");       /* layer_android.c */
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO) || !port_gpu_open(NULL)) { port_fatal("The game needs a graphics card with a Vulkan driver."); return 1; }
 #ifdef __ANDROID__
@@ -739,6 +739,9 @@ int port_window_main(int (*guest)(void))
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libmain.so");       /* layer_android.c */
+#endif
     SDL_SetAppMetadata("Marvel vs. Capcom 2", NULL, "mvc2_recomp");
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "[WIN] %s\n", SDL_GetError()); port_fatal("The game could not open a window."); return 1; }
     if (v) sscanf(v, "%dx%d", &w, &h);
