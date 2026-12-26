@@ -5,12 +5,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.ApplicationInfo;
+import android.graphics.PixelFormat;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Message;
 import android.os.Messenger;
 import android.os.ParcelFileDescriptor;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.WindowManager;
 import java.io.File;
 import org.libsdl.app.SDLActivity;
@@ -49,10 +52,54 @@ public class GameActivity extends SDLActivity {
         boolean debug = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         Native.setup(base(this), ours || debug ? getIntent().getStringArrayExtra("env") : null);
         if (mSurface != null) mSurface.setDefaultFocusHighlightEnabled(false);      /* no frame around the picture */
+        layer();
         ship("borders");
         ship("music");
         setScreenRate(60);
         online(true);
+    }
+
+    /* A room's game is another process, and shows its pictures itself: on a layer of its own under this window, which has
+     * a hole there. (Sent over here instead, every picture is copied twice, and MediaTek's frame rate manager slows the
+     * cores down, seeing no work behind them.) */
+    private static Messenger sGame;
+    private static SurfaceView sLayer;
+    private static int sLayers, sLayerNow;
+    private static boolean sSent;
+    private boolean mRoom;
+
+    @Override
+    protected org.libsdl.app.SDLSurface createSDLSurface(Context c) {
+        org.libsdl.app.SDLSurface s = super.createSDLSurface(c);
+        if (java.util.Arrays.asList(getArguments()).contains("--lobby")) {
+            s.setZOrderMediaOverlay(true);
+            s.getHolder().setFormat(PixelFormat.TRANSLUCENT);
+            mRoom = true;
+        }
+        return s;
+    }
+    /* Each game gets a new one: a surface stays taken when the process that drew on it ends. */
+    private void layer() {
+        if (!mRoom) return;
+        if (sLayer != null) mLayout.removeView(sLayer);
+        sLayer = new SurfaceView(this);
+        sSent = false;
+        sLayer.setFocusable(false);
+        if (android.os.Build.VERSION.SDK_INT >= 26) sLayer.setDefaultFocusHighlightEnabled(false);
+        sLayer.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) { }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int t) { sLayerNow = ++sLayers; Native.layer(sLayerNow); show(sGame); }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { sLayerNow = 0; Native.layer(0); }
+        });
+        mLayout.addView(sLayer, 0, new android.widget.RelativeLayout.LayoutParams(-1, -1));
+    }
+    private static void show(Messenger g) {
+        if (g == null || sLayerNow == 0) return;
+        Message m = Message.obtain(null, 1, sLayerNow, 0);
+        Bundle b = new Bundle();
+        b.putParcelable("surface", sLayer.getHolder().getSurface());
+        m.setData(b);
+        try { g.send(m); sSent = true; } catch (android.os.RemoteException e) { android.util.Log.w("mvc2", "layer: " + e); }
     }
 
     /* Before SDL hears of it, and before the surface goes. */
@@ -136,15 +183,20 @@ public class GameActivity extends SDLActivity {
             return false;
         }
         b.putParcelableArray("fds", p);
-        ServiceConnection c = new ServiceConnection() {
+        /* A refused bind is told of its "death" as well, later: only the one that was taken may close the pipes. */
+        class Link implements ServiceConnection {
             private boolean done, gone;
+            volatile boolean taken;
             @Override public void onServiceConnected(ComponentName n, IBinder s) {
                 if (done) return;
                 done = true;
                 try {
                     Message m = Message.obtain();
                     m.setData(b);
-                    new Messenger(s).send(m);
+                    Messenger g = new Messenger(s);
+                    g.send(m);
+                    sGame = g;
+                    if (sSent) a.layer(); else show(g);
                 } catch (android.os.RemoteException e) { android.util.Log.w("mvc2", "game: " + e); }
                 shut();
             }
@@ -152,18 +204,20 @@ public class GameActivity extends SDLActivity {
             @Override public void onBindingDied(ComponentName n) { leave(); }
             private void shut() { for (ParcelFileDescriptor f : p) if (f != null) try { f.close(); } catch (java.io.IOException e) { } }
             private void leave() {
-                if (gone) return;
+                if (gone || !taken) return;
                 gone = true;
                 if (!done) { done = true; shut(); }
                 try { a.unbindService(this); } catch (RuntimeException e) { }
             }
-        };
+            boolean bind(Intent k) {
+                if (a.bindService(k, this, BIND_AUTO_CREATE | BIND_IMPORTANT | BIND_ABOVE_CLIENT)) return taken = true;
+                try { a.unbindService(this); } catch (RuntimeException e) { }
+                return false;
+            }
+        }
         boolean two = (a.mTurn++ & 1) != 0;
         Intent k = new Intent(a, two ? GameService2.class : GameService.class);
-        int how = BIND_AUTO_CREATE | BIND_IMPORTANT | BIND_ABOVE_CLIENT;
-        if (a.bindService(k, c, how)) return true;
-        try { a.unbindService(c); } catch (RuntimeException e) { }
-        return GameStart.start(a, two) && a.bindService(k, c, how);
+        return new Link().bind(k) || GameStart.start(a, two) && new Link().bind(k);
     }
 
     static void immersive() {

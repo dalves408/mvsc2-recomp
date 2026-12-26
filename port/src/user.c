@@ -467,7 +467,7 @@ HWND SetFocus(HWND h)
     return (HWND)old;
 }
 HWND GetFocus(void) { return s_focus ? (HWND)s_focus : (HWND)&s_game; }
-HWND GetForegroundWindow(void) { return s_vis ? (HWND)&s_game : NULL; }
+HWND GetForegroundWindow(void) { return !s_vis ? NULL : s_root ? (HWND)s_root : (HWND)&s_game; }
 int port_ui_key(unsigned vk, long l, int down, const char *text)
 {
     extern int (*xbox_fb_key_hook)(unsigned vk, long lparam, int down);
