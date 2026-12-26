@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <jni.h>
+#include <android/native_window_jni.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -85,6 +86,27 @@ JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_setup(JNIEnv *e, jclass c, js
     (void)c;
     unsetenv("MVC2_SHARE");
     begin(e, base, env);
+}
+
+JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_pausing(JNIEnv *e, jclass c)
+{
+    extern void port_window_pausing(void);
+    (void)e; (void)c;
+    port_window_pausing();
+}
+
+JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_layer(JNIEnv *e, jclass c, jint n)
+{
+    extern void port_window_layer(uint32_t n);
+    (void)e; (void)c;
+    port_window_layer((uint32_t)n);
+}
+JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_surface(JNIEnv *e, jclass c, jobject s, jint n)
+{
+    extern void port_window_surface(ANativeWindow *w, uint32_t n);
+    ANativeWindow *w = s ? ANativeWindow_fromSurface(e, s) : NULL;
+    (void)c;
+    if (w) port_window_surface(w, (uint32_t)n);
 }
 
 JNIEXPORT int SDL_main(int argc, char **argv) { return mvc2_port_main(argc, argv); }

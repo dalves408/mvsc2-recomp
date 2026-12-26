@@ -3,6 +3,9 @@
  * F11 or Alt+Enter: full screen. MVC2_WINDOW=<w>x<h>, MVC2_FULLSCREEN=0|1, MVC2_VSYNC=0|1. */
 #include <windows.h>
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include "keyboard_sdl.h"
@@ -15,7 +18,7 @@
 
 volatile const WCHAR *xbox_fb_title_note;
 static SDL_Window *s_win;
-static SDL_GPUGraphicsPipeline *s_quad;
+static SDL_GPUGraphicsPipeline *s_quad, *s_hole;
 static SDL_GPUSampler *s_lin;
 static char s_title[96] = "Marvel vs. Capcom 2";
 static int (*s_guest)(void);
@@ -66,6 +69,8 @@ static int quad_pipe(void)
     ct.blend_state.dst_color_blendfactor = ct.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
     c.target_info.color_target_descriptions = &ct; c.target_info.num_color_targets = 1;
     s_quad = SDL_CreateGPUGraphicsPipeline(g_port_gpu, &c);
+    ct.blend_state.enable_blend = false;
+    s_hole = SDL_CreateGPUGraphicsPipeline(g_port_gpu, &c);
     sm.min_filter = sm.mag_filter = SDL_GPU_FILTER_LINEAR;
     sm.address_mode_u = sm.address_mode_v = sm.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     s_lin = SDL_CreateGPUSampler(g_port_gpu, &sm);
@@ -174,7 +179,7 @@ static SDL_GPUTexture *tex_of(SDL_GPUCopyPass *cp, uint32_t id, uint32_t version
 }
 
 /* ---- one screen: the list of what is drawn, bottom first ---- */
-typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth; SDL_Rect clip; } Item;
+typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth, hole; SDL_Rect clip; } Item;
 static Item s_it[48];
 static int s_nit;
 static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, float dw, float dh, int opaque, int smooth, const SDL_Rect *clip)
@@ -182,7 +187,7 @@ static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, fl
     Item *i;
     if (!t || s_nit >= 48 || clip->w <= 0 || clip->h <= 0) return;
     i = &s_it[s_nit++];
-    i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->clip = *clip;
+    i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->hole = 0; i->clip = *clip;
 }
 static void item_border(SDL_GPUTexture *t, uint32_t w, uint32_t h, const SDL_Rect *a)      /* covers the area, centred */
 {
@@ -198,9 +203,16 @@ static void item_frame(SDL_GPUTexture *t, uint32_t w, uint32_t h, const SDL_Rect
 }
 #define ID_GAME   0xF0000001u
 #define ID_BORDER 0xF0000002u
+#define ID_HOLE   0xF0000003u
 static void game_items(SDL_GPUCopyPass *cp, Share *s, const SDL_Rect *a, uint32_t gen)     /* a room's game, in its place */
 {
     ShLayer l[SH_LAYERS]; uint32_t n, q, i, k; SDL_Rect all = *a;
+    if (s->direct && s->direct == s->surf) {                 /* it is on the layer below: any picture will do for a hole */
+        static const uint32_t none;
+        item(tex_of(cp, ID_HOLE, 1, 1, 1, &none), 1, 1, (float)a->x, (float)a->y, (float)a->w, (float)a->h, 0, 1, a);
+        if (s_nit) s_it[s_nit - 1].hole = 1;
+        return;
+    }
     for (i = 0; i < 100; i++) {                              /* its list, read whole */
         q = s->lseq; if (q & 1) { SDL_DelayNS(20000); continue; }
         n = s->nl < SH_LAYERS ? s->nl : SH_LAYERS; memcpy(l, s->l, sizeof l);
@@ -222,7 +234,8 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
     SDL_Rect all = { 0, 0, (int)W, (int)H }, a = all;
     static Share *last; static uint32_t gen;
     s_nit = 0; s_now++;
-    a.w -= s_reserve; if (a.w < 1) a.w = 1;
+    if (s_sh) { a.x = s_sh->x; a.y = s_sh->y; a.w = (int)s_sh->w; a.h = (int)s_sh->h; }     /* a room's game, on its layer */
+    else { a.w -= s_reserve; if (a.w < 1) a.w = 1; }
     if (!port_ui_root()) {
         AcquireSRWLockExclusive(&s_wl);
         if (s_border && !s_stretch) item_border(tex_of(cp, ID_BORDER, s_border_v, s_border_w, s_border_h, s_border), s_border_w, s_border_h, &a);
@@ -235,7 +248,7 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
     n = port_ui_layers(pl, 32);
     for (i = 0; i < n; i++) {
         item(tex_of(cp, pl[i].id, pl[i].version, (uint32_t)pl[i].w, (uint32_t)pl[i].h, pl[i].px), (uint32_t)pl[i].w, (uint32_t)pl[i].h,
-             (float)pl[i].x, (float)pl[i].y, (float)pl[i].w, (float)pl[i].h, pl[i].opaque, 1, &all);
+             (float)(pl[i].x + (s_sh ? a.x : 0)), (float)(pl[i].y + (s_sh ? a.y : 0)), (float)pl[i].w, (float)pl[i].h, pl[i].opaque, 1, s_sh ? &a : &all);
         if (g && i == (port_menu_open() ? n - 1 : 0)) {      /* over the room's own picture, under its panel and banner; its menu over the banner */
             SDL_Rect r = { gx, gy, gw, gh };
             if (r.x + r.w > all.w) r.w = all.w - r.x;
@@ -244,9 +257,11 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
         }
     }
     port_ui_unlock();
+    if (s_sh) return;
 #ifdef __ANDROID__      /* typing: the picture moves up, so the line stays over the phone's keyboard */
     s_lift = SDL_TextInputActive(s_win) && s_text_y > (int)H * 40 / 100 ? s_text_y - (int)H * 40 / 100 : 0;
     for (i = 0; s_lift && i < s_nit; i++) { s_it[i].d.y -= (float)s_lift; s_it[i].clip.y -= s_lift; }
+    if (g) { g->x = gx; g->y = gy - s_lift; }
     if (s_lift) return;
 #endif
     {   /* the touch controls, over the game's part */
@@ -265,22 +280,24 @@ static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W,
     SDL_BindGPUGraphicsPipeline(rp, s_quad);
     for (i = 0; i < s_nit; i++) {
         SDL_Rect c = s_it[i].clip;
+        if (s_it[i].hole != (i && s_it[i - 1].hole)) SDL_BindGPUGraphicsPipeline(rp, s_it[i].hole ? s_hole : s_quad);
         if (c.x < 0) { c.w += c.x; c.x = 0; }
         if (c.y < 0) { c.h += c.y; c.y = 0; }
         if (c.w <= 0 || c.h <= 0) continue;
         SDL_SetGPUScissor(rp, &c);
-        quad(cb, rp, s_it[i].t, s_it[i].w, s_it[i].h, s_it[i].d, W, H, 1.0f, s_it[i].opaque, s_it[i].smooth);
+        quad(cb, rp, s_it[i].t, s_it[i].w, s_it[i].h, s_it[i].d, W, H, s_it[i].hole ? 0.0f : 1.0f, s_it[i].opaque, s_it[i].smooth);
     }
     SDL_EndGPURenderPass(rp);
 }
-static void present(void)
+static pthread_mutex_t s_pm = PTHREAD_MUTEX_INITIALIZER;       /* one thread shows a picture at a time */
+static void present_locked(void)
 {
     SDL_GPUCommandBuffer *cb;
     SDL_GPUTexture *sc = NULL;
     SDL_GPUCopyPass *cp;
     Uint32 W = 0, H = 0;
 #ifdef __ANDROID__      /* back in front, but not on the screen yet: SDL would fail to make its surface and then destroy the old one twice */
-    if (!SDL_GetPointerProperty(SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL)) return;
+    if (!s_sh && !SDL_GetPointerProperty(SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL)) return;
 #endif
     if (!(cb = SDL_AcquireGPUCommandBuffer(g_port_gpu))) return;
     if (!SDL_WaitAndAcquireGPUSwapchainTexture(cb, s_win, &sc, &W, &H) || !sc) { SDL_SubmitGPUCommandBuffer(cb); return; }   /* minimised */
@@ -290,6 +307,107 @@ static void present(void)
     draw_items(cb, sc, W, H);
     SDL_SubmitGPUCommandBuffer(cb);
     s_shown++;
+}
+
+static void present(void) { pthread_mutex_lock(&s_pm); present_locked(); pthread_mutex_unlock(&s_pm); }
+
+/* A new frame of the game, on the graphics thread. On Android that thread shows it itself: a phone's frame rate manager
+ * (MediaTek's FPSGO) sets the cores' speed by the work of the thread that shows the pictures, and the window's does next
+ * to none, so a fight ran at half the clock. The window's thread still shows what changes while no frames come. */
+static int s_here = -1;
+static _Atomic Uint64 s_here_at;
+static _Atomic int s_bg;
+static int here_lately(void) { return s_here > 0 && s_here_at && SDL_GetTicks() - s_here_at < 100; }
+#ifdef __ANDROID__
+/* A room's game and its layer (share.h, layer_android.c). A surface comes with a number, and the game leaves it alone once
+ * the room has another number or none: drawing on one that is gone can wait for ever. */
+extern ANativeWindow *port_layer_window;
+static void apply_present(int say);
+static ANativeWindow *_Atomic s_nw_new; static _Atomic uint32_t s_nw_num;
+static uint32_t s_layer, s_layer_try;                        /* the one it shows on, the one it has */
+static int s_layer_bad;
+static Uint64 s_layer_at;
+void port_window_surface(ANativeWindow *w, uint32_t n) { s_nw_num = n; if ((w = atomic_exchange(&s_nw_new, w)) != NULL) ANativeWindow_release(w); }
+static void layer_tick(void)                                  /* on the thread that made s_win */
+{
+    ANativeWindow *w;
+    if (!s_win || s_here == 0) return;
+    pthread_mutex_lock(&s_pm);
+    if (s_layer && (s_layer != s_sh->surf && !s_sh->hold || s_nw_new || s_layer_bad > 30)) {
+        if (s_layer_bad > 30) { fprintf(stderr, "[WIN] no pictures on layer %u: %s\n", s_layer, SDL_GetError()); s_layer_try = 0; }
+        s_layer = 0; s_layer_bad = 0; s_sh->direct = 0;
+        SDL_ReleaseWindowFromGPUDevice(g_port_gpu, s_win);
+        port_share_wake(s_sh);
+    }
+    if ((w = atomic_exchange(&s_nw_new, NULL)) != NULL) {
+        if (port_layer_window) ANativeWindow_release(port_layer_window);
+        port_layer_window = w; s_layer_try = s_nw_num; s_layer_at = 0;
+    }
+    if (!s_layer && s_layer_try && s_layer_try == s_sh->surf && !s_sh->hold && SDL_GetTicks() >= s_layer_at) {
+        s_layer_at = SDL_GetTicks() + 300;                    /* the game before this one may still have it */
+        SDL_SetWindowSize(s_win, ANativeWindow_getWidth(port_layer_window), ANativeWindow_getHeight(port_layer_window));
+        if (!SDL_ClaimWindowForGPUDevice(g_port_gpu, s_win)) fprintf(stderr, "[WIN] layer %u: %s\n", s_layer_try, SDL_GetError());
+        else if (!s_quad && !quad_pipe()) { SDL_ReleaseWindowFromGPUDevice(g_port_gpu, s_win); s_here = 0; }
+        else { apply_present(1); s_layer = s_layer_try; }
+    }
+    pthread_mutex_unlock(&s_pm);
+}
+static int layer_present(void)                                /* 0: through the shared memory */
+{
+    int r = 0;
+    if (!s_win || s_here == 0) return 0;
+    pthread_mutex_lock(&s_pm);
+    s_sh->busy = 1;                                           /* first this, then the look: the room does it the other way round */
+    if (s_sh->hold) r = 1;
+    else if (s_layer && s_layer == s_sh->surf) {
+        uint32_t n = s_shown;
+        s_here_at = SDL_GetTicks();
+        present_locked();
+        if (n == s_shown) s_layer_bad++;
+        else { s_layer_bad = 0; r = 1; if (s_sh->direct != s_layer) { s_sh->latest = 3; s_sh->direct = s_layer; port_share_wake(s_sh); } }
+    }
+    s_sh->busy = 0;
+    pthread_mutex_unlock(&s_pm);
+    return r;
+}
+/* The room's side: its layer's number, and whether the game must keep off. */
+static _Atomic uint32_t s_surf;
+static void layer_wait(Share *s) { int i; for (i = 0; s && s->direct && s->busy && i < 100; i++) SDL_Delay(5); }
+static void layer_tell(void) { Share *s = port_share_room(); int v; if (!s) return; do { v = s_bg; s->hold = (uint32_t)v; s->surf = s_surf; } while (v != s_bg); }
+void port_window_layer(uint32_t n)
+{
+    Share *s = port_share_room();
+    s_surf = n;
+    if (s) { s->surf = n; if (!n) layer_wait(s); }
+    port_window_wake();
+}
+#endif
+void port_window_frame(void)
+{
+#ifdef __ANDROID__
+    if (s_sh) { if (!layer_present()) port_window_wake(); return; }
+    if (s_here < 0) { const char *e = getenv("MVC2_PRESENT_HERE"); s_here = !(e && *e == '0'); }
+    if (s_here && s_loop) {
+        pthread_mutex_lock(&s_pm);
+        if (!s_bg) { s_here_at = SDL_GetTicks(); present_locked(); }
+        pthread_mutex_unlock(&s_pm);
+        return;
+    }
+#endif
+    port_window_wake();
+}
+
+/* Android is about to take the window's surface (GameActivity.onPause): the graphics thread's last picture is out first,
+ * and it shows none until the window is back. On a surface that is gone it waited for ever. */
+void port_window_pausing(void)
+{
+    int i;
+    s_bg = 1;
+#ifdef __ANDROID__
+    { Share *s = port_share_room(); if (s) { s->hold = 1; layer_wait(s); } }
+#endif
+    for (i = 0; i < 100 && pthread_mutex_trylock(&s_pm); i++) SDL_Delay(5);
+    if (i < 100) pthread_mutex_unlock(&s_pm);
 }
 
 /* A picture on the card into memory (waits for the card). */
@@ -355,6 +473,21 @@ static void share_out(int layers)
     static struct { uint32_t id, version, buf; int w, h; } had[SH_LAYERS];
     static uint32_t bver = ~0u;
     SDL_GPUTexture *t; uint32_t w, h; int fresh, any = 0;
+#ifdef __ANDROID__
+    static int stale;
+    if (s_layer || s_sh->direct || s_sh->hold) {                        /* it shows its pictures itself, or nobody looks */
+        stale = 1;
+        if (layers && s_sh->direct && !here_lately()) layer_present();
+        if (s_grab_want) {
+            uint32_t *px;
+            pthread_mutex_lock(&s_pm);
+            if ((t = port_frame_take(&w, &h, &fresh)) != NULL && (px = (uint32_t *)malloc((size_t)w * h * 4)) != NULL) { if (read_back(t, w, h, px)) grab(px, w, h); free(px); }
+            pthread_mutex_unlock(&s_pm);
+        }
+        return;
+    }
+    if (stale) { stale = 0; layers = 1; }
+#endif
     t = port_frame_take(&w, &h, &fresh);
     if (t && fresh && w <= SH_FW && h <= SH_FH) {
         uint32_t k = 0, l = s_sh->latest, r = s_sh->reading;
@@ -496,7 +629,6 @@ static void on_event(const SDL_Event *e)                     /* a window's own e
 }
 
 /* ---- in the background (Android): SDL stops the window's thread and the sound; an offline game waits too ---- */
-static _Atomic int s_bg;
 int port_window_background(void) { return s_bg; }
 void port_background_wait(void)
 {
@@ -541,7 +673,15 @@ static int child_main(int (*guest)(void))
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetAppMetadata("Marvel vs. Capcom 2", NULL, "mvc2_recomp");
+#ifdef __ANDROID__
+    { const char *v = getenv("MVC2_PRESENT_HERE"); s_here = !(v && *v == '0'); }
+    if (s_here) { SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen"); SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libmain.so"); }
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO) || !port_gpu_open(NULL)) { port_fatal("The game needs a graphics card with a Vulkan driver."); return 1; }
+#ifdef __ANDROID__
+    if (s_here && !(s_win = SDL_CreateWindow(s_title, 640, 480, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE))) fprintf(stderr, "[WIN] no layer: %s\n", SDL_GetError());
+    SDL_SetGPUAllowedFramesInFlight(g_port_gpu, 2);
+#endif
     port_gpu_install();
     s_ev_wake = SDL_RegisterEvents(2); s_ev_done = s_ev_wake + 1;
     s_loop = 1;
@@ -569,6 +709,9 @@ static int child_main(int (*guest)(void))
         }
         if (xbox_fb_tick_hook) xbox_fb_tick_hook();
         layers = port_ui_tick();
+#ifdef __ANDROID__
+        layer_tick();
+#endif
         { extern int mvc2_overlay_active(void); uint32_t m = mvc2_overlay_active() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } }
         share_out(layers);
         if (SDL_GetTicks() - t0 >= 1000) {
@@ -651,7 +794,7 @@ int port_window_main(int (*guest)(void))
         if (s_full_req >= 0) { SDL_SetWindowFullscreen(s_win, s_full_req != 0); s_full_req = -1; }
         if (s_req_w > 0) { float d = SDL_GetWindowPixelDensity(s_win); SDL_SetWindowSize(s_win, (int)(s_req_w / d), (int)(s_req_h / d)); SDL_SetWindowPosition(s_win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED); s_req_w = 0; }
         if (s_title_new) { AcquireSRWLockExclusive(&s_wl); SDL_SetWindowTitle(s_win, s_req_title); s_title_new = 0; ReleaseSRWLockExclusive(&s_wl); }
-        if (s_vsync_new) { s_vsync_new = 0; apply_present(1); }
+        if (s_vsync_new) { s_vsync_new = 0; pthread_mutex_lock(&s_pm); apply_present(1); pthread_mutex_unlock(&s_pm); }
         if (s_flash) { s_flash = 0; if (!(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS)) SDL_FlashWindow(s_win, SDL_FLASH_UNTIL_FOCUSED); }
 #ifdef __ANDROID__
         if (s_text_on == 2) {                                 /* plain letters: no suggestions, which change what was typed */
@@ -669,8 +812,11 @@ int port_window_main(int (*guest)(void))
         port_ui_size(w, h, !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED));
         if (xbox_fb_tick_hook) xbox_fb_tick_hook();
         if (port_ui_tick()) redraw = 1;
-        if (redraw) { redraw = 0; present(); }
-        shot(); script_keys();
+#ifdef __ANDROID__
+        layer_tell();
+#endif
+        if (redraw && !here_lately()) { redraw = 0; present(); }
+        pthread_mutex_lock(&s_pm); shot(); pthread_mutex_unlock(&s_pm); script_keys();
         if (SDL_GetTicks() - t0 >= 1000) {
             Uint64 t = SDL_GetTicks();
             unsigned f = s_flips;

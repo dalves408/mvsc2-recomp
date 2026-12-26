@@ -12,12 +12,19 @@ import android.os.ParcelFileDescriptor;
 import android.os.Parcelable;
 import org.libsdl.app.SDL;
 
-/* A room's game: no window, its pictures go to GameActivity's process through shared memory (port/include/share.h). */
+/* A room's game: no window. Its pictures go on GameActivity's layer for it (message 1), or through shared memory (port/include/share.h). */
 public class GameService extends Service {
     private boolean mRuns;
 
     private final Messenger mMsg = new Messenger(new Handler(Looper.getMainLooper()) {
         @Override public void handleMessage(Message m) {
+            if (m.what == 1) {
+                Bundle d = m.getData();
+                d.setClassLoader(android.view.Surface.class.getClassLoader());
+                android.view.Surface s = d.getParcelable("surface");
+                if (mRuns && s != null) { Native.surface(s, m.arg1); s.release(); }
+                return;
+            }
             if (mRuns) return;
             mRuns = true;
             final Bundle b = m.getData();

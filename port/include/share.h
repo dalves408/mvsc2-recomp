@@ -25,6 +25,9 @@ typedef struct {
     struct { uint32_t w, h; } f[3];
     _Atomic uint32_t lseq; uint32_t nl; ShLayer l[SH_LAYERS];   /* odd while written */
     ShRing to_game, to_room;
+    /* Android: the game shows its pictures itself, on a layer under the room's window, and the room leaves a hole there. */
+    _Atomic uint32_t surf, hold, busy, direct;                  /* the layer's surface now (0: none), do not touch it; the game is at it, the one it shows on */
+    _Atomic int32_t x, y;                                       /* where on the layer */
     SdlPadShare pads;                                           /* Android: only the app with the window gets the pads */
     char title[200];                                            /* the game's window title */
 } Share;

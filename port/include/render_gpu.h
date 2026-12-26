@@ -16,5 +16,6 @@ void port_pack_take_rescan(void);
 void port_sprite_filter(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *layer, uint32_t w, uint32_t h, SDL_GPUTexture *dst, uint32_t dw, uint32_t dh,
                         int filter, int smooth, int sharpen);
 void port_window_wake(void);                               /* any thread: a new frame, or something over it changed */
+void port_window_frame(void);                              /* the graphics thread: a new frame of the game */
 int  port_window_main(int (*guest)(void));                 /* opens the window, runs the game on its own thread, never returns while it plays */
 #endif

@@ -56,7 +56,7 @@ set(MVC2_SOURCES
     src/main_posix.c src/win_extra.c src/render_null.c src/render_gpu.c src/sprite_filter_gpu.c src/pack.c src/window.c src/stubs.c
     src/gdi.c src/user.c src/proc.c src/share.c src/texture_job_posix.c src/picture.c src/firstrun_posix.c src/diag_posix.c src/touch.c)
 if(ANDROID)
-    list(APPEND MVC2_SOURCES src/android.c src/regs_android.c)
+    list(APPEND MVC2_SOURCES src/android.c src/layer_android.c src/regs_android.c)
     set_source_files_properties(${GEN} PROPERTIES COMPILE_DEFINITIONS RECOMP_REGS_READY)
 endif()
 
