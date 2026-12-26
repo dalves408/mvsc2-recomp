@@ -1627,7 +1627,7 @@ static BOOL CALLBACK find_game(HWND h, LPARAM l)
 /* The game's window: the frame's left part, beside the panel. */
 static void place_game(void)
 {
-    extern int mvc2_panel_width_now(void);
+    extern void mvc2_panel_game_rect(RECT *c);
     HWND g = NULL;
     RECT c, r;
     EnumChildWindows(s_frame, find_game, (LPARAM)&g);
@@ -1638,7 +1638,7 @@ static void place_game(void)
     }
     if (!g) return;
     GetClientRect(s_frame, &c);
-    c.right -= mvc2_panel_width_now();
+    mvc2_panel_game_rect(&c);
     if (c.right < 1) c.right = 1;
     GetWindowRect(g, &r);
     MapWindowPoints(NULL, s_frame, (POINT *)&r, 2);
@@ -1806,6 +1806,9 @@ static void banner_draw(int x, int y, int w, int h, const char *n1, const char *
 
 /* SOLO PLAY: the game in the window is this player's own, between matches, and what the room is waiting for. Across the
  * top, twice as high as the names' bar, so nobody takes it for a match being watched. */
+#ifdef __ANDROID__
+extern int port_touch_shown(void), mvc2_panel_hidden(void);
+#endif
 static int solo_text(char *out, size_t n)              /* under s_view_cs; 0: no banner (a match, or not in the room) */
 {
     const RoomPerson *me = NULL;
@@ -1817,6 +1820,9 @@ static int solo_text(char *out, size_t n)              /* under s_view_cs; 0: no
     else if (me && strchr(me->flags, 'W')) snprintf(out, n, s_view.nline ? "Waiting for the fight to begin" : "You won: waiting for a challenger");
     else if (pos && s_view.nline < 2) snprintf(out, n, "You're in line: waiting for another player");
     else if (pos) snprintf(out, n, "You're in line: waiting for the fight to begin");
+#ifdef __ANDROID__
+    else if (port_touch_shown()) snprintf(out, n, mvc2_panel_hidden() ? "Tap ROOM, then \"Ready\", to get in line for a fight" : "Tap \"Ready\" to get in line for a fight");
+#endif
     else snprintf(out, n, mvc2_prompt_style() == PR_KEYS ? "Click \"Ready\" on the right to get in line for a fight" : "Hold {BACK} and press {Y} to get in line for a fight");
     return 1;
 }
@@ -2009,10 +2015,10 @@ static void lobby_tick(void)
     place_game();
     room_status();
     if (s_frame && board_up() && GetTickCount() - s_board_drawn_t >= 40) {   /* the loading screen moves */
-        extern int mvc2_panel_width_now(void);
+        extern void mvc2_panel_game_rect(RECT *c);
         RECT c;
         GetClientRect(s_frame, &c);
-        c.right -= mvc2_panel_width_now();
+        mvc2_panel_game_rect(&c);
         s_board_drawn_t = GetTickCount();
         InvalidateRect(s_frame, &c, FALSE);
     }
@@ -2712,6 +2718,9 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (w == VK_RETURN) { if ((l & (1 << 29)) && !(l & (1 << 30))) toggle_fullscreen(); return 0; }
         break;
     case WM_SIZE:
+#ifdef __ANDROID__
+        { extern void mvc2_panel_relayout(void); mvc2_panel_relayout(); }
+#endif
         place_game();
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -2727,9 +2736,9 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         PAINTSTRUCT ps;
         RECT c;
         HDC dc = BeginPaint(h, &ps);
-        extern int mvc2_panel_width_now(void);
+        extern void mvc2_panel_game_rect(RECT *c);
         GetClientRect(h, &c);
-        c.right -= mvc2_panel_width_now();
+        mvc2_panel_game_rect(&c);
         if (board_up() && c.right > 0 && c.bottom > 0) {   /* between two games: the board, drawn off screen */
             HDC mdc = CreateCompatibleDC(dc);
             HBITMAP bm = CreateCompatibleBitmap(dc, c.right, c.bottom);
