@@ -58,7 +58,9 @@
 #pragma comment(lib, "shell32.lib")
 
 extern ptrdiff_t g_xbox_mem_offset;
+#ifndef RECOMP_REGS_SLOT   /* Android: port/include/recomp_regs.h */
 extern __declspec(thread) uint32_t g_esp, g_eax;
+#endif
 extern void sub_0004A9E0(void);
 extern void sub_00285ED0(void);
 
@@ -310,7 +312,9 @@ static uint64_t hash_live(void)
  * fs:[0x28] says whether the thread has TLS, then [fs:[4] + [0x597328]*4] + 8 holds the block's address
  * (sub_0027CB31). Game and effects code call it from the main thread, so the main thread's seed is part of the
  * state. */
+#ifndef RECOMP_REGS_SLOT   /* Android: port/include/recomp_regs.h */
 extern __declspec(thread) uint32_t g_fs_base;
+#endif
 static uint32_t s_rng[MAX_RB + 3];
 static uint32_t *rng_seed(void)
 {

@@ -59,6 +59,7 @@ static SDL_GPUTexture *s_grave[4096]; static int s_ngrave;
 static SDL_GPUBuffer *s_vb; static uint32_t s_vb_size;
 static SDL_GPUTransferBuffer *s_tb; static uint32_t s_tb_size;
 static SDL_GPUFence *s_rb_fence;
+static void rb_finish(void);
 static uint32_t s_frame, s_tick;
 static int s_ready, s_scale = 1, s_noalpha, s_resets, s_verbose;
 static volatile int s_want_scale = 1, s_want_hires = 1, s_want_sf, s_want_smooth, s_want_sharpen;
@@ -194,6 +195,7 @@ static Cmd *cmd_new(int kind) { Cmd *c; s_cmd = grow(s_cmd, &s_ccmd, s_ncmd + 1,
 static void rt_release(Rt *r)
 {
     bury(r->tex); bury(r->down);
+    rb_finish();            /* the copy may still be reading it */
     if (r->rb) SDL_ReleaseGPUTransferBuffer(g_port_gpu, r->rb);
     memset(r, 0, sizeof *r);
 }
@@ -547,6 +549,39 @@ static void g_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t fl
     c->rt = rt->tex; c->ds = ds ? ds->tex : NULL; c->w = rt->w; c->h = rt->h; c->flags = flags; c->argb = argb; c->zst = zst;
 }
 
+/* MVC2_DRAW_HASH=1: a line per frame with a hash of the shapes drawn and one of the pictures on them as they were when
+ * drawn. Two runs of the same match, one with the game waiting for each draw (RECOMP_FLIP_DRAIN=2), show whether the game
+ * changed a picture before it was drawn: the same shapes with other pictures. */
+static int s_dh = -1;
+static uint64_t s_dh_v, s_dh_t[3];      /* shapes; paletted pictures, others, palettes */
+static static uint32_t s_dh_n;
+static void draw_hash(const Nv2aBatch *b)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    const Nv2aTexture *t = b->texture;
+    s_dh_v = (s_dh_v ^ hash_bytes((const uint8_t *)b->vertices, b->count * (uint32_t)sizeof *b->vertices)) * KH; s_dh_v ^= s_dh_v >> 29;
+    if (t && tex_ok(t)) {
+        uint64_t *h = &s_dh_t[t->color == 0x0B ? 0 : 1], x = hash_bytes(mem + t->offset, tex_bytes(t));
+        int i;
+        for (i = 0; i < MAX_RT; i++) if (s_rt[i].tex && s_rt[i].va == t->offset) return;       /* a picture of ours, not the game's */
+        if (t->color == 0x0B && t->width <= 512 && t->height <= 512) {      /* only what is drawn: the rest of a sheet is left over */
+            static uint32_t px[512 * 512];
+            uint32_t k;
+            x = 0;
+            if (nv2a_backend_decode_texture(t, px)) for (k = 0; k + 2 < b->count; k += 3) {
+                const Nv2aVertex *v = &b->vertices[k];
+                float u0 = fminf(v[0].u, fminf(v[1].u, v[2].u)), u1 = fmaxf(v[0].u, fmaxf(v[1].u, v[2].u));
+                float v0 = fminf(v[0].v, fminf(v[1].v, v[2].v)), v1 = fmaxf(v[0].v, fmaxf(v[1].v, v[2].v));
+                int xa = (int)ceilf(fmaxf(u0, 0.0f)), xb = (int)floorf(fminf(u1, (float)t->width)), ya = (int)ceilf(fmaxf(v0, 0.0f)), yb = (int)floorf(fminf(v1, (float)t->height)), y;
+                for (y = ya; y < yb && xb > xa; y++) { x = (x ^ hash_bytes((const uint8_t *)(px + (size_t)y * t->width + xa), (uint32_t)(xb - xa) * 4)) * KH; x ^= x >> 29; }
+            }
+        }
+        *h = (*h ^ x) * KH; *h ^= *h >> 29;
+        if (t->color == 0x0B && t->palette) { s_dh_t[2] = (s_dh_t[2] ^ hash_bytes(mem + t->palette, 1024)) * KH; s_dh_t[2] ^= s_dh_t[2] >> 29; }
+    }
+    s_dh_n++;
+}
+
 static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 {
     const Nv2aRenderState *r = b->state;
@@ -561,6 +596,8 @@ static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     int layer = 0;
     FragU u;
     if (!b->count || !gpu_init() || !(rt = get_rt(s))) return;
+    if (s_dh < 0) s_dh = getenv("MVC2_DRAW_HASH") != NULL;
+    if (s_dh) draw_hash(b);
     ds = get_ds(s, r->zeta_va, rt);
     s_v = grow(s_v, &s_cv, s_nv + b->count, sizeof *s_v);
     d = s_v + s_nv;
@@ -642,7 +679,9 @@ static void blit(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *src, uint32_t sw, uin
     SDL_BlitGPUTexture(cb, &b);
 }
 
-static void rb_finish(void)
+/* The picture the game may read, into its memory. On a thread of its own (rb_start): the memory it comes from is slow to
+ * read, and it was a quarter of the graphics thread's work in a fight on a phone. rb_finish waits for it at the next flip. */
+static void rb_copy(void)
 {
     uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
     uint32_t x, y;
@@ -665,6 +704,31 @@ static void rb_finish(void)
         }
         SDL_UnmapGPUTransferBuffer(g_port_gpu, r->rb);
     }
+}
+
+static SDL_Semaphore *s_rb_go, *s_rb_done;
+static int s_rb_busy;
+static int SDLCALL rb_thread(void *u)
+{
+    (void)u;
+    for (;;) { SDL_WaitSemaphore(s_rb_go); rb_copy(); SDL_SignalSemaphore(s_rb_done); }
+    return 0;
+}
+static void rb_start(void)
+{
+    static int state;       /* 1: the thread is there; -1: it could not be made, and rb_finish copies itself */
+    if (!state) {
+        SDL_Thread *t = NULL;
+        s_rb_go = SDL_CreateSemaphore(0); s_rb_done = SDL_CreateSemaphore(0);
+        if (s_rb_go && s_rb_done && (t = SDL_CreateThread(rb_thread, "readback", NULL)) != NULL) SDL_DetachThread(t);
+        state = t ? 1 : -1;
+    }
+    if (state > 0) { s_rb_busy = 1; SDL_SignalSemaphore(s_rb_go); }
+}
+static void rb_finish(void)
+{
+    if (s_rb_busy) { SDL_WaitSemaphore(s_rb_done); s_rb_busy = 0; }
+    else rb_copy();
 }
 
 /* the images for the window: one being filled, one ready, one being shown */
@@ -818,7 +882,7 @@ pass_open:
             SDL_EndGPUCopyPass(cp);
         }
     }
-    if (nrb) s_rb_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
+    if (nrb) { s_rb_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb); rb_start(); }
     else SDL_SubmitGPUCommandBuffer(cb);
     if (published) {
         int x;
@@ -837,6 +901,7 @@ static void g_flip(void)
     int i;
     if (!s_ready) return;
     s_frame++; s_tick++;
+    if (s_dh > 0) { fprintf(stderr, "[DH] %u %u %016llX %016llX %016llX %016llX\n", s_frame, s_dh_n, (unsigned long long)s_dh_v, (unsigned long long)s_dh_t[0], (unsigned long long)s_dh_t[1], (unsigned long long)s_dh_t[2]); s_dh_v = 0; memset(s_dh_t, 0, sizeof s_dh_t); s_dh_n = 0; }
     rb_finish();
     sf_flush();
     play(1);

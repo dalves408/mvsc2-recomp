@@ -209,6 +209,23 @@ Edit-Sub 'sub_001EC470' 'mvc2_net_ticks' {
   param($c)
   return (Sub1 $c '(loc_001EC470: ;\r?\n)' ('$1    { extern int mvc2_net_ticks(uint32_t *); uint32_t t_; if (mvc2_net_ticks(&t_)) { eax = t_; esp += 4; return; } } /* mvc2: the time by frames in netplay */' + "`n") 'net ticks')
 }
+# Sound chip registers named by a constant address (0xFE800000-0xFE87FFFF): call the APU instead of faulting into it
+# (toolkit xbox_ApuRead32/xbox_ApuWrite32). The music thread writes a dozen per voice per pass; a fault costs microseconds.
+foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..\src\recomp\gen\recomp_*.c')) {
+  $c = [IO.File]::ReadAllText($f.FullName)
+  if (-not ($c.Contains('MEM32(-2') -or $c.Contains('MEM32(0xFE8'))) { continue }
+  $script:apuN = 0
+  $adr = { param($s) if ($s[0] -eq '-') { [uint32]([int64]4294967296 + [int64]$s) } else { [Convert]::ToUInt32($s.TrimEnd('u').Substring(2), 16) } }
+  $isApu = { param($s) $a = & $adr $s; ($a -ge [uint32]4269801472) -and ($a -lt [uint32]4270325760) }
+  $num = '(-\d{8,10}|0x[0-9A-Fa-f]{8}u?)'
+  $c = [regex]::Replace($c, "(?m)^(    )MEM32\($num\) = ([^;\r\n]+);", [Text.RegularExpressions.MatchEvaluator]{ param($m)
+    if (-not (& $isApu $m.Groups[2].Value)) { return $m.Value }
+    $script:apuN++; '{0}{{ extern void xbox_ApuWrite32(uint32_t, uint32_t); xbox_ApuWrite32(0x{1:X8}u, {2}); }}' -f $m.Groups[1].Value, (& $adr $m.Groups[2].Value), $m.Groups[3].Value })
+  $c = [regex]::Replace($c, "(?m)^(    )(\w+) = MEM32\($num\);", [Text.RegularExpressions.MatchEvaluator]{ param($m)
+    if (-not (& $isApu $m.Groups[3].Value)) { return $m.Value }
+    $script:apuN++; '{0}{{ extern uint32_t xbox_ApuRead32(uint32_t); {1} = xbox_ApuRead32(0x{2:X8}u); }}' -f $m.Groups[1].Value, $m.Groups[2].Value, (& $adr $m.Groups[3].Value) })
+  if ($script:apuN) { [IO.File]::WriteAllText($f.FullName, $c, $enc); "$($f.Name) : $($script:apuN) sound chip accesses called directly" }
+}
 if ($DpcGuard) {   # opt-in: P0 alone gave 0 crashes / 80 loaded launches; P1 can touch a stale ED, so it is not default
 Edit-Sub 'sub_002C6908' 'mvc2_cancel_notfound' {
   param($c)
