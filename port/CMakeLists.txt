@@ -15,6 +15,9 @@ set(XBOX_POSIX_SDL3 ON CACHE BOOL "" FORCE)
 # No fused multiply-adds anywhere: they round differently, and two games must compute the same.
 add_compile_options(-ffp-contract=off -fno-strict-aliasing -fno-omit-frame-pointer -fsigned-char)
 add_compile_definitions(_GNU_SOURCE XBOX_POSIX_SDL3=1)
+if(ANDROID)      # where the game's registers are kept
+    add_compile_options(-include ${CMAKE_CURRENT_SOURCE_DIR}/include/recomp_regs.h)
+endif()
 
 option(MVC2_RELEASE "Player release build" OFF)
 set(MVC2_VERSION "dev" CACHE STRING "The version the log names")
@@ -53,7 +56,8 @@ set(MVC2_SOURCES
     src/main_posix.c src/win_extra.c src/render_null.c src/render_gpu.c src/sprite_filter_gpu.c src/pack.c src/window.c src/stubs.c
     src/gdi.c src/user.c src/proc.c src/share.c src/texture_job_posix.c src/picture.c src/firstrun_posix.c src/diag_posix.c src/touch.c)
 if(ANDROID)
-    list(APPEND MVC2_SOURCES src/android.c)
+    list(APPEND MVC2_SOURCES src/android.c src/regs_android.c)
+    set_source_files_properties(${GEN} PROPERTIES COMPILE_DEFINITIONS RECOMP_REGS_READY)
 endif()
 
 include(${MVC2_ROOT}/cmake/pubsrv.cmake)

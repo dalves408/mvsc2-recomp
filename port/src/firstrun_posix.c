@@ -246,7 +246,8 @@ static LRESULT CALLBACK page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PAINT: paint(h); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_TIMER: {
-        static int pad = 1;
+        static int pad = 1, drawn = -1;
+        int now;
         static RECT was;
         struct { DWORD n; WORD b; BYTE rest[10]; } x;
         extern DWORD xbox_InputHostState(DWORD port, void *state);
@@ -254,13 +255,15 @@ static LRESULT CALLBACK page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         GetClientRect(xbox_fb_window(), &r);
         if (memcmp(&r, &was, sizeof r)) {
             float k = (float)r.right / 900.0f, k2 = (float)r.bottom / 640.0f;
-            was = r;
+            was = r; drawn = -1;
             ui_fonts_free(&s_f); ui_fonts_make(&s_f, k < k2 ? k : k2);
             MoveWindow(h, 0, 0, r.right, r.bottom, TRUE);
         }
         memset(&x, 0, sizeof x);
         if (!xbox_InputHostState(0, &x)) { int on = x.b & 0x3000; if (on && !pad) press(on & 0x1000 ? 0 : 1); pad = on; }
-        InvalidateRect(h, NULL, FALSE);
+        /* drawn again only when something on it changed: the whole page in software is a core's work at 20 a second */
+        now = s_state * 10000 + (s_state == BUSY ? (int)(s_done * 1000 / MANIFEST_BYTES) : (int)strlen(s_err));
+        if (now != drawn) { drawn = now; InvalidateRect(h, NULL, FALSE); }
         return 0; }
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN:

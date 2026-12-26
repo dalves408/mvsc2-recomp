@@ -48,7 +48,9 @@ typedef void (*recomp_func_t)(void);
 
 /* ?????? Register state (defined in xbox_memory_layout.c) ???????????????????????? */
 
+#ifndef RECOMP_REGS_SLOT   /* Android: port/include/recomp_regs.h */
 extern __declspec(thread) uint32_t g_eax, g_ecx, g_edx, g_esp, g_esi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 
 /* ?????? Manual function overrides ????????????????????????????????????????????????????????????????????????????????????????????? */
@@ -173,7 +175,8 @@ static void kickoff_fast(void)
  * 'mvc2_kick_flush_wait'), so the generated test then finds the bit clear: a few pauses for the usual short
  * acknowledgement, then a yield per pass, so whatever else is ready on this core runs. */
 unsigned long long g_kick_wait_ticks;   /* QPC ticks the title spent in this wait (RECOMP_GPU_STATS) */
-unsigned g_kick_waits, g_kick_long_waits;
+unsigned g_kick_waits, g_kick_long_waits, g_kick_self_acks;
+static volatile uint32_t s_kick_blk, s_kick_put;     /* the last kick */
 void mvc2_kick_flush_wait(uint32_t regs)
 {
     volatile uint32_t *fl = &KM32(regs + 0x100410u);
@@ -184,7 +187,41 @@ void mvc2_kick_flush_wait(uint32_t regs)
     if (spin < 0) spin = getenv("RECOMP_KICK_SPIN") != NULL;   /* the old bare loop, to compare */
     if (yield < 0) yield = getenv("MVC2_KICK_YIELD") != NULL;  /* the yielding loop before 1.1.0, to compare */
     if (spin || !(*fl & 0x10000u)) return;
+    /* Not waited for at all on Linux and Android: on the console the flush never waits for the drawing either, and D3D has
+     * its own fences for memory it uses again. Waking the pushbuffer thread and being woken by it is half a millisecond on
+     * a phone, a dozen times a frame: a fight ran at 40 frames a second with the wait and at 57 without. The pictures drawn
+     * are the same (MVC2_DRAW_HASH in port/src/render_gpu.c, against a run with RECOMP_FLIP_DRAIN=2).
+     * MVC2_KICK_ACK=0: wait (Windows, as released); 1: only while something is left to draw; 2: never. With a flip held
+     * for its vblank the wait is what holds the title, so it stays. */
+    {
+        static int ack = -1;
+        if (ack < 0) { const char *e = getenv("MVC2_KICK_ACK"); ack = e ? atoi(e) :
+#ifdef _WIN32
+                0;
+#else
+                2;
+#endif
+            if (getenv("RECOMP_FLIP_PACING")) ack = 0; }
+        if (ack == 2 || (ack == 1 && s_kick_blk && ((KM32(s_kick_blk + 0x44u) ^ s_kick_put) & 0x0FFFFFFCu) == 0)) {
+            InterlockedAnd((volatile LONG *)fl, (LONG)~0x10000);
+            g_kick_self_acks++;
+            return;
+        }
+    }
     QueryPerformanceCounter(&a);
+#ifndef _WIN32
+    /* A thread that blocks on a phone is back 0.1 ms later at best, and a screen of text has a kick per letter: with a
+     * core of its own to do it on (port/src/main_posix.c), the usual short acknowledgement is waited for awake. */
+    static long us = -1;
+    if (us < 0) { const char *e = getenv("MVC2_KICK_SPIN_US"); us = e ? atol(e) : getenv("RECOMP_GPU_CPUS") ? 60 : 0; }
+    if (us) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        do { for (n = 0; n < 32u && (*fl & 0x10000u); n++) YieldProcessor(); QueryPerformanceCounter(&b); }
+        while ((*fl & 0x10000u) && (b.QuadPart - a.QuadPart) * 1000000 < us * f.QuadPart);
+        n = 0;
+    }
+#endif
     while (*fl & 0x10000u) {
         if (++n < 64u) YieldProcessor();
         else if (yield || !g_nv2a_flush_event) {
@@ -243,7 +280,6 @@ static int seg_has_flip(uint32_t a, uint32_t b)
 }
 
 /* Last kick, for mvc2_gpu_drain (netplay: the GPU finishes a frame before re-simulated frames skip drawing). */
-static volatile uint32_t s_kick_blk, s_kick_put;
 int mvc2_gpu_drain(unsigned ms)
 {
     DWORD t0 = GetTickCount();
@@ -267,9 +303,9 @@ void mvc2_kick_put(uint32_t blk, uint32_t put)
     static unsigned long long wait_us;
     uint32_t p0 = prev;
     LARGE_INTEGER f, t0, t1;
-    if (on < 0) { const char *e = getenv("RECOMP_FLIP_DRAIN"); on = e && e[0] == '1'; }
+    if (on < 0) { const char *e = getenv("RECOMP_FLIP_DRAIN"); on = e ? atoi(e) : 0; }    /* 2: at every kick */
     prev = put;
-    if (!on || !p0 || p0 == put || !seg_has_flip(p0, put))
+    if (!on || !p0 || p0 == put || (on == 1 && !seg_has_flip(p0, put)))
         return;
     QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
     {
@@ -293,7 +329,9 @@ void mvc2_kick_put(uint32_t blk, uint32_t put)
  * (return address, then [ebp+4] up the frame-pointer chain) and its first vertices, so a sprite seen in the frame
  * trace (e.g. Ryu's beam tiles) can be tied to the game code that built it. patch_gen.ps1 'mvc2_dvup_probe'.
  * Called at function entry: [esp] = return address, [esp+4..] = PrimitiveType, VertexCount, pVertexData, Stride. */
+#ifndef RECOMP_REGS_SLOT   /* Android: port/include/recomp_regs.h */
 extern __declspec(thread) uint32_t g_ebp;
+#endif
 void mvc2_dvup_probe(void)
 {
     static const char *flag = (const char *)-1;

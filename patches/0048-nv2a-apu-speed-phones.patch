@@ -1,0 +1,1505 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index e1a963c..a70d9f1 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -237,8 +237,10 @@ extern void xbox_IrqNoteUngated(int line);
+ #else
+ #  define APU_TLS __thread
+ #endif
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern APU_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+ extern APU_TLS uint32_t g_fs_base;
++#endif
+ 
+ /* Call the connected service routine while the line is up, from the frame
+  * thread, the way the OHCI model delivers USB interrupts (ohci_call_isr):
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index c78ec91..988bd88 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -50,10 +50,14 @@
+  * xbox_memory_layout.h and must match the definitions there -- a plain extern
+  * here binds to the TLS template rather than the calling thread's copy, which
+  * reads as every register being zero. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_seh_ebp;
++#endif
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
+ /* Dispatch table lookup (for function pointer args) */
+diff --git a/src/kernel/kernel_hal.c b/src/kernel/kernel_hal.c
+index 3b26622..e9dde78 100644
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -53,7 +53,9 @@ static XBOX_THREAD_LOCAL KIRQL g_current_irql = PASSIVE_LEVEL;
+  * critical section, blocked against the thread that held it, and the title
+  * froze with IRQL raised on the blocked thread. Every change of
+  * g_current_irql is published here. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ /* The offset lifted code adds to every guest address; host code that reads
+  * guest memory on its behalf uses the same one. */
+ extern ptrdiff_t g_xbox_mem_offset;
+@@ -134,7 +136,9 @@ static struct {
+     void *ra;
+     uint32_t guest_ra, guest_esp;   /* the host ra only ever names the bridge */
+ } s_holders[IRQL_HOLDERS];
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ 
+ static void irql_holder_add(void *ra)
+ {
+@@ -351,11 +355,11 @@ static int s_dpc_on;            /* RECOMP_DPC_ON_RAISE, under the gate */
+ static XBOX_THREAD_LOCAL int t_guest_thread;
+ static XBOX_THREAD_LOCAL int t_in_dpc;
+ static uint64_t s_irq_wait_ns;
+-/* A line that has waited this long for a safe point is delivered beside the
+- * holder anyway, forced or not (RECOMP_IRQ_SAFE_LAST_MS, 0: never): a guest
+- * loop at raised IRQL that polls for what an interrupt sets would otherwise
+- * wait forever, where the console's interrupt preempts it (patch 0040). */
+-static uint64_t s_irq_last_ns;
++/* A line that has waited this long for a safe point is delivered beside the
++ * holder anyway, forced or not (RECOMP_IRQ_SAFE_LAST_MS, 0: never): a guest
++ * loop at raised IRQL that polls for what an interrupt sets would otherwise
++ * wait forever, where the console's interrupt preempts it (patch 0040). */
++static uint64_t s_irq_last_ns;
+ static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci" };
+ 
+ static struct {
+@@ -389,9 +393,9 @@ static void irq_config(void)
+     s_irq_force = (v && *v && *v != '0');
+     v = getenv("RECOMP_IRQ_SAFE_MS");
+     s_irq_wait_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 250u)
+-                    * 1000000ull;
+-    v = getenv("RECOMP_IRQ_SAFE_LAST_MS");
+-    s_irq_last_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 2000u)
++                    * 1000000ull;
++    v = getenv("RECOMP_IRQ_SAFE_LAST_MS");
++    s_irq_last_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 2000u)
+                     * 1000000ull;
+     v = getenv("RECOMP_DPC_ON_RAISE");
+     s_dpc_on = s_gate_on && ((v && *v) ? atoi(v) != 0 : 1);
+@@ -485,6 +489,7 @@ static void irq_note_wait(int line, uint64_t posted_ns)
+  * keeps in these across a call is put back. g_fs_base stays: the
+  * routine runs on the holder's TIB, as on the console's one CPU (a device
+  * model's thread as holder: see irq_release_point). */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi, g_ebp;
+ extern RECOMP_TLS uint32_t g_seh_ebp, g_eflags;
+ extern RECOMP_TLS int g_df, g_fp_top, g_fp_cmp;
+@@ -494,6 +499,7 @@ extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+ extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
++#endif
+ 
+ typedef struct {
+     uint32_t eax, ecx, edx, ebx, esi, edi, ebp, esp, seh_ebp, eflags;
+@@ -764,18 +770,18 @@ int xbox_IrqPost(int line)
+     if (s_irq_force && (was & bit) && now - s_irq_post_ns[line] >= s_irq_wait_ns
+         && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
+         InterlockedIncrement(&s_irq.forced[line]);
+-        return XBOX_IRQ_UNGATED;
+-    }
+-    if (s_irq_last_ns && (was & bit) && (int64_t)(now - s_irq_post_ns[line]) >= (int64_t)s_irq_last_ns
+-        && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
+-        static volatile LONG s_last_logs;
+-        InterlockedIncrement(&s_irq.forced[line]);
+-        if (InterlockedIncrement(&s_last_logs) <= 20) {
+-            fprintf(stderr, "  [IRQ] %s waited %.0f ms for a safe point: run beside the "
+-                    "gate holder (RECOMP_IRQ_SAFE_LAST_MS)\n", s_irq_names[line],
+-                    (double)(now - s_irq_post_ns[line]) / 1e6);
+-            fflush(stderr);
+-        }
++        return XBOX_IRQ_UNGATED;
++    }
++    if (s_irq_last_ns && (was & bit) && (int64_t)(now - s_irq_post_ns[line]) >= (int64_t)s_irq_last_ns
++        && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
++        static volatile LONG s_last_logs;
++        InterlockedIncrement(&s_irq.forced[line]);
++        if (InterlockedIncrement(&s_last_logs) <= 20) {
++            fprintf(stderr, "  [IRQ] %s waited %.0f ms for a safe point: run beside the "
++                    "gate holder (RECOMP_IRQ_SAFE_LAST_MS)\n", s_irq_names[line],
++                    (double)(now - s_irq_post_ns[line]) / 1e6);
++            fflush(stderr);
++        }
+         return XBOX_IRQ_UNGATED;
+     }
+     return XBOX_IRQ_POSTED;
+diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
+index de6e3f7..7e1c261 100644
+--- a/src/kernel/kernel_rtl.c
++++ b/src/kernel/kernel_rtl.c
+@@ -438,7 +438,9 @@ static void xbox_cs_release(CRITICAL_SECTION* cs)
+  * pointer does not. */
+ extern ptrdiff_t g_xbox_mem_offset;
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_esp;
++#endif
+ extern uint32_t g_xbox_code_lo, g_xbox_code_hi;
+ 
+ /* A guest backtrace, printed where the guest is standing.
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 0858256..b333d4b 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2948,19 +2948,25 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
+     return m;
+ }
+ 
+-static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
+-                              const Nv2aVshOutput *c)
++static int xf_near_z(void)
+ {
+     static int near_z = -1;
+-    const Nv2aVshOutput *in[3];
+-    Nv2aVshOutput p0[8], p1[8];
+-    int n = 3, i, j, pl, planes, inside = 1;
+ 
+     if (near_z < 0) {
+         const char *e = getenv("RECOMP_CLIP_NEAR_Z");
+         near_z = !(e && e[0] == '0');
+     }
+-    planes = near_z ? 2 : 1;
++    return near_z;
++}
++
++static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
++                              const Nv2aVshOutput *c)
++{
++    const Nv2aVshOutput *in[3];
++    Nv2aVshOutput p0[8], p1[8];
++    int n = 3, i, j, pl, planes, inside = 1;
++
++    planes = xf_near_z() ? 2 : 1;
+     in[0] = a; in[1] = b; in[2] = c;
+     for (i = 0; i < 3; i++) {
+         p0[i] = *in[i];
+@@ -3065,6 +3071,93 @@ static void xf_set_viewport(void)
+     s_xf_o[2] = of[2];
+ }
+ 
++/* The whole batch through the title's vertex program into s_xf. The same as
++ * transform_vertex for each one, but only the inputs the program reads are
++ * fetched, and those without an array once. Returns 0 if there is none. */
++static int transform_batch(uint32_t n)
++{
++    float (*in)[4] = nv2a_vsh_batch_inputs();
++    uint32_t mask = nv2a_vsh_batch_begin(backend_draws()), vary[NV2A_VSH_INPUTS], nv = 0, a, i;
++
++    for (a = 0; a < NV2A_VSH_INPUTS; a++) {
++        if (!(mask & (1u << a)))
++            continue;
++        if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
++            memcpy(in[a], s_gpu.imm_attr[a], sizeof in[a]);
++        else
++            vary[nv++] = a;
++    }
++    for (i = 0; i < n; i++) {
++        Nv2aVshOutput *out = &s_xf[i];
++        for (a = 0; a < nv; a++)
++            fetch_attr(&s_gpu.attr[vary[a]], s_gpu.idx[i], in[vary[a]]);
++        if (!nv2a_vsh_batch_run(out))
++            return 0;
++        if (out->pos[3] == 0.0f && !signbit(out->pos[3]))       /* see transform_vertex */
++            out->pos[3] = 1.0f;
++        out->pos[0] *= s_gpu.aa_sx;
++        out->pos[1] *= s_gpu.aa_sy;
++    }
++    return 1;
++}
++
++/* The batch as a back end's vertices: each converted once, however many
++ * triangles of a strip share it. s_xf_in: the vertex is in front of both clip
++ * planes and finite, so a triangle of three such needs no clipping. */
++static Nv2aVertex *s_xfv;
++static uint8_t    *s_xf_in;
++
++static void xf_to_backend(uint32_t n)
++{
++    float su = 1.0f, sv = 1.0f;
++    uint32_t i;
++    int planes = xf_near_z() ? 2 : 1, pl;
++
++    if (tex_size_from_format(s_gpu.texs[0].color)) {
++        su = (float)s_gpu.texs[0].width;
++        sv = (float)s_gpu.texs[0].height;
++    }
++    for (i = 0; i < n; i++) {
++        const Nv2aVshOutput *v = &s_xf[i];
++        Nv2aVertex *o = &s_xfv[i];
++        float d[2];
++        d[0] = v->pos[3] - NV_CLIP_W;
++        d[1] = v->pos[2] * v->pos[3] - s_xf_o[2] * v->pos[3];
++        s_xf_in[i] = 1;
++        for (pl = 0; pl < planes; pl++)
++            if (!(d[pl] >= 0.0f) || d[pl] - d[pl] != 0.0f)
++                s_xf_in[i] = 0;
++        if (!s_xf_in[i])
++            continue;
++        o->x = v->pos[0]; o->y = v->pos[1]; o->z = v->pos[2];
++        o->rhw = 1.0f / v->pos[3];
++        o->diffuse = pack_color(v->d0);
++        o->u = v->tex[0][0] * su;
++        o->v = v->tex[0][1] * sv;
++    }
++}
++
++static int s_xf_direct;         /* xf_to_backend ran for this batch */
++
++static void xf_tri(uint32_t i, uint32_t j, uint32_t k)
++{
++    if (s_xf_direct && s_xf_in[i] && s_xf_in[j] && s_xf_in[k]) {
++        const Nv2aVertex *a = &s_xfv[i], *b = &s_xfv[j], *c = &s_xfv[k];
++        float area = (b->x - a->x) * (c->y - a->y) - (b->y - a->y) * (c->x - a->x);
++        Nv2aVertex *o;
++        if (area == 0.0f || area != area) {
++            s_gpu.xf_degenerate++;
++            return;
++        }
++        if ((o = backend_slot()) != NULL) {
++            o[0] = *a; o[1] = *b; o[2] = *c;
++            s_bcount += 3;
++        }
++        return;
++    }
++    raster_xf_clipped(&s_xf[i], &s_xf[j], &s_xf[k]);
++}
++
+ static void raster_batch_program(void)
+ {
+     uint32_t i, n = s_gpu.idx_count;
+@@ -3073,12 +3166,17 @@ static void raster_batch_program(void)
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+         return;
+     t0 = pb_ticks();
+-    for (i = 0; i < n; i++)
+-        if (!transform_vertex(s_gpu.idx[i], &s_xf[i])) { g_dbg_xffail++;
++    if (batch_uses_program()) {
++        if (!transform_batch(n)) { g_dbg_xffail++;
+             g_pb_t_xf += pb_ticks() - t0;
+             return; }                                    /* no program loaded */
++    } else for (i = 0; i < n; i++)
++        if (!transform_vertex(s_gpu.idx[i], &s_xf[i])) { g_dbg_xffail++;
++            g_pb_t_xf += pb_ticks() - t0;
++            return; }
+     t1 = pb_ticks();
+     g_pb_t_xf += t1 - t0;
++    if (batch_uses_program()) g_pb_t_vsh += t1 - t0;
+     g_pb_n_xfverts += n;
+     xf_set_viewport();
+     {
+@@ -3178,30 +3276,41 @@ static void raster_batch_program(void)
+     if (s_gpu.texs[0].valid)
+         note_texture_use();
+ 
++    s_xf_direct = 0;
++    if (backend_draws() && (surface_bpp() == 4 || surface_bpp() == 2)) {
++        if (!s_xfv) {
++            s_xfv = (Nv2aVertex *)calloc(NV_MAX_INDICES, sizeof *s_xfv);
++            s_xf_in = (uint8_t *)calloc(NV_MAX_INDICES, 1);
++        }
++        if (s_xfv && s_xf_in) {
++            xf_to_backend(n);
++            s_xf_direct = 1;
++        }
++    }
+     switch (s_gpu.prim) {
+     case NV_PRIM_TRIANGLES:
+         for (i = 0; i + 2 < n; i += 3)
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
++            xf_tri(i, i+1, i+2);
+         break;
+     case NV_PRIM_TRIANGLE_STRIP:
+         for (i = 0; i + 2 < n; i++)
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
++            xf_tri(i, i+1, i+2);
+         break;
+     case NV_PRIM_TRIANGLE_FAN:
+     case NV_PRIM_POLYGON:
+         for (i = 1; i + 1 < n; i++)
+-            raster_xf_clipped(&s_xf[0], &s_xf[i], &s_xf[i+1]);
++            xf_tri(0, i, i+1);
+         break;
+     case NV_PRIM_QUADS:
+         for (i = 0; i + 3 < n; i += 4) {
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+2]);
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+2], &s_xf[i+3]);
++            xf_tri(i, i+1, i+2);
++            xf_tri(i, i+2, i+3);
+         }
+         break;
+     case NV_PRIM_QUAD_STRIP:
+         for (i = 0; i + 3 < n; i += 2) {
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+1], &s_xf[i+3]);
+-            raster_xf_clipped(&s_xf[i], &s_xf[i+3], &s_xf[i+2]);
++            xf_tri(i, i+1, i+3);
++            xf_tri(i, i+3, i+2);
+         }
+         break;
+     default:
+@@ -3455,7 +3564,10 @@ static void draw_primitive(void)
+         }
+     }
+ 
+-    if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
++    static int verbose = -1;
++    if (verbose < 0)
++        verbose = getenv("RECOMP_PB_EXEC_VERBOSE") != NULL;
++    if (verbose) {
+         static int shown;
+         if (shown++ < 6) {
+             fprintf(stderr, "  [GPU] prim %u, %u indices, pos attr:"
+@@ -3618,19 +3730,31 @@ out:
+ static void draw_immediate(void)
+ {
+     VertexAttr saved[NV_VERTEX_ATTRS];
+-    uint32_t i;
++    uint32_t i, a, used = s_gpu.imm_used;
+ 
+     if (s_gpu.imm_count < 3)
+         return;
+ 
+     memcpy(saved, s_gpu.attr, sizeof saved);
+     memset(s_gpu.attr, 0, sizeof s_gpu.attr);
++    /* The vertices hold only the attributes written since BEGIN; the others
++     * kept one value for the whole batch. A vertex program reads that from
++     * imm_attr (size 0); the other paths get it in every vertex. */
++    if (!batch_uses_program()) {
++        for (a = 0; a < NV_VERTEX_ATTRS; a++)
++            if (!(used & (1u << a)))
++                for (i = 0; i < s_gpu.imm_count; i++)
++                    memcpy(&s_gpu.inline_buf[i * IMM_VERTEX_DWORDS + a * 4], s_gpu.imm_attr[a], 16);
++        used = 0xFFFFu;
++    }
+     /* Offsets are byte offsets into inline_buf here, not guest addresses --
+      * fetch_attr reads them that way while inline_active is set, which is
+      * also why 0 is a legal offset for position. Every attribute is a float4;
+      * the ones the batch never set carry their standing values, as on the
+      * GPU. */
+     for (i = 0; i < NV_VERTEX_ATTRS; i++) {
++        if (!(used & (1u << i)))
++            continue;
+         s_gpu.attr[i].type = 2;
+         s_gpu.attr[i].size = 4;
+         s_gpu.attr[i].offset = i * 16;
+@@ -3652,15 +3776,31 @@ static void draw_immediate(void)
+     s_gpu.inline_count = 0;
+ }
+ 
+-/* A vertex is complete: append all 16 attributes in the layout
+- * draw_immediate describes. */
++/* Attribute `a` is about to be written. The first time in a batch that has
++ * vertices already, those get the value it had until now. */
++static void imm_touch(uint32_t a)
++{
++    uint32_t i;
++
++    if (s_gpu.imm_used & (1u << a))
++        return;
++    s_gpu.imm_used |= (uint16_t)(1u << a);
++    for (i = 0; i < s_gpu.imm_count; i++)
++        memcpy(&s_gpu.inline_buf[i * IMM_VERTEX_DWORDS + a * 4], s_gpu.imm_attr[a], 16);
++}
++
++/* A vertex is complete: append it in the layout draw_immediate describes, the
++ * attributes written since BEGIN only. Copying all 16 (256 bytes, of which a
++ * model writes 32 to 48) was a tenth of the pushbuffer thread on a phone. */
+ static void imm_emit_vertex(void)
+ {
+-    uint32_t at = s_gpu.imm_count * IMM_VERTEX_DWORDS;
++    uint32_t at = s_gpu.imm_count * IMM_VERTEX_DWORDS, a, m;
+ 
+     if (!s_gpu.prim || at + IMM_VERTEX_DWORDS > NV_MAX_INLINE)
+         return;
+-    memcpy(&s_gpu.inline_buf[at], s_gpu.imm_attr, sizeof s_gpu.imm_attr);
++    for (a = 0, m = s_gpu.imm_used; m; a++, m >>= 1)
++        if (m & 1)
++            memcpy(&s_gpu.inline_buf[at + a * 4], s_gpu.imm_attr[a], 16);
+     s_gpu.imm_count++;
+ }
+ 
+@@ -3684,16 +3824,16 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+ 
+     if (method >= NV097_SET_VERTEX4F && method < NV097_SET_VERTEX4F + 16) {
+         c = (method - NV097_SET_VERTEX4F) / 4;
++        imm_touch(0);
+         s_gpu.imm_attr[0][c] = v.f;
+-        s_gpu.imm_used |= 1;
+         if (c == 3)
+             imm_emit_vertex();
+         return 1;
+     }
+     if (method >= NV097_SET_VERTEX3F && method < NV097_SET_VERTEX3F + 12) {
+         c = (method - NV097_SET_VERTEX3F) / 4;
++        imm_touch(0);
+         s_gpu.imm_attr[0][c] = v.f;
+-        s_gpu.imm_used |= 1;
+         if (c == 2) {
+             s_gpu.imm_attr[0][3] = 1.0f;
+             imm_emit_vertex();
+@@ -3704,12 +3844,12 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+             && method < NV097_SET_VERTEX_DATA2F_M + NV_VERTEX_ATTRS * 8) {
+         attr = (method - NV097_SET_VERTEX_DATA2F_M) / 8;
+         c = ((method - NV097_SET_VERTEX_DATA2F_M) % 8) / 4;
++        imm_touch(attr);
+         a = s_gpu.imm_attr[attr];
+         a[c] = v.f;
+         if (c == 1) {
+             a[2] = 0.0f; a[3] = 1.0f;
+         }
+-        s_gpu.imm_used |= (uint16_t)(1u << attr);
+         if (attr == 0 && c == 1)
+             imm_emit_vertex();
+         return 1;
+@@ -3718,8 +3858,8 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+             && method < NV097_SET_VERTEX_DATA4F_M + NV_VERTEX_ATTRS * 16) {
+         attr = (method - NV097_SET_VERTEX_DATA4F_M) / 16;
+         c = ((method - NV097_SET_VERTEX_DATA4F_M) % 16) / 4;
++        imm_touch(attr);
+         s_gpu.imm_attr[attr][c] = v.f;
+-        s_gpu.imm_used |= (uint16_t)(1u << attr);
+         if (attr == 0 && c == 3)
+             imm_emit_vertex();
+         return 1;
+@@ -3727,11 +3867,11 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+     if (method >= NV097_SET_VERTEX_DATA2S
+             && method < NV097_SET_VERTEX_DATA2S + NV_VERTEX_ATTRS * 4) {
+         attr = (method - NV097_SET_VERTEX_DATA2S) / 4;
++        imm_touch(attr);
+         a = s_gpu.imm_attr[attr];
+         a[0] = (float)(int16_t)(param & 0xFFFF);
+         a[1] = (float)(int16_t)(param >> 16);
+         a[2] = 0.0f; a[3] = 1.0f;
+-        s_gpu.imm_used |= (uint16_t)(1u << attr);
+         if (attr == 0)
+             imm_emit_vertex();
+         return 1;
+@@ -3740,12 +3880,12 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+             && method < NV097_SET_VERTEX_DATA4UB + NV_VERTEX_ATTRS * 4) {
+         /* Bytes in register order, x from the low byte (xemu). */
+         attr = (method - NV097_SET_VERTEX_DATA4UB) / 4;
++        imm_touch(attr);
+         a = s_gpu.imm_attr[attr];
+         a[0] = (float)( param        & 0xFF) / 255.0f;
+         a[1] = (float)((param >>  8) & 0xFF) / 255.0f;
+         a[2] = (float)((param >> 16) & 0xFF) / 255.0f;
+         a[3] = (float)( param >> 24        ) / 255.0f;
+-        s_gpu.imm_used |= (uint16_t)(1u << attr);
+         if (attr == 0)
+             imm_emit_vertex();
+         return 1;
+@@ -3754,10 +3894,10 @@ static int imm_vertex_method(uint32_t method, uint32_t param)
+             && method < NV097_SET_VERTEX_DATA4S_M + NV_VERTEX_ATTRS * 8) {
+         attr = (method - NV097_SET_VERTEX_DATA4S_M) / 8;
+         c = ((method - NV097_SET_VERTEX_DATA4S_M) % 8) / 4;
++        imm_touch(attr);
+         a = s_gpu.imm_attr[attr];
+         a[c * 2]     = (float)(int16_t)(param & 0xFFFF);
+         a[c * 2 + 1] = (float)(int16_t)(param >> 16);
+-        s_gpu.imm_used |= (uint16_t)(1u << attr);
+         if (attr == 0 && c == 1)
+             imm_emit_vertex();
+         return 1;
+@@ -3914,9 +4054,45 @@ static void flip_hold_report(void)
+     h->held_ns = 0;
+ }
+ 
++static int s_exec_inited;
++
++/* The parameters of one command of the 3D class at once: the vertices of an
++ * INLINE_ARRAY, and vertex programs and constants. They are most of a frame's
++ * words, and need none of the tests nv2a_pb_exec_method makes for each.
++ * Returns 0 for anything else, which then goes there word by word. */
++int nv2a_pb_exec_bulk(uint32_t method, int noninc, const uint32_t *p, uint32_t n)
++{
++    uint32_t i;
++
++    if (!s_exec_inited || s_ftrace == 2)
++        return 0;
++    if (noninc) {
++        if (method != NV097_INLINE_ARRAY)
++            return 0;
++        if (s_gpu.prim) {
++            i = NV_MAX_INLINE - s_gpu.inline_count;
++            if (n > i)
++                n = i;
++            memcpy(&s_gpu.inline_buf[s_gpu.inline_count], p, n * 4u);
++            s_gpu.inline_count += n;
++        }
++        return 1;
++    }
++    if (method >= 0x0B00 && method + n * 4u <= 0x0B80) {
++        for (i = 0; i < n; i++)
++            nv2a_vsh_program_word(p[i]);
++        return 1;
++    }
++    if (method >= 0x0B80 && method + n * 4u <= 0x0C00) {
++        for (i = 0; i < n; i++)
++            nv2a_vsh_constant_word(p[i]);
++        return 1;
++    }
++    return 0;
++}
++
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
+-    static int inited;
+ 
+     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
+      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
+@@ -3933,8 +4109,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+         *(volatile uint32_t *)(mem + s_sem_va) = param;
+         return;
+     }
+-    if (!inited) {
+-        inited = 1;
++    if (!s_exec_inited) {
++        s_exec_inited = 1;
+         s_gpu.aa_sx = s_gpu.aa_sy = 1.0f;
+         /* Stencil state as the hardware resets it: GL_ALWAYS, masks 0xFF,
+          * GL_KEEP, until the title says otherwise. */
+@@ -3952,6 +4128,15 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+     }
+     if (subch == 0)                        /* the 3D class's register file */
+         s_reg[(method & 0x1FFCu) / 4] = param;
++    /* Vertex programs and constants, most of the words of a frame that draws
++     * many small things: not through all the tests below. */
++    if (subch == 0 && method >= 0x0B00 && method < 0x0C00) {
++        if (method < 0x0B80)
++            nv2a_vsh_program_word(param);
++        else
++            nv2a_vsh_constant_word(param);
++        return;
++    }
+     /* Bring-up: the first parameters each surface method carries. A wrong
+      * pitch or clip is indistinguishable from a method never arriving unless
+      * the values are visible. Cached: this runs for every method, and an
+@@ -4148,6 +4333,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+             s_gpu.idx_count = 0;
+             s_gpu.inline_count = 0;
+             s_gpu.imm_count = 0;
++            s_gpu.imm_used = 0;
+         } else {
+             /* Three ways a batch can have arrived, and only one is in use at
+              * a time: vertices completed by SET_VERTEX4F, a payload written
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index bda23eb..feda339 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -48,6 +48,7 @@ static uint32_t s_tot_calls;
+ /* Executing is opt-in separately from surveying: a survey is read-only, while
+  * the executor writes to guest memory. */
+ extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
++extern int nv2a_pb_exec_bulk(uint32_t method, int noninc, const uint32_t *p, uint32_t n);
+ extern void nv2a_pb_exec_report(void);
+ static int s_exec_enabled = -1;
+ static int s_scan_enabled = -1;
+@@ -549,8 +550,18 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+             uint32_t method =  w & 0x1FFCu;
+             int noninc = (w & 0xE0000000u) == 0x40000000u;
+ 
+-            uint32_t i;
+-            for (i = 0; i < count && va < end_va && PB_READABLE(va); i++) {
++            uint32_t i = 0;
++            if (s_exec_enabled && !s_scan_enabled && subch == 0 && count > 1) {
++                uint32_t n = (end_va - va) / 4;
++                if (n > count) n = count;
++                if (n && PB_READABLE(va + (n - 1) * 4)
++                    && nv2a_pb_exec_bulk(method, noninc, (const uint32_t *)(mem + va), n)) {
++                    i = n;
++                    va += n * 4;
++                    words += n;
++                }
++            }
++            for (; i < count && va < end_va && PB_READABLE(va); i++) {
+                 uint32_t m = noninc ? method : method + i * 4;
+                 note(subch, m);
+                 if (s_exec_enabled)
+diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
+index 356fa2f..b0370d4 100644
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -39,6 +39,8 @@ static float    s_const[NV2A_VSH_CONSTANTS][4];
+ static uint32_t s_load_slot, s_load_word, s_start_slot;
+ /* Bumped on every program write, so the decoded copy (nv2a_vsh_run) knows when it is stale. */
+ static uint32_t s_prog_gen = 1;
++/* Bumped on every constant write, for the constants the batch path keeps ready (nv2a_vsh_batch_begin). */
++static uint32_t s_const_gen = 1;
+ static uint32_t s_const_load, s_const_word;
+ static uint32_t s_cxt_write;
+ static int      s_const_trace = -1;      /* RECOMP_VSH_DUMP: constant traffic */
+@@ -65,9 +67,11 @@ void nv2a_vsh_set_load_slot(uint32_t slot)
+ 
+ void nv2a_vsh_program_word(uint32_t word)
+ {
+-    if (s_load_slot < NV2A_VSH_SLOTS)
++    /* D3D sends the whole program again for each letter of a screen of text: only a changed one is decoded again. */
++    if (s_load_slot < NV2A_VSH_SLOTS && s_program[s_load_slot][s_load_word] != word) {
+         s_program[s_load_slot][s_load_word] = word;
+-    s_prog_gen++;
++        s_prog_gen++;
++    }
+     if (++s_load_word == 4) {
+         s_load_word = 0;
+         s_load_slot++;
+@@ -87,6 +91,7 @@ void nv2a_vsh_set_constant_load(uint32_t index)
+ 
+ void nv2a_vsh_constant_word(uint32_t word)
+ {
++    s_const_gen++;
+     if (s_const_load < NV2A_VSH_CONSTANTS)
+         memcpy(&s_const[s_const_load][s_const_word], &word, 4);
+     else if (vsh_dump_enabled()) {
+@@ -111,6 +116,7 @@ void nv2a_vsh_constant_word(uint32_t word)
+ 
+ void nv2a_vsh_set_constant(uint32_t index, const float v[4])
+ {
++    s_const_gen++;
+     if (index < NV2A_VSH_CONSTANTS)
+         memcpy(s_const[index], v, sizeof s_const[index]);
+ }
+@@ -194,6 +200,7 @@ const float *nv2a_vsh_constant(uint32_t index)
+ 
+ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
+ {
++    s_const_gen++;
+     if (index < NV2A_VSH_CONSTANTS && comp < 4)
+         memcpy(&s_const[index][comp], &word, 4);
+ }
+@@ -485,11 +492,397 @@ static int vsh_run_dec(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+ 
+ static int vsh_run_ref(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+ 
+-int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
++/* 0 decoded (and the batch path), 1 reference, 2 verify */
++static int vsh_mode(void)
+ {
+-    static int mode = -1;                         /* 0 decoded, 1 reference, 2 verify */
++    static int mode = -1;
+     if (mode < 0)
+         mode = getenv("RECOMP_VSH_NODECODE") ? 1 : getenv("RECOMP_VSH_VERIFY") ? 2 : 0;
++    return mode;
++}
++
++/* ---- a batch at a time ------------------------------------------------------
++ *
++ * vsh_run_dec still walks every instruction with a copy of each source and a
++ * branch for each field, for outputs nobody reads: on a phone's small cores it
++ * was half of the pushbuffer thread. nv2a_vsh_batch_begin turns the decoded
++ * program into short steps once per program:
++ *   - steps whose result never reaches an output the caller reads are dropped
++ *     (a back end takes the position, diffuse and texture 0's u and v);
++ *   - constants are swizzled and negated beforehand, again only when one of
++ *     them was written;
++ *   - neighbouring DP4s (or DP3s) of one source against constants, which is
++ *     how D3D multiplies by a matrix, become one step over four lanes. Each
++ *     lane adds its products in the order the scalar code does, so the bits
++ *     are the same;
++ *   - registers are only cleared if the program reads them before writing.
++ * It also says which inputs are read, so the caller fetches no others.
++ * Compilers without vector types, relative addressing and the odd pair of ops
++ * that overwrite each other's sources use the paths above.
++ * RECOMP_VSH_VERIFY=1 compares this path too. */
++static int s_batch_vec, s_batch_screen;
++
++#if defined(__GNUC__)
++#define VSH_VEC 1
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++typedef float   vf __attribute__((vector_size(16)));
++typedef int32_t vi __attribute__((vector_size(16)));
++
++enum { R_TEMP = 0, R_POS = 12, R_OUT = 13, R_COUNT = 26, R_IN = 26, R_CONST = 42 };   /* register numbers of a step's operands */
++enum { S_DP4M = 16, S_DP3M, S_ILU = 32 };        /* ops past the MAC's own */
++
++typedef struct { const vf *p; vi sign; uint8_t swz, sw[4]; uint8_t tbl[16]; } VSrc;
++typedef struct {
++    uint8_t op, two;
++    vf *d0, *d1;
++    vi m0, m1;
++    VSrc a, b, c;                       /* the ILU's source is c */
++    vf col[4];                          /* S_DP4M, S_DP3M */
++} VStep;
++typedef struct { float *dst; uint8_t ci, neg, sw[4], stride, n; } VFix;   /* a constant to make ready */
++
++static vf      s_vr[R_COUNT], s_vk[NV2A_VSH_SLOTS * 3], s_vin[NV2A_VSH_INPUTS];
++static VStep   s_step[NV2A_VSH_SLOTS * 2 + 8];
++static VFix    s_fix[NV2A_VSH_SLOTS * 4];
++static uint8_t s_vinit[R_COUNT];
++static int     s_nstep, s_nfix, s_nk, s_ninit, s_vec_ok;
++static uint32_t s_vec_gen, s_vec_start = 0xFFFFFFFFu, s_vec_const, s_vec_inputs;
++static int     s_vec_screen = -1;
++
++static vi mask4(uint32_t m)
++{
++    vi r = { m & 8 ? -1 : 0, m & 4 ? -1 : 0, m & 2 ? -1 : 0, m & 1 ? -1 : 0 };
++    return r;
++}
++
++/* The register a source names (constants: R_CONST), and the components of it that `lanes` of the source read. */
++static int src_reg(const VshIns *d, const VshSrc *s)
++{
++    if (s->mux == 1) return s->reg <= 12 ? s->reg : 0;
++    return s->mux == 2 ? R_IN + d->input : R_CONST;
++}
++static uint32_t src_comps(const VshSrc *s, uint32_t lanes)
++{
++    uint32_t r = 0;
++    int k;
++    for (k = 0; k < 4; k++) if (lanes & (8u >> k)) r |= 8u >> s->sw[k];
++    return r;
++}
++static uint32_t mac_lanes(uint32_t op, uint32_t want) { return op == 5 ? 14u : op >= 6 && op <= 8 ? 15u : want; }
++static uint32_t ilu_lanes(uint32_t op, uint32_t want) { return op == 1 ? want : op == 7 ? 15u : 8u; }
++
++static void set_src(VSrc *o, const VshIns *d, const VshSrc *s)
++{
++    int r = src_reg(d, s), k, j;
++    memset(o, 0, sizeof *o);
++    if (r == R_CONST) {
++        VFix *f = &s_fix[s_nfix++];
++        o->p = &s_vk[s_nk++];
++        f->dst = (float *)o->p; f->ci = (uint8_t)(d->cidx < NV2A_VSH_CONSTANTS ? d->cidx : 0);
++        f->neg = s->neg; f->stride = 1; f->n = 4;
++        memcpy(f->sw, s->sw, 4);
++        return;
++    }
++    o->p = r >= R_IN ? &s_vin[r - R_IN] : &s_vr[r];
++    for (k = 0; k < 4; k++) {
++        o->sw[k] = s->sw[k];
++        o->sign[k] = s->neg ? (int32_t)0x80000000u : 0;
++        if (s->sw[k] != k || s->neg) o->swz = 1;
++        for (j = 0; j < 4; j++) o->tbl[k * 4 + j] = (uint8_t)(s->sw[k] * 4 + j);
++    }
++}
++
++typedef struct { VshIns d; uint32_t mt, mo, it, io; int treg, oreg; } VUse;   /* an instruction and the writes of it that count */
++
++static void set_dst(VStep *t, int treg, uint32_t mt, int oreg, uint32_t mo)
++{
++    t->two = 0;
++    t->d0 = &s_vr[mt ? treg : oreg]; t->m0 = mask4(mt ? mt : mo);
++    if (mt && mo) { t->two = 1; t->d1 = &s_vr[oreg]; t->m1 = mask4(mo); }
++}
++
++static int one_bit(uint32_t m) { return m && !(m & (m - 1)); }
++
++static void vec_compile(int screen)
++{
++    static VUse use[NV2A_VSH_SLOTS];
++    uint32_t live[R_CONST] = {0};
++    int i, k, n;
++
++    s_vec_gen = s_prog_gen; s_vec_start = s_start_slot; s_vec_screen = screen; s_vec_const = 0;
++    s_vec_ok = 0; s_nstep = s_nfix = s_nk = s_ninit = 0; s_vec_inputs = 0;
++    if (s_dec_gen != s_prog_gen || s_dec_start != s_start_slot)
++        decode_program();
++    n = (int)s_dec_n;
++    if (!n || !s_dec[n - 1].end) return;
++    live[R_POS] = live[R_OUT + 3] = 15;
++    live[R_OUT + 9] = screen ? 12 : 15;
++    if (!screen) live[R_OUT + 4] = live[R_OUT + 5] = live[R_OUT + 10] = live[R_OUT + 11] = live[R_OUT + 12] = 15;
++    /* Backwards: which writes are read later. */
++    for (i = n - 1; i >= 0; i--) {
++        const VshIns *d = &s_dec[i];
++        VUse *u = &use[i];
++        uint32_t want;
++        int ireg = d->mac ? 1 : d->tdst;
++        memset(u, 0, sizeof *u);
++        u->d = *d;
++        u->treg = d->tdst;
++        u->oreg = d->oaddr == 0 ? R_POS : R_OUT + (d->oaddr < 13 ? d->oaddr : 0);
++        if (d->mac == 13 || d->mac > 13 || d->rel) return;
++        if (d->mac && d->tdst <= 12) u->mt = d->mac_mask & live[d->tdst];
++        if (d->ilu && ireg <= 12) u->it = d->ilu_mask & live[ireg];
++        if (d->omask && d->out_reg && d->oaddr < 13) {
++            uint32_t w = d->omask & live[u->oreg];
++            /* An output taken from a unit that did nothing is 0: not worth a step of its own. */
++            if (w && !(d->out_ilu ? d->ilu : d->mac)) return;
++            if (d->out_ilu) u->io = w; else u->mo = w;
++        }
++        if (u->mt) live[d->tdst] &= ~u->mt;
++        if (u->it) live[ireg] &= ~u->it;
++        if (u->mo | u->io) live[u->oreg] &= ~(u->mo | u->io);
++        if ((want = u->mt | u->mo) != 0) {
++            uint32_t l = mac_lanes(d->mac, want);
++            for (k = 0; k < 3; k++) {
++                int r = src_reg(d, &d->src[k]);
++                if ((k == 2 ? (d->mac == 3 || d->mac == 4) : (d->need >> k) & 1) && r != R_CONST) live[r] |= src_comps(&d->src[k], l);
++            }
++        }
++        if ((want = u->it | u->io) != 0) {
++            int r = src_reg(d, &d->src[2]);
++            if (r != R_CONST) live[r] |= src_comps(&d->src[2], ilu_lanes(d->ilu, want));
++        }
++    }
++    for (i = 0; i < R_COUNT; i++) if (live[i]) s_vinit[s_ninit++] = (uint8_t)i;
++    for (i = 0; i < NV2A_VSH_INPUTS; i++) if (live[R_IN + i]) s_vec_inputs |= 1u << i;
++
++    for (i = 0; i < n; i++) {
++        VUse *u = &use[i];
++        const VshIns *d = &u->d;
++        uint32_t mw = u->mt | u->mo, iw = u->it | u->io;
++        VStep *t;
++        if (mw) {
++            int m = 0;
++            /* A run of dot products of one source with constants, each writing one component of the same register. */
++            if ((d->mac == 7 || d->mac == 5) && !iw && src_reg(d, &d->src[0]) != R_CONST) {
++                int to_out = u->mo != 0, reg = to_out ? u->oreg : u->treg, areg = src_reg(d, &d->src[0]);
++                uint32_t got = 0;
++                for (m = 0; i + m < n && m < 4; m++) {
++                    const VUse *q = &use[i + m];
++                    uint32_t w = to_out ? q->mo : q->mt;
++                    if (q->d.mac != d->mac || (q->it | q->io) || !one_bit(w) || (got & w)
++                        || src_reg(&q->d, &q->d.src[1]) != R_CONST || src_reg(&q->d, &q->d.src[0]) != areg
++                        || memcmp(&q->d.src[0], &d->src[0], sizeof(VshSrc)) != 0
++                        || (to_out ? q->oreg : q->treg) != reg || reg == areg
++                        || (to_out ? q->mt && (q->treg == areg || q->treg == reg) : q->mo != 0)) break;
++                    got |= w;
++                }
++                if (m >= 2) {
++                    t = &s_step[s_nstep++];
++                    memset(t, 0, sizeof *t);
++                    t->op = d->mac == 7 ? S_DP4M : S_DP3M;
++                    set_src(&t->a, d, &d->src[0]);
++                    t->d0 = &s_vr[reg]; t->m0 = mask4(got);
++                    for (k = 0; k < m; k++) {
++                        const VUse *q = &use[i + k];
++                        uint32_t w = to_out ? q->mo : q->mt;
++                        int lane = w == 8 ? 0 : w == 4 ? 1 : w == 2 ? 2 : 3;
++                        VFix *f = &s_fix[s_nfix++];
++                        f->dst = (float *)&t->col[0] + lane; f->stride = 4; f->n = d->mac == 7 ? 4 : 3;
++                        f->ci = (uint8_t)(q->d.cidx < NV2A_VSH_CONSTANTS ? q->d.cidx : 0); f->neg = q->d.src[1].neg;
++                        memcpy(f->sw, q->d.src[1].sw, 4);
++                    }
++                    for (k = 0; k < m; k++) {               /* the same value kept in a temporary as well */
++                        const VUse *q = &use[i + k];
++                        VshIns mv;
++                        VshSrc s;
++                        int lane;
++                        if (!to_out || !q->mt) continue;
++                        lane = q->mo == 8 ? 0 : q->mo == 4 ? 1 : q->mo == 2 ? 2 : 3;
++                        memset(&mv, 0, sizeof mv); memset(&s, 0, sizeof s);
++                        s.mux = 1; s.reg = 0; memset(s.sw, lane, 4);
++                        t = &s_step[s_nstep++];
++                        memset(t, 0, sizeof *t);
++                        t->op = 1;
++                        set_src(&t->a, &mv, &s);
++                        t->a.p = &s_vr[reg]; t->a.swz = 1;
++                        set_dst(t, q->treg, q->mt, 0, 0);
++                    }
++                    i += m - 1;
++                    continue;
++                }
++            }
++        }
++        if (mw && iw) {
++            /* Both units read before either writes. The MAC goes first unless it writes what the ILU reads. */
++            int r = src_reg(d, &d->src[2]);
++            uint32_t c = src_comps(&d->src[2], ilu_lanes(d->ilu, iw));
++            if ((u->mt && u->treg == r && (u->mt & c)) || (u->mo && u->oreg == r && (u->mo & c))) return;
++            if (u->mo && u->it && u->oreg == (d->mac ? 1 : d->tdst)) return;
++        }
++        if (mw) {
++            t = &s_step[s_nstep++];
++            memset(t, 0, sizeof *t);
++            t->op = d->mac;
++            set_src(&t->a, d, &d->src[0]);
++            if (d->need & 2) set_src(&t->b, d, &d->src[1]);
++            if (d->mac == 3 || d->mac == 4) set_src(&t->c, d, &d->src[2]);
++            set_dst(t, u->treg, u->mt, u->oreg, u->mo);
++        }
++        if (iw) {
++            t = &s_step[s_nstep++];
++            memset(t, 0, sizeof *t);
++            t->op = (uint8_t)(S_ILU + d->ilu);
++            set_src(&t->c, d, &d->src[2]);
++            set_dst(t, d->mac ? 1 : d->tdst, u->it, u->oreg, u->io);
++        }
++    }
++    s_vec_ok = 1;
++}
++
++static inline vf vget(const VSrc *s)
++{
++    vf v = *s->p;
++    if (!s->swz) return v;
++#if defined(__aarch64__)
++    return (vf)((vi)vqtbl1q_u8((uint8x16_t)v, vld1q_u8(s->tbl)) ^ s->sign);
++#else
++    { vf r = { v[s->sw[0]], v[s->sw[1]], v[s->sw[2]], v[s->sw[3]] }; return (vf)((vi)r ^ s->sign); }
++#endif
++}
++static inline vf vsel(vi m, vf a, vf b) { return (vf)(((vi)a & m) | ((vi)b & ~m)); }
++static inline vf vdup(float f) { vf r = { f, f, f, f }; return r; }
++
++static void vsh_run_vec(Nv2aVshOutput *out)
++{
++    static const vf zero = {0, 0, 0, 0}, one = {1, 1, 1, 1};
++    const VStep *t = s_step, *e = s_step + s_nstep;
++    int i;
++
++    for (i = 0; i < s_ninit; i++) {
++        int r = s_vinit[i], o = r - R_OUT;
++        vf z = { 0, 0, 0, o == 3 || o == 4 || o >= 9 ? 1.0f : 0.0f };
++        s_vr[r] = z;
++    }
++    for (; t < e; t++) {
++        vf r, a, b;
++        switch (t->op) {
++        case 1: r = vget(&t->a); break;
++        case 2: r = vget(&t->a) * vget(&t->b); break;
++        case 3: r = vget(&t->a) + vget(&t->c); break;
++        case 4: r = vget(&t->a) * vget(&t->b); r = r + vget(&t->c); break;
++        case 5: a = vget(&t->a) * vget(&t->b); r = vdup(a[0] + a[1] + a[2]); break;
++        case 6: b = vget(&t->b); a = vget(&t->a) * b; r = vdup(a[0] + a[1] + a[2] + b[3]); break;
++        case 7: a = vget(&t->a) * vget(&t->b); r = vdup(a[0] + a[1] + a[2] + a[3]); break;
++        case 8: { vf q; a = vget(&t->a); b = vget(&t->b); q[0] = 1.0f; q[1] = a[1] * b[1]; q[2] = a[2]; q[3] = b[3]; r = q; break; }
++        case 9: a = vget(&t->a); b = vget(&t->b); r = vsel((vi)(a < b), a, b); break;
++        case 10: a = vget(&t->a); b = vget(&t->b); r = vsel((vi)(a >= b), a, b); break;
++        case 11: r = vsel((vi)(vget(&t->a) < vget(&t->b)), one, zero); break;
++        case 12: r = vsel((vi)(vget(&t->a) >= vget(&t->b)), one, zero); break;
++        case S_DP4M: a = vget(&t->a);
++            r = vdup(a[0]) * t->col[0]; r = r + vdup(a[1]) * t->col[1]; r = r + vdup(a[2]) * t->col[2]; r = r + vdup(a[3]) * t->col[3]; break;
++        case S_DP3M: a = vget(&t->a);
++            r = vdup(a[0]) * t->col[0]; r = r + vdup(a[1]) * t->col[1]; r = r + vdup(a[2]) * t->col[2]; break;
++        default: { vec4 c, o; a = vget(&t->c); memcpy(&c, &a, 16); o = run_ilu(t->op - S_ILU, c); memcpy(&r, &o, 16); break; }
++        }
++        *t->d0 = vsel(t->m0, r, *t->d0);
++        if (t->two) *t->d1 = vsel(t->m1, r, *t->d1);
++    }
++    memcpy(out->pos, &s_vr[R_POS], 16);
++    {
++        vf c = s_vr[R_OUT + 3];
++        c = vsel((vi)(c > one), one, vsel((vi)(c >= zero), c, zero));
++        memcpy(out->d0, &c, 16);
++    }
++    memcpy(out->tex[0], &s_vr[R_OUT + 9], 16);
++    if (!s_vec_screen) {
++        vf c = s_vr[R_OUT + 4];
++        c = vsel((vi)(c > one), one, vsel((vi)(c >= zero), c, zero));
++        memcpy(out->d1, &c, 16);
++        memcpy(out->fog, &s_vr[R_OUT + 5], 16);
++        memcpy(out->tex[1], &s_vr[R_OUT + 10], 48);
++    }
++}
++
++static void vec_constants(void)
++{
++    int i, k;
++    for (i = 0; i < s_nfix; i++) {
++        const VFix *f = &s_fix[i];
++        for (k = 0; k < f->n; k++) {
++            float v = s_const[f->ci][f->sw[k]];
++            f->dst[k * f->stride] = f->neg ? -v : v;
++        }
++    }
++    s_vec_const = s_const_gen;
++}
++#else
++static float s_bin[NV2A_VSH_INPUTS][4];
++#endif
++
++float (*nv2a_vsh_batch_inputs(void))[4]
++{
++#ifdef VSH_VEC
++    return (float (*)[4])s_vin;
++#else
++    return s_bin;
++#endif
++}
++
++uint32_t nv2a_vsh_batch_begin(int screen_only)
++{
++    s_batch_vec = 0;
++    s_batch_screen = screen_only;
++#ifdef VSH_VEC
++    if (vsh_mode() != 1 && !s_cxt_write && !vsh_dump_enabled()) {
++        if (s_vec_gen != s_prog_gen || s_vec_start != s_start_slot || s_vec_screen != screen_only)
++            vec_compile(screen_only);
++        if (s_vec_ok) {
++            if (s_vec_const != s_const_gen)
++                vec_constants();
++            s_batch_vec = 1;
++            if (vsh_mode() == 0)
++                return s_vec_inputs;
++        }
++    }
++#endif
++    return 0xFFFFu;
++}
++
++int nv2a_vsh_batch_run(Nv2aVshOutput *out)
++{
++    const float (*in)[4] = (const float (*)[4])nv2a_vsh_batch_inputs();
++#ifdef VSH_VEC
++    if (s_batch_vec) {
++        vsh_run_vec(out);
++        if (vsh_mode() == 2) {
++            static unsigned long long n, bad;
++            Nv2aVshOutput r;
++            int b = vsh_run_ref(in, &r);
++            n++;
++            if (!b || memcmp(out->pos, r.pos, 16) || memcmp(out->d0, r.d0, 16)
++                || memcmp(out->tex[0], r.tex[0], s_batch_screen ? 8 : 16)
++                || (!s_batch_screen && memcmp(out, &r, sizeof r))) {
++                if (++bad <= 8)
++                    fprintf(stderr, "  [VSH] batch MISMATCH #%llu: pos %g %g %g %g | ref %g %g %g %g, d0 %g/%g t %g/%g\n", bad,
++                            out->pos[0], out->pos[1], out->pos[2], out->pos[3], r.pos[0], r.pos[1], r.pos[2], r.pos[3],
++                            out->d0[0], r.d0[0], out->tex[0][0], r.tex[0][0]);
++            }
++            if ((n & 0x3FFFF) == 0)
++                fprintf(stderr, "  [VSH] batch verify: %llu vertices, %llu mismatches\n", n, bad);
++            *out = r;
++            return b;
++        }
++        return 1;
++    }
++#endif
++    return nv2a_vsh_run(in, out);
++}
++
++int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
++{
++    int mode = vsh_mode();
+     if (mode == 0 && !s_cxt_write && !vsh_dump_enabled())
+         return vsh_run_dec(in, out);
+     if (mode == 2 && !s_cxt_write) {
+diff --git a/src/kernel/nv2a_vsh_interp.h b/src/kernel/nv2a_vsh_interp.h
+index 8acb0af..4b44dc5 100644
+--- a/src/kernel/nv2a_vsh_interp.h
++++ b/src/kernel/nv2a_vsh_interp.h
+@@ -50,6 +50,15 @@ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
+  * transform this batch" rather than drawing garbage. */
+ int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
+ 
++/* The same for a whole batch, faster: begin once the program and constants are
++ * set, fill the inputs it says are read (a bit per attribute; the array is the
++ * interpreter's, and what is not written stays from the last vertex), and run
++ * once a vertex. screen_only: only pos, d0 and tex[0][0..1] are wanted, and
++ * the rest of `out` is left alone. */
++uint32_t nv2a_vsh_batch_begin(int screen_only);
++float  (*nv2a_vsh_batch_inputs(void))[4];
++int      nv2a_vsh_batch_run(Nv2aVshOutput *out);
++
+ /* Direct access, for the self-test. */
+ void nv2a_vsh_set_constant(uint32_t index, const float v[4]);
+ const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
+diff --git a/src/kernel/recomp_trace.c b/src/kernel/recomp_trace.c
+index 0b2d723..45d64ee 100644
+--- a/src/kernel/recomp_trace.c
++++ b/src/kernel/recomp_trace.c
+@@ -18,8 +18,10 @@
+ 
+ #include "xbox_memory_layout.h"
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* A run that recurses produces trace lines without limit, and the useful
+  * window is rarely the first few thousand. The budget stops a diagnostic from
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 3018ff3..13895a7 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1038,6 +1038,46 @@ static void *g_mcpx_regs = NULL;
+  * faults, and the emulated APU owns those registers anyway. */
+ static int g_apu_mmio_trapped = 0;
+ 
++/* One APU register, for generated code that names it by a constant address
++ * (DirectSound's voice setters). The same access as a trapped one without the
++ * trap, which costs microseconds: on Android every fault also goes through
++ * the runtime's signal chain, and a title's music thread that sets every
++ * voice's volume and pitch on each pass spent most of its time there. */
++/* The DSP memories above the registers are plain memory, trapped or not. */
++#define APU_REG_TRAPPED(va) (g_apu_mmio_trapped && g_apu_state && (va) - 0xFE800000u < 0x30000u)
++#define APU_REG_WORD(va) (*(volatile uint32_t *)((uintptr_t)(va) + g_memory_offset))
++uint32_t xbox_ApuRead32(uint32_t va)
++{
++    extern uint64_t mcpx_apu_mmio_read(MCPXAPUState *d, uint64_t addr, unsigned int size);
++    uint32_t v;
++    if (!APU_REG_TRAPPED(va))
++        return APU_REG_WORD(va);
++#ifdef _WIN32
++    { extern void xbox_HostCodeEnter(void); xbox_HostCodeEnter(); }
++#endif
++    v = (uint32_t)mcpx_apu_mmio_read(g_apu_state, va - 0xFE800000u, 4);
++#ifdef _WIN32
++    { extern void xbox_HostCodeLeave(int park); xbox_HostCodeLeave(0); }
++#endif
++    return v;
++}
++
++void xbox_ApuWrite32(uint32_t va, uint32_t v)
++{
++    extern void mcpx_apu_mmio_write(MCPXAPUState *d, uint64_t addr, uint64_t val, unsigned int size);
++    if (!APU_REG_TRAPPED(va)) {
++        APU_REG_WORD(va) = v;
++        return;
++    }
++#ifdef _WIN32
++    { extern void xbox_HostCodeEnter(void); xbox_HostCodeEnter(); }
++#endif
++    mcpx_apu_mmio_write(g_apu_state, va - 0xFE800000u, v, 4);
++#ifdef _WIN32
++    { extern void xbox_HostCodeLeave(int park); xbox_HostCodeLeave(0); }
++#endif
++}
++
+ /*
+  * GPU completion fences the title waits on in guest memory rather than in the
+  * aperture. See xbox_Nv2aMirrorFence in the header for why this is the same
+@@ -1515,6 +1555,12 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset)
+ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+ {
+     volatile uint32_t *regs = (volatile uint32_t *)param;
++    {   /* RECOMP_GPU_CPUS=<hex mask>: the cores this thread may use. It is the busiest one, and the scheduler of a
++         * phone with big and little cores leaves it on a little one: its load comes in bursts between waits. */
++        const char *e = getenv("RECOMP_GPU_CPUS");
++        DWORD_PTR m = e ? (DWORD_PTR)strtoull(e, NULL, 16) : 0;
++        if (m) SetThreadAffinityMask(GetCurrentThread(), m);
++    }
+     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
+          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
+@@ -1821,7 +1867,9 @@ uint32_t g_xbox_code_hi = 0;
+ /* Global registers for recompiled code (via recomp_types.h) */
+ /* Each guest thread's TIB. The first thread uses the one the loader built;
+  * a spawned thread gets its own from xbox_AllocThreadTib(). */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
++#endif
+ 
+ /* The shape of the TLS block the loader built, so a new thread can be
+  * given one just like it: where the initialised image data starts, how
+@@ -1829,8 +1877,10 @@ RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+  * at is. Zero total means the image had no TLS directory. */
+ static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
+ RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
++#endif
+ 
+ #ifdef RECOMP_ABI_CHECK
+ /* Report a lifted function that returned without restoring ebx/esi/edi.
+@@ -1892,9 +1942,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
+ #endif
+ 
+ /* SEH frame pointer bridge (see recomp_types.h for explanation) */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS uint32_t g_seh_ebp = 0;
+ RECOMP_TLS double g_fp_stack[8];
+ RECOMP_TLS int g_fp_top = 0;
++#endif
+ 
+ /* Set once at startup. The generated code reads it at the ret of every
+  * --force-return function, so it has to be cheap and it has to default to
+@@ -1903,14 +1955,18 @@ RECOMP_TLS int g_fp_top = 0;
+ int g_force_return = 0;
+ /* x87 control and status. The reset default masks every exception and
+  * rounds to nearest, which is what the CRT expects before _control87. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
+ RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
+ RECOMP_TLS int g_fp_cmp = 0;
+ RECOMP_TLS uint16_t g_fp_cc = 0x4000;
++#endif
+ 
+ /* Defined below, with the other guest registers. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_ebp;
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* ---- non-local jumps ---------------------------------------------------
+  *
+@@ -2614,13 +2670,17 @@ void xbox_WatchdogStart(void)
+ }
+ 
+ /* SSE. 128 bits of architectural state, per-thread like the rest. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
+ RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
++#endif
+ /* Last frame established by `mov ebp, esp`. Read by frameless functions
+  * that address their caller's frame through ebp. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS uint32_t g_ebp = 0;
++#endif
+ 
+ /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
+  * ABI's resting state and what almost every one of them does -- so this is
+@@ -2630,10 +2690,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
+  * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
+  * in different lifted bodies of the same guest routine. */
+ volatile int g_recomp_unaligned_lock = 0;   /* ARM: misaligned guest read-modify-writes (recomp_types.h) */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS int g_df = 0;
++#endif
+ /* EFLAGS: the image pushfd and popfd use (see recomp_types.h). Bit 1 is
+  * always set and IF is on, as in any guest thread the kernel schedules. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ RECOMP_TLS uint32_t g_eflags = 0x00000202u;
++#endif
+ 
+ /* ICALL trace ring buffer */
+ volatile uint32_t g_icall_trace[16] = {0};
+@@ -4594,7 +4658,9 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment)
+     r = heap_alloc_locked(size, alignment);
+     ReleaseSRWLockExclusive(&g_heap_lock);
+     {   /* RECOMP_HEAPLOG=1: every allocation, with the guest code asking for it (two hosts' logs compared) */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+         extern RECOMP_TLS uint32_t g_esp;
++#endif
+         static int on = -1;
+         if (on < 0) on = getenv("RECOMP_HEAPLOG") != NULL;
+         if (on) {
+diff --git a/src/kernel/xbox_memory_layout.h b/src/kernel/xbox_memory_layout.h
+index 67a8792..a0e519b 100644
+--- a/src/kernel/xbox_memory_layout.h
++++ b/src/kernel/xbox_memory_layout.h
+@@ -435,7 +435,9 @@ extern uint32_t g_xbox_stack_size;
+  * thread gets its own from xbox_AllocThreadTib() and points g_fs_base at
+  * it. */
+ #define XBOX_TIB_MAIN       0x00004000
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ #define XBOX_FS_BASE        g_fs_base
+ 
+ #define XBOX_STACK_BASE     g_xbox_stack_base
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index e3f1dfd..da7ff0b 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -53,9 +53,11 @@ extern uint32_t xbox_GetConnectedInterrupt(uint32_t vector);
+ #else
+ #  define OHCI_TLS __thread
+ #endif
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern OHCI_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern OHCI_TLS uint32_t g_ebx, g_esi, g_edi;
+ extern OHCI_TLS uint32_t g_fs_base;
++#endif
+ extern uint32_t xbox_AllocThreadTib(void);
+ 
+ /* The vector XPP takes for USB0. HalGetInterruptVector(1) returns 1 here, and
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index b6d881b..2a3109b 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -165,13 +165,17 @@ extern uint32_t g_xbox_code_hi;
+ #  define RECOMP_TLS _Thread_local
+ #endif
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
+ extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
++#endif
+ 
+ /* x87 stack. Per-thread for the same reason the integer registers are:
+  * arguments are passed in st(0)/st(1) across call boundaries. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS double g_fp_stack[8];
+ extern RECOMP_TLS int g_fp_top;
++#endif
+ 
+ /**
+  * SEH frame pointer bridge.
+@@ -189,10 +193,14 @@ extern RECOMP_TLS int g_fp_top;
+  * Per-thread, because a TIB is. fs:[0] is the SEH chain head and fs:[4]
+  * reaches the CRT's per-thread data, so a single shared base makes every
+  * guest thread the same thread as far as the CRT is concerned. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_fs_base;
++#endif
+ #define XBOX_FS_BASE g_fs_base
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_seh_ebp;
++#endif
+ 
+ /* ---- non-local jumps (setjmp / longjmp) --------------------------------
+  *
+@@ -302,7 +310,9 @@ RECOMP_RMW_DEF(xor, 32, uint32_t, __sync_fetch_and_xor, ^)
+ #include <setjmp.h>
+ jmp_buf *recomp_setjmp_slot(uint32_t buf_va);
+ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value);
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_ebp;
++#endif
+ 
+ /* EFLAGS.DF, and the signed step the string instructions take because of it.
+  *
+@@ -316,8 +326,10 @@ extern RECOMP_TLS uint32_t g_ebp;
+  * be found by name, and the dashboard rebooted rather than showing a UI.
+  * memmove's overlapping case is the same instruction and the same bug.
+  */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS int g_df;
+ extern RECOMP_TLS uint32_t g_eflags; /* EFLAGS image: pushfd, popfd */
++#endif
+ #define RECOMP_DF_STEP(n) (g_df ? -(int32_t)(n) : (int32_t)(n))
+ 
+ /* EFLAGS as pushfd and popfd see it.
+@@ -352,16 +364,20 @@ void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
+    above is: one guest routine can lift to several C functions, so a compare
+    and the FNSTSW that reads it can land in different bodies, and the control
+    word has to survive a call. (g_fp_stack/g_fp_top are declared above.) */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint16_t g_fp_control_word;
+ extern RECOMP_TLS int g_fp_cmp;
+ extern RECOMP_TLS uint16_t g_fp_cc;
++#endif
+ /* SSE control and status (MXCSR), reset value 0x1F80: every exception
+  * masked, rounding to nearest. Like the x87 control word it is guest state
+  * that STMXCSR stores and LDMXCSR loads; the host's MXCSR is never changed.
+  * The rounding-control bits (13-14) steer CVTSS2SI/CVTSD2SI. The exception
+  * flags (bits 0-5) are not modelled and read as clear, as the x87 status
+  * word's exception byte is not. */
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS uint32_t g_mxcsr;
++#endif
+ /* x87 precision control (control word bits 8-9). The stack is double-backed,
+  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
+  * Xbox runs with -- rounds every arithmetic result to float. A title that
+@@ -717,8 +733,10 @@ typedef union RecompXmm {
+ } RecompXmm;
+ #endif
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
+ extern RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
++#endif
+ 
+ /* -- construction -- */
+ 
+@@ -1465,8 +1483,10 @@ typedef union RecompMmx {
+ } RecompMmx;
+ #endif
+ 
++#ifndef RECOMP_REGS_SLOT   /* a project may keep the registers elsewhere */
+ extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
+ extern RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
++#endif
+ 
+ static inline RecompMmx MMX_ZERO(void) { RecompMmx r; r.q = 0; return r; }
+ 
+diff --git a/tests/nv2a_vsh/nv2a_vsh_test.c b/tests/nv2a_vsh/nv2a_vsh_test.c
+index 0c66ae2..285b6ae 100644
+--- a/tests/nv2a_vsh/nv2a_vsh_test.c
++++ b/tests/nv2a_vsh/nv2a_vsh_test.c
+@@ -10,6 +10,7 @@
+ #include "nv2a_vsh_interp.h"
+ #include <math.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ enum { T = 1, V = 2, C = 3 };             /* source mux */
+ #define XYZW 0x1B                         /* swizzle x,y,z,w */
+@@ -23,6 +24,82 @@ static void src(uint32_t w[4], int which, int mux, int reg, int swz)
+     else { w[2] |= (swz << 2) | (reg >> 2); w[3] |= (mux << 28) | ((reg & 3) << 30); }
+ }
+ 
++/* Random programs, one vertex and the batch path: the same bits (any NaN equals any NaN). Weighted towards what D3D
++ * writes: runs of DP4 / DP3 of one source with constants, outputs and temporaries reused. */
++static uint32_t s_rng = 12345;
++static uint32_t rnd(uint32_t n) { s_rng = s_rng * 1664525u + 1013904223u; return (s_rng >> 8) % n; }
++static float rndf(void) { static const float k[] = {0, 1, -1, 0.5f, -0.0f, 1e-30f, 1e30f, 2}; return rnd(4) ? ((float)rnd(20001) - 10000.0f) / 777.0f : k[rnd(8)]; }
++static int differ(const float *a, const float *b, int n)
++{
++    int i;
++    for (i = 0; i < n; i++) if (memcmp(&a[i], &b[i], 4) && !(a[i] != a[i] && b[i] != b[i])) return 1;
++    return 0;
++}
++static void rnd_src(uint32_t w[4], int which)
++{
++    int mux = 1 + (int)rnd(3), i;
++    uint32_t swz = 0;
++    if (rnd(2)) swz = XYZW; else for (i = 0; i < 4; i++) swz = swz << 2 | rnd(4);
++    src(w, which, mux, (int)(rnd(3) ? rnd(4) : 12), (int)swz);
++    if (rnd(4) == 0) { if (which == 0) w[1] |= 1u << 8; else if (which == 1) w[2] |= 1u << 25; else w[2] |= 1u << 10; }
++}
++static int random_programs(void)
++{
++    static const uint8_t outs[] = {0, 0, 0, 3, 3, 4, 5, 9, 9, 10, 11, 12, 7};
++    int p, v, i, k;
++    for (p = 0; p < 60000; p++) {
++        int n = 1 + (int)rnd(18);
++        float (*bi)[4], in[NV2A_VSH_INPUTS][4];
++        for (i = 0; i < n; i++) {
++            uint32_t w[4] = {0};
++            uint32_t mac = rnd(13), ilu = rnd(3) ? 0 : rnd(5);
++            w[1] = ilu << 25 | mac << 21 | rnd(8) << 13 | rnd(4) << 9;
++            for (k = 0; k < 3; k++) rnd_src(w, k);
++            w[3] |= (rnd(4) ? rnd(4) : 12) << 20;
++            if (rnd(2)) w[3] |= rnd(16) << 24;
++            if (rnd(2)) w[3] |= rnd(16) << 16;
++            if (rnd(2)) w[3] |= rnd(16) << 12 | 1u << 11 | (uint32_t)outs[rnd(sizeof outs)] << 3 | rnd(2) << 2;
++            if (rnd(4) == 0) {                      /* a matrix */
++                uint32_t x[4], m = 2 + rnd(3), first = rnd(2), o = outs[rnd(sizeof outs)], t = rnd(3), op = rnd(3) ? 7 : 5, in0 = rnd(4);
++                memset(x, 0, sizeof x);
++                rnd_src(x, 0);
++                for (k = 0; k < (int)m && i < n; k++, i++) {
++                    memcpy(w, x, sizeof w);
++                    w[1] |= op << 21 | (16 + (uint32_t)k) << 13 | in0 << 9;
++                    src(w, 1, C, 0, rnd(4) ? XYZW : (int)rnd(256));
++                    if (first || rnd(4) == 0) w[3] |= (8u >> k) << 24 | t << 20;
++                    if (!first) w[3] |= (8u >> k) << 12 | 1u << 11 | o << 3;
++                    if (i == n - 1) w[3] |= 1;
++                    nv2a_vsh_set_instruction((uint32_t)i, w);
++                }
++                i--;
++                continue;
++            }
++            if (i == n - 1) w[3] |= 1;
++            nv2a_vsh_set_instruction((uint32_t)i, w);
++        }
++        for (v = 0; v < 4; v++) {
++            int screen = v & 1;
++            Nv2aVshOutput a, b;
++            uint32_t mask;
++            for (i = 0; i < 20; i++) { float c[4]; for (k = 0; k < 4; k++) c[k] = rndf(); nv2a_vsh_set_constant((uint32_t)i, c); }
++            for (i = 0; i < NV2A_VSH_INPUTS; i++) for (k = 0; k < 4; k++) in[i][k] = rndf();
++            mask = nv2a_vsh_batch_begin(screen);
++            bi = nv2a_vsh_batch_inputs();
++            for (i = 0; i < NV2A_VSH_INPUTS; i++) for (k = 0; k < 4; k++) bi[i][k] = mask & (1u << i) ? in[i][k] : 1234.5f;
++            memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
++            if (!nv2a_vsh_run((const float (*)[4])in, &a) || !nv2a_vsh_batch_run(&b)
++                || differ(a.pos, b.pos, 4) || differ(a.d0, b.d0, 4) || differ(a.tex[0], b.tex[0], screen ? 2 : 4)
++                || (!screen && differ((const float *)&a, (const float *)&b, (int)(sizeof a / 4)))) {
++                printf("FAIL: random program %d (%d instructions, screen %d): pos %g %g %g %g, batch %g %g %g %g\n", p, n, screen,
++                       a.pos[0], a.pos[1], a.pos[2], a.pos[3], b.pos[0], b.pos[1], b.pos[2], b.pos[3]);
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
+ int main(void)
+ {
+     uint32_t i0[4] = {0}, i1[4] = {0}, i2[4] = {0};
+@@ -93,5 +170,7 @@ int main(void)
+         }
+     }
+     puts("ok");
++    if (random_programs())
++        return 1;
+     return 0;
+ }

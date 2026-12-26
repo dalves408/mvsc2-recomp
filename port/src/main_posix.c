@@ -16,7 +16,9 @@
 #include "mvc2_diag.h"
 #include "render_gpu.h"
 
+#ifndef RECOMP_REGS_SLOT   /* Android: port/include/recomp_regs.h */
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+#endif
 extern ptrdiff_t g_xbox_mem_offset;
 extern volatile uint32_t g_icall_trace[16], g_icall_trace_idx;
 typedef struct MCPXAPUState MCPXAPUState;
@@ -175,22 +177,33 @@ static int load_xbe(const char *dir, void **data, size_t *size)
 
 /* The game's own threads share one core, as on the console: the fastest there is (a phone's first core is a slow one),
  * and of equal ones the last, as the first takes most interrupts. */
+static long cpu_number(int cpu, const char *file)
+{
+    char p[96];
+    long v = 0;
+    FILE *f;
+    snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/%s", cpu, file);
+    if ((f = fopen(p, "r")) != NULL) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    return v;
+}
+
 static void pick_core(void)
 {
     cpu_set_t set;
-    long best = -1;
-    int i, core = -1;
-    char p[96];
-    if (getenv("RECOMP_GUEST_CPUS") || sched_getaffinity(0, sizeof set, &set)) return;
-    for (i = 0; i < 64; i++) {
-        FILE *f;
-        long v = 0;
-        if (!CPU_ISSET(i, &set)) continue;
-        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
-        if ((f = fopen(p, "r")) != NULL) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
-        if (v >= best) { best = v; core = i; }
-    }
-    if (core >= 0) { snprintf(p, sizeof p, "%d", core); setenv("RECOMP_GUEST_CPUS", p, 1); }
+    long cap[64] = {0}, best = -1;
+    unsigned long long fast = 0, slow = 0;
+    int i, core = -1, have = 1;
+    char p[32];
+    if (sched_getaffinity(0, sizeof set, &set)) return;
+    /* What the kernel says a core can do (1024: the fastest); a phone's little cores have nearly the clock of its big ones. */
+    for (i = 0; i < 64; i++) if (CPU_ISSET(i, &set) && !(cap[i] = cpu_number(i, "cpu_capacity"))) have = 0;
+    if (!have) for (i = 0; i < 64; i++) cap[i] = CPU_ISSET(i, &set) ? cpu_number(i, "cpufreq/cpuinfo_max_freq") : 0;
+    for (i = 0; i < 64; i++) if (CPU_ISSET(i, &set) && cap[i] >= best) { best = cap[i]; core = i; }
+    if (core < 0) return;
+    if (!getenv("RECOMP_GUEST_CPUS")) { snprintf(p, sizeof p, "%d", core); setenv("RECOMP_GUEST_CPUS", p, 1); }
+    /* The graphics commands: the other fast cores, where there are slow ones to keep them off. */
+    for (i = 0; i < 64; i++) if (CPU_ISSET(i, &set) && i != core) { if (cap[i] * 10 >= best * 6) fast |= 1ull << i; else slow |= 1ull << i; }
+    if (fast && slow && !getenv("RECOMP_GPU_CPUS")) { snprintf(p, sizeof p, "%llx", fast); setenv("RECOMP_GPU_CPUS", p, 1); }
 }
 
 static char s_game[1024];
