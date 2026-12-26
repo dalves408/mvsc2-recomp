@@ -889,7 +889,7 @@ pass_open:
         AcquireSRWLockExclusive(&s_ilock);
         x = s_iready; s_iready = s_iback; s_iback = x; s_inew = 1;
         ReleaseSRWLockExclusive(&s_ilock);
-        port_window_wake();
+        port_window_frame();
     }
     for (j = 0; j < s_ngrave; j++) SDL_ReleaseGPUTexture(g_port_gpu, s_grave[j]);
     s_ngrave = 0; s_ncmd = s_nv = s_nub = s_nup = 0;

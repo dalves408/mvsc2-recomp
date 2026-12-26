@@ -46,5 +46,7 @@
         <!-- a room's game: a process of its own, in turns, as the last one may still be ending when the next starts -->
         <service android:name=".GameService" android:exported="false" android:process=":game1" />
         <service android:name=".GameService2" android:exported="false" android:process=":game2" />
+        <provider android:name=".GameStart" android:authorities="org.mvc2.recomp.start1" android:exported="false" android:process=":game1" />
+        <provider android:name=".GameStart$Two" android:authorities="org.mvc2.recomp.start2" android:exported="false" android:process=":game2" />
     </application>
 </manifest>

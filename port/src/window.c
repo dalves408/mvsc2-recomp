@@ -273,7 +273,8 @@ static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W,
     }
     SDL_EndGPURenderPass(rp);
 }
-static void present(void)
+static pthread_mutex_t s_pm = PTHREAD_MUTEX_INITIALIZER;       /* one thread shows a picture at a time */
+static void present_locked(void)
 {
     SDL_GPUCommandBuffer *cb;
     SDL_GPUTexture *sc = NULL;
@@ -290,6 +291,39 @@ static void present(void)
     draw_items(cb, sc, W, H);
     SDL_SubmitGPUCommandBuffer(cb);
     s_shown++;
+}
+
+static void present(void) { pthread_mutex_lock(&s_pm); present_locked(); pthread_mutex_unlock(&s_pm); }
+
+/* A new frame of the game, on the graphics thread. On Android that thread shows it itself: a phone's frame rate manager
+ * (MediaTek's FPSGO) sets the cores' speed by the work of the thread that shows the pictures, and the window's does next
+ * to none, so a fight ran at half the clock. The window's thread still shows what changes while no frames come. */
+static int s_here = -1;
+static _Atomic Uint64 s_here_at;
+static _Atomic int s_bg;
+static int here_lately(void) { return s_here > 0 && s_here_at && SDL_GetTicks() - s_here_at < 100; }
+void port_window_frame(void)
+{
+#ifdef __ANDROID__
+    if (s_here < 0) { const char *e = getenv("MVC2_PRESENT_HERE"); s_here = !s_sh && !(e && *e == '0'); }
+    if (s_here && s_loop) {
+        pthread_mutex_lock(&s_pm);
+        if (!s_bg) { s_here_at = SDL_GetTicks(); present_locked(); }
+        pthread_mutex_unlock(&s_pm);
+        return;
+    }
+#endif
+    port_window_wake();
+}
+
+/* Android is about to take the window's surface (GameActivity.onPause): the graphics thread's last picture is out first,
+ * and it shows none until the window is back. On a surface that is gone it waited for ever. */
+void port_window_pausing(void)
+{
+    int i;
+    s_bg = 1;
+    for (i = 0; i < 100 && pthread_mutex_trylock(&s_pm); i++) SDL_Delay(5);
+    if (i < 100) pthread_mutex_unlock(&s_pm);
 }
 
 /* A picture on the card into memory (waits for the card). */
@@ -496,7 +530,6 @@ static void on_event(const SDL_Event *e)                     /* a window's own e
 }
 
 /* ---- in the background (Android): SDL stops the window's thread and the sound; an offline game waits too ---- */
-static _Atomic int s_bg;
 int port_window_background(void) { return s_bg; }
 void port_background_wait(void)
 {
@@ -651,7 +684,7 @@ int port_window_main(int (*guest)(void))
         if (s_full_req >= 0) { SDL_SetWindowFullscreen(s_win, s_full_req != 0); s_full_req = -1; }
         if (s_req_w > 0) { float d = SDL_GetWindowPixelDensity(s_win); SDL_SetWindowSize(s_win, (int)(s_req_w / d), (int)(s_req_h / d)); SDL_SetWindowPosition(s_win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED); s_req_w = 0; }
         if (s_title_new) { AcquireSRWLockExclusive(&s_wl); SDL_SetWindowTitle(s_win, s_req_title); s_title_new = 0; ReleaseSRWLockExclusive(&s_wl); }
-        if (s_vsync_new) { s_vsync_new = 0; apply_present(1); }
+        if (s_vsync_new) { s_vsync_new = 0; pthread_mutex_lock(&s_pm); apply_present(1); pthread_mutex_unlock(&s_pm); }
         if (s_flash) { s_flash = 0; if (!(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS)) SDL_FlashWindow(s_win, SDL_FLASH_UNTIL_FOCUSED); }
 #ifdef __ANDROID__
         if (s_text_on == 2) {                                 /* plain letters: no suggestions, which change what was typed */
@@ -669,8 +702,8 @@ int port_window_main(int (*guest)(void))
         port_ui_size(w, h, !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED));
         if (xbox_fb_tick_hook) xbox_fb_tick_hook();
         if (port_ui_tick()) redraw = 1;
-        if (redraw) { redraw = 0; present(); }
-        shot(); script_keys();
+        if (redraw && !here_lately()) { redraw = 0; present(); }
+        pthread_mutex_lock(&s_pm); shot(); pthread_mutex_unlock(&s_pm); script_keys();
         if (SDL_GetTicks() - t0 >= 1000) {
             Uint64 t = SDL_GetTicks();
             unsigned f = s_flips;

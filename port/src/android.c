@@ -87,6 +87,13 @@ JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_setup(JNIEnv *e, jclass c, js
     begin(e, base, env);
 }
 
+JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_pausing(JNIEnv *e, jclass c)
+{
+    extern void port_window_pausing(void);
+    (void)e; (void)c;
+    port_window_pausing();
+}
+
 JNIEXPORT int SDL_main(int argc, char **argv) { return mvc2_port_main(argc, argv); }
 
 /* fds: the room's pipe to read, the one to write, the shared memory, the status. */

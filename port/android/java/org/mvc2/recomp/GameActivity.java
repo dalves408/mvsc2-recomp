@@ -55,6 +55,13 @@ public class GameActivity extends SDLActivity {
         online(true);
     }
 
+    /* Before SDL hears of it, and before the surface goes. */
+    @Override
+    protected void onPause() {
+        if (!mBrokenLibraries) Native.pausing();
+        super.onPause();
+    }
+
     /* What comes with the game and belongs in the player's folder: put there at the first start of each version. */
     private void ship(String name) {
         File dir = new File(base(this), name), mark = new File(dir, ".shipped");
@@ -151,8 +158,12 @@ public class GameActivity extends SDLActivity {
                 try { a.unbindService(this); } catch (RuntimeException e) { }
             }
         };
-        Class<?> k = (a.mTurn++ & 1) == 0 ? GameService.class : GameService2.class;
-        return a.bindService(new Intent(a, k), c, BIND_AUTO_CREATE | BIND_IMPORTANT | BIND_ABOVE_CLIENT);
+        boolean two = (a.mTurn++ & 1) != 0;
+        Intent k = new Intent(a, two ? GameService2.class : GameService.class);
+        int how = BIND_AUTO_CREATE | BIND_IMPORTANT | BIND_ABOVE_CLIENT;
+        if (a.bindService(k, c, how)) return true;
+        try { a.unbindService(c); } catch (RuntimeException e) { }
+        return GameStart.start(a, two) && a.bindService(k, c, how);
     }
 
     static void immersive() {

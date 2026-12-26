@@ -10,6 +10,8 @@ final class Native {
     static native void setup(String base, String[] env);
     /* a room's game, in GameService's process; does not return */
     static native void runGame(String base, String[] args, String[] env, int[] fds);
+    /* the window is about to lose its surface: no picture is on its way to it when this returns */
+    static native void pausing();
     static native boolean httpGot(long user, byte[] p, int n, int status);
 
     /* The texture pack's download: 0 done, 1 broken off. */
