@@ -96,6 +96,12 @@ JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_pausing(JNIEnv *e, jclass c)
     port_window_pausing();
 }
 
+JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_keyboard(JNIEnv *e, jclass c, jint px)
+{
+    extern void port_window_keyboard(int px);
+    (void)e; (void)c;
+    port_window_keyboard((int)px);
+}
 JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_layer(JNIEnv *e, jclass c, jint n)
 {
     extern void port_window_layer(uint32_t n);
@@ -183,6 +189,16 @@ int port_android_again(char *const *argv, int argc)
     }
     free(ev);
     return ok;
+}
+
+/* The chat box was opened: the keyboard learns which kind of text it takes. */
+void port_android_typing(void)
+{
+    int mine;
+    JNIEnv *e = env_get(&mine);
+    if (!e) return;
+    (*e)->CallStaticVoidMethod(e, s_act, (*e)->GetStaticMethodID(e, s_act, "typing", "()V"));
+    env_done(e, mine);
 }
 
 /* The keyboard brings the system's bars along: away with them again. */

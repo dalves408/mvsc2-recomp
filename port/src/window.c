@@ -140,10 +140,18 @@ void port_window_request(int w, int h, const char *title)    /* any thread: a si
     if (w > 0 && h > 0) { s_req_w = w; s_req_h = h; }
     port_window_wake();
 }
-static _Atomic int s_flash, s_text_on, s_text_y;            /* s_text_y: the foot of the line being typed */
-static int s_lift;
+static _Atomic int s_flash, s_text_on;
+/* ---- the phone's keyboard: what is above it is the window (port_ui_size), so the room lays itself out there ---- */
+static _Atomic int s_kb_px;                                 /* its height; -1: this Android does not tell */
+static int s_typing, s_kb;                                  /* a line is being typed; the height in use */
+static int s_full_w, s_full_h;
+static _Atomic int s_pic_w, s_pic_h;                         /* the pictures the window takes now */
+void port_window_keyboard(int px) { s_kb_px = px; port_window_wake(); }
+int port_window_typing(void) { return s_kb > 0; }
+int port_window_tall(void) { return s_full_h > s_full_w; }
+int port_window_strip(void) { return s_kb > 0 || !port_touch_controls() ? 0 : port_touch_strip(s_full_w, s_full_h); }
 void port_window_flash(void) { s_flash = 1; port_window_wake(); }
-void port_window_text_input(int on, int x, int y, int w, int h) { (void)x; (void)w; s_text_y = on ? y + h : 0; s_text_on = on ? 2 : 1; port_window_wake(); }
+void port_window_text_input(int on, int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; s_text_on = on ? 2 : 1; port_window_wake(); }
 
 /* ---- pictures from memory: each kept on the card until it changes ---- */
 typedef struct { uint32_t id, version, w, h, used; SDL_GPUTexture *t; } Tex;
@@ -179,7 +187,7 @@ static SDL_GPUTexture *tex_of(SDL_GPUCopyPass *cp, uint32_t id, uint32_t version
 }
 
 /* ---- one screen: the list of what is drawn, bottom first ---- */
-typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth, hole; SDL_Rect clip; } Item;
+typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth, hole; float alpha; SDL_Rect clip; } Item;
 static Item s_it[48];
 static int s_nit;
 static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, float dw, float dh, int opaque, int smooth, const SDL_Rect *clip)
@@ -187,7 +195,7 @@ static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, fl
     Item *i;
     if (!t || s_nit >= 48 || clip->w <= 0 || clip->h <= 0) return;
     i = &s_it[s_nit++];
-    i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->hole = 0; i->clip = *clip;
+    i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->hole = 0; i->alpha = 1.0f; i->clip = *clip;
 }
 static void item_border(SDL_GPUTexture *t, uint32_t w, uint32_t h, const SDL_Rect *a)      /* covers the area, centred */
 {
@@ -258,17 +266,17 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
     }
     port_ui_unlock();
     if (s_sh) return;
-#ifdef __ANDROID__      /* typing: the picture moves up, so the line stays over the phone's keyboard */
-    s_lift = SDL_TextInputActive(s_win) && s_text_y > (int)H * 40 / 100 ? s_text_y - (int)H * 40 / 100 : 0;
-    for (i = 0; s_lift && i < s_nit; i++) { s_it[i].d.y -= (float)s_lift; s_it[i].clip.y -= s_lift; }
-    if (g) { g->x = gx; g->y = gy - s_lift; }
-    if (s_lift) return;
+#ifdef __ANDROID__
+    if (g) { g->x = gx; g->y = gy; }
+    if (s_kb > 0) return;                                    /* typing: no controls */
 #endif
     {   /* the touch controls, over the game's part */
         SDL_Rect r = a; TouchPic p[TOUCH_PICS];
         if (port_ui_root()) { static SDL_Rect had; if (g) { had.x = gx; had.y = gy; had.w = gw; had.h = gh; } if (had.w > 0) r = had; }
-        n = port_touch_pics(p, r.x, r.y, r.w, r.h);
-        for (i = 0; i < n; i++) item(tex_of(cp, 0xE0000000u + (uint32_t)p[i].id, p[i].version, (uint32_t)p[i].w, (uint32_t)p[i].h, p[i].px), (uint32_t)p[i].w, (uint32_t)p[i].h, (float)p[i].x, (float)p[i].y, (float)p[i].w, (float)p[i].h, 0, 1, &all);
+        i = port_touch_controls() ? port_touch_strip((int)W, (int)H) : 0;
+        if (i) { r.x = 0; r.y = (int)H - i; r.w = (int)W; r.h = i; }     /* held upright: under everything */
+        n = port_touch_pics(p, r.x, r.y, r.w, r.h, i != 0);
+        for (i = 0; i < n; i++) { int k = s_nit; item(tex_of(cp, 0xE0000000u + (uint32_t)p[i].id, p[i].version, (uint32_t)p[i].w, (uint32_t)p[i].h, p[i].px), (uint32_t)p[i].w, (uint32_t)p[i].h, (float)p[i].x, (float)p[i].y, (float)p[i].w, (float)p[i].h, 0, 1, &all); if (s_nit > k) s_it[k].alpha = p[i].a; }
     }
 }
 static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W, uint32_t H)
@@ -285,7 +293,7 @@ static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W,
         if (c.y < 0) { c.h += c.y; c.y = 0; }
         if (c.w <= 0 || c.h <= 0) continue;
         SDL_SetGPUScissor(rp, &c);
-        quad(cb, rp, s_it[i].t, s_it[i].w, s_it[i].h, s_it[i].d, W, H, s_it[i].hole ? 0.0f : 1.0f, s_it[i].opaque, s_it[i].smooth);
+        quad(cb, rp, s_it[i].t, s_it[i].w, s_it[i].h, s_it[i].d, W, H, s_it[i].hole ? 0.0f : s_it[i].alpha, s_it[i].opaque, s_it[i].smooth);
     }
     SDL_EndGPURenderPass(rp);
 }
@@ -301,6 +309,7 @@ static void present_locked(void)
 #endif
     if (!(cb = SDL_AcquireGPUCommandBuffer(g_port_gpu))) return;
     if (!SDL_WaitAndAcquireGPUSwapchainTexture(cb, s_win, &sc, &W, &H) || !sc) { SDL_SubmitGPUCommandBuffer(cb); return; }   /* minimised */
+    s_pic_w = (int)W; s_pic_h = (int)H;
     cp = SDL_BeginGPUCopyPass(cb);
     compose(cp, W, H);
     SDL_EndGPUCopyPass(cp);
@@ -649,9 +658,10 @@ static void on_finger(const SDL_Event *e)
     static SDL_FingerID mouse; static int held;
     int W, H, x, y, r, t = e->type == SDL_EVENT_FINGER_DOWN ? 1 : e->type == SDL_EVENT_FINGER_MOTION ? 0 : -1;
     SDL_GetWindowSizeInPixels(s_win, &W, &H);
-    x = (int)(e->tfinger.x * (float)W); y = (int)(e->tfinger.y * (float)H) + s_lift;
-    r = s_lift && t > 0 ? 0 : port_touch_finger(e->tfinger.fingerID, x, y, t);
+    x = (int)(e->tfinger.x * (float)W); y = (int)(e->tfinger.y * (float)H);
+    r = s_kb > 0 && t > 0 ? 0 : port_touch_finger(e->tfinger.fingerID, x, y, t);
     if (r == 2) press_key(VK_F1);
+    if (r == 3) press_key(VK_F2);
     if (r) return;
     if (t > 0 && !held) { held = 1; mouse = e->tfinger.fingerID; port_ui_mouse(x, y, 0, 0, 0); port_ui_mouse(x, y, 1, 1, 0); }
     else if (held && mouse == e->tfinger.fingerID) { if (t < 0) { held = 0; port_ui_mouse(x, y, 1, 0, 0); } else port_ui_mouse(x, y, 0, 0, 0); }
@@ -712,7 +722,7 @@ static int child_main(int (*guest)(void))
 #ifdef __ANDROID__
         layer_tick();
 #endif
-        { extern int mvc2_overlay_active(void); uint32_t m = mvc2_overlay_active() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } }
+        { extern int mvc2_overlay_active(void); uint32_t m = mvc2_overlay_active() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } m = (uint32_t)port_touch_setting() + 1; if (s_sh->controls != m) { s_sh->controls = m; layers = 1; } }
         share_out(layers);
         if (SDL_GetTicks() - t0 >= 1000) {
             Uint64 t = SDL_GetTicks(); unsigned f = s_flips; char note[120] = "";
@@ -765,6 +775,7 @@ int port_window_main(int (*guest)(void))
     SDL_SetGPUAllowedFramesInFlight(g_port_gpu, 2);
     SDL_DisableScreenSaver();
     SDL_GetWindowSizeInPixels(s_win, &w, &h);
+    s_full_w = w; s_full_h = h;
     port_ui_size(w, h, 1);
     port_gpu_install();
     s_ev_wake = SDL_RegisterEvents(2); s_ev_done = s_ev_wake + 1;
@@ -803,15 +814,42 @@ int port_window_main(int (*guest)(void))
         if (s_text_on == 2) {                                 /* plain letters: no suggestions, which change what was typed */
             SDL_PropertiesID p = SDL_CreateProperties();
             SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_ANDROID_INPUTTYPE_NUMBER, 0x80091);
+            extern void port_android_typing(void);
             SDL_StartTextInputWithProperties(s_win, p);
+            port_android_typing();
             SDL_DestroyProperties(p);
-            redraw = 1;
-        } else if (s_text_on) { extern void port_android_immersive(void); SDL_StopTextInput(s_win); port_android_immersive(); redraw = 1; }
+            s_typing = 1; redraw = 1;
+        } else if (s_text_on) { s_typing = 0; extern void port_android_immersive(void); SDL_StopTextInput(s_win); port_android_immersive(); redraw = 1; }
 #endif
         s_text_on = 0;
         full = (SDL_GetWindowFlags(s_win) & SDL_WINDOW_FULLSCREEN) != 0;
         s_full = full;
         SDL_GetWindowSizeInPixels(s_win, &w, &h);
+        s_full_w = w; s_full_h = h;
+#ifdef __ANDROID__
+        {   /* the keyboard: how much it covers, and whether the player put it away */
+            extern void port_ui_blur(void);
+            static Uint64 gone; static int up;
+            int k = s_typing ? s_kb_px : 0;
+            if (k < 0) k = SDL_TextInputActive(s_win) ? h * (h > w ? 44 : 58) / 100 : 0;
+            if (k > h * 3 / 4) k = h * 3 / 4;
+            if (!s_typing) up = 0, gone = 0;
+            else if (k > 0 && SDL_TextInputActive(s_win)) up = 1, gone = 0;
+            else if (up || !SDL_TextInputActive(s_win)) { if (!gone) gone = SDL_GetTicks(); else if (SDL_GetTicks() - gone > 250) { gone = 0; up = 0; port_ui_blur(); } }
+            if (k != s_kb) { s_kb = k; redraw = 1; }
+            h -= k;
+        }
+        {   /* turned while a picture was on its way (at the start, mostly): SDL kept the old size, and Android stretched it */
+            static Uint64 odd;
+            if (!s_pic_w || (s_pic_w == s_full_w && s_pic_h == s_full_h) || s_bg) odd = 0;
+            else if (!odd) odd = SDL_GetTicks();
+            else if (SDL_GetTicks() - odd > 200) {
+                odd = 0; redraw = 1;
+                fprintf(stderr, "[WIN] pictures of %dx%d for a window of %dx%d: made anew\n", s_pic_w, s_pic_h, s_full_w, s_full_h);
+                pthread_mutex_lock(&s_pm); apply_present(0); pthread_mutex_unlock(&s_pm);
+            }
+        }
+#endif
         port_ui_size(w, h, !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_MINIMIZED));
         if (xbox_fb_tick_hook) xbox_fb_tick_hook();
         if (port_ui_tick()) redraw = 1;

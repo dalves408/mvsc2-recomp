@@ -12,6 +12,8 @@ final class Native {
     static native void runGame(String base, String[] args, String[] env, int[] fds);
     /* the window is about to lose its surface: no picture is on its way to it when this returns */
     static native void pausing();
+    /* how much of the window's foot the keyboard covers, in pixels; -1: this Android does not tell */
+    static native void keyboard(int px);
     /* the room's window: the layer its game shows on is number n; 0: it is going, and nothing uses it when this returns */
     static native void layer(int n);
     /* the room's game: that layer */

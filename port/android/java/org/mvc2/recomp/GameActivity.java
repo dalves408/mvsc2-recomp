@@ -53,6 +53,14 @@ public class GameActivity extends SDLActivity {
         Native.sound(this);
         Native.setup(base(this), ours || debug ? getIntent().getStringArrayExtra("env") : null);
         if (mSurface != null) mSurface.setDefaultFocusHighlightEnabled(false);      /* no frame around the picture */
+        if (android.os.Build.VERSION.SDK_INT >= 30)
+            getWindow().getDecorView().setOnApplyWindowInsetsListener(new android.view.View.OnApplyWindowInsetsListener() {
+                @Override public android.view.WindowInsets onApplyWindowInsets(android.view.View v, android.view.WindowInsets i) {
+                    Native.keyboard(i.isVisible(android.view.WindowInsets.Type.ime()) ? i.getInsets(android.view.WindowInsets.Type.ime()).bottom : 0);
+                    return v.onApplyWindowInsets(i);
+                }
+            });
+        else Native.keyboard(-1);
         layer();
         ship("borders");
         ship("music");
@@ -246,6 +254,17 @@ public class GameActivity extends SDLActivity {
         android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
         h.postDelayed(r, 100);
         h.postDelayed(r, 700);
+    }
+
+    /* The chat box is open. A start while another keyboard was still closing left SDL's view known to the keyboard as
+     * ordinary text (corrections, suggestions), and SDL does not tell it of the new kind: told here, after SDL's own task. */
+    static void typing() {
+        final GameActivity a = sIt;
+        if (a != null) new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() { public void run() {
+            android.view.View v = a.getCurrentFocus();
+            if (v != null && v.onCheckIsTextEditor())
+                ((android.view.inputmethod.InputMethodManager) a.getSystemService(INPUT_METHOD_SERVICE)).restartInput(v);
+        } });
     }
 
     /* Something the player has to know when nothing can be drawn. */

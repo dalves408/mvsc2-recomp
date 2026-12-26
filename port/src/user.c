@@ -18,7 +18,7 @@ typedef struct Wnd {
     unsigned uid, version;
     uint32_t *px; int pw, ph;
     HDC paint; HBITMAP pbm; uint32_t *pbits; int bw, bh;
-    HFONT font; int limit, track;
+    HFONT font; int limit, track; char hint[48];
 } Wnd;
 typedef struct { Wnd *w; UINT_PTR id; UINT ms; Uint64 due; } Timer;
 #define MAXW 32
@@ -335,16 +335,18 @@ BOOL UpdateLayeredWindow(HWND h, HDC s, POINT *pos, SIZE *sz, HDC src, POINT *sp
     port_window_wake();
     return TRUE;
 }
+static int layer(PortLayer *o, int n, int max, Wnd *w)         /* a window, its children right over it, and theirs */
+{
+    int k;
+    if (!shown(w)) return n;
+    if (n < max && w->px) { origin(w, &o[n].x, &o[n].y); o[n].w = w->pw; o[n].h = w->ph; o[n].opaque = !(w->ex & WS_EX_LAYERED); o[n].id = w->uid; o[n].version = w->version; o[n].px = w->px; n++; }
+    for (k = 0; k < s_nz; k++) if (s_z[k] != w && s_z[k]->parent == w && s_z[k]->style & WS_CHILD) n = layer(o, n, max, s_z[k]);
+    return n;
+}
 int port_ui_layers(PortLayer *o, int max)
 {
-    int i, k, n = 0;
-    /* a child is drawn right over its parent */
-    for (i = 0; i < s_nz; i++) if (!(s_z[i]->style & WS_CHILD) || !s_z[i]->parent || s_z[i]->parent == &s_game) for (k = -1; k < s_nz; k++) {
-        Wnd *w = k < 0 ? s_z[i] : s_z[k];
-        if (k >= 0 && (k == i || w->parent != s_z[i] || !(w->style & WS_CHILD))) continue;
-        if (n >= max || !shown(w) || !w->px) continue;
-        origin(w, &o[n].x, &o[n].y); o[n].w = w->pw; o[n].h = w->ph; o[n].opaque = !(w->ex & WS_EX_LAYERED); o[n].id = w->uid; o[n].version = w->version; o[n].px = w->px; n++;
-    }
+    int i, n = 0;
+    for (i = 0; i < s_nz; i++) if (!(s_z[i]->style & WS_CHILD) || !s_z[i]->parent || s_z[i]->parent == &s_game) n = layer(o, n, max, s_z[i]);
     return n;
 }
 
@@ -478,13 +480,15 @@ int port_ui_key(unsigned vk, long l, int down, const char *text)
     if (f && f == s_child) { to_game(SE_KEY, vk, (uint32_t)l, (uint32_t)down, text); r = 1; }
     else if (f) {
         SendMessageA((HWND)f, down ? WM_KEYDOWN : WM_KEYUP, vk, l);
-        if (down && text) for (; *text; text++) SendMessageA((HWND)f, WM_CHAR, (uint8_t)*text, l);
+        if (down && text && *text) for (; *text; text++) SendMessageA((HWND)f, WM_CHAR, (uint8_t)*text, l);
         else if (down && (vk == VK_BACK || vk == VK_RETURN || vk == VK_ESCAPE)) SendMessageA((HWND)f, WM_CHAR, vk, l);
         r = 1;
     } else if (xbox_fb_key_hook) r = xbox_fb_key_hook(vk, l, down);
     s_key_text = NULL;
     return r;
 }
+/* The phone's keyboard was put away: the line loses the keys too. */
+void port_ui_blur(void) { int e; L; e = s_focus && !strcasecmp(s_focus->cls, "EDIT"); U; if (e) SetFocus((HWND)s_root); }
 static Wnd *hit(int x, int y)
 {
     PortLayer *unused = NULL; Wnd *best = NULL; int i, k, ox, oy;
@@ -532,6 +536,7 @@ HCURSOR SetCursor(HCURSOR c) { HCURSOR o = s_cursor; s_cursor = c; return o; }
 HCURSOR LoadCursorA(HMODULE m, LPCSTR id) { (void)m; return (HCURSOR)(void *)id; }
 
 /* ---- the text box (the room's chat line) ---- */
+void port_edit_hint(HWND h, const char *t) { Wnd *w; L; if ((w = W(h)) != NULL && strcmp(w->hint, t)) { snprintf(w->hint, sizeof w->hint, "%s", t); w->dirty = 1; } U; }   /* shown while it is empty */
 static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     Wnd *e = (Wnd *)h; size_t n = strlen(e->text);
@@ -561,6 +566,7 @@ static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         GetTextExtentPoint32A(dc, e->text, (int)n, &z);
         x = z.cx > e->w - 6 ? e->w - 6 - z.cx : 2;      /* the end stays in view */
         TextOutA(dc, x, (e->h - z.cy) / 2, e->text, (int)n);
+        if (!n && s_focus != e && e->hint[0]) { COLORREF c = SetTextColor(dc, RGB(128, 142, 198)); GetTextExtentPoint32A(dc, e->hint, (int)strlen(e->hint), &z); TextOutA(dc, x, (e->h - z.cy) / 2, e->hint, (int)strlen(e->hint)); SetTextColor(dc, c); z.cx = 0; }
         if (s_focus == e) { COLORREF c = SetTextColor(dc, 0); HBRUSH k = CreateSolidBrush(c); SetTextColor(dc, c); SetRect(&r, x + z.cx + 1, 2, x + z.cx + 3, e->h - 2); FillRect(dc, &r, k); DeleteObject(k); }
         if (of) SelectObject(dc, of);
         DeleteObject(own);

@@ -34,6 +34,11 @@ Edit-Sub 'sub_002893C0' 'mvc2_kick_flush_wait' {
   param($c)
   return (Sub1 $c '(loc_00289400: ;(\r?\n))' ('$1    { extern void mvc2_kick_flush_wait(uint32_t); mvc2_kick_flush_wait(eax); }$2') 'flush_wait')
 }
+# D3D's wait for a fence (src/recomp_manual.c, mvc2_fence_wait): yields, and does not wait for ever for one that is lost.
+Edit-Sub 'sub_002895C0' 'mvc2_fence_wait' {
+  param($c)
+  return (Sub1 $c '(loc_002896B0: ;\r?\n)' ('$1    { extern void mvc2_fence_wait(uint32_t, uint32_t); mvc2_fence_wait(esi, edi); }' + "`n") 'fence wait')
+}
 # DrawVerticesUP probe (src/recomp_manual.c, mvc2_dvup_probe): logs who draws what while the frame-trace flag exists.
 Edit-Sub 'sub_002870F0' 'mvc2_dvup_probe' {
   param($c)
