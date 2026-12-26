@@ -81,6 +81,10 @@ extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
 extern int mvc2_rumble_strong_setting(void);
 extern void mvc2_rumble_strong_set(int on);
+#ifdef __ANDROID__
+extern int port_touch_setting(void);
+extern void port_touch_set(int on);
+#endif
 extern int mvc2_border_count(void), mvc2_border_current(void);
 extern const char *mvc2_border_name(int i);
 extern void mvc2_border_select(int i), mvc2_border_rescan(void);
@@ -297,6 +301,7 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
        IT_ACT0, IT_ACT_LAST = IT_ACT0 + 11, IT_BCMD, IT_SWAP, IT_BDEF,   /* CONTROLS: the 12 moves, COMMAND, the face buttons'
                                                                          * swap (mvc2_prompt.c), the defaults */
        IT_DELAY,
+       IT_TOUCH,                                                  /* GAME, Android: the controls on the touch screen */
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
@@ -310,6 +315,7 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "Light Punch", "Heavy Punch", "Light Kick", "Heavy Kick", "Partner A", "Partner B", "LP + HP", "LK + HK", "LP + LK",
     "HP + HK", "Partner A + B", "Taunt", "Command", "Swap buttons", "DEFAULT SETTINGS",
     "Input delay",
+    "On-screen controls",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
@@ -375,7 +381,11 @@ static int tab_rows(int *out)
 {
     int n = 0, i;
     if (s_tab == TAB_GAME) {
-        static const int r[] = { IT_SEC_SOUND, IT_MUSIC, IT_SFX, IT_SEC_GAME, IT_RUMBLE, IT_UNLOCK };
+        static const int r[] = { IT_SEC_SOUND, IT_MUSIC, IT_SFX, IT_SEC_GAME,
+#ifdef __ANDROID__
+                                 IT_TOUCH,
+#endif
+                                 IT_RUMBLE, IT_UNLOCK };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_VIDEO) {
         static const int r[] = { IT_SEC_SCREEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC,
@@ -461,7 +471,7 @@ static int set_count(int i)
     case IT_RES: return 3;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
@@ -488,6 +498,9 @@ static int set_get(int i)
     case IT_VSYNC: return s_vsync;
     case IT_RUMBLE: return mvc2_rumble_strong_setting();
     case IT_SWAP: return mvc2_face_swap();
+#ifdef __ANDROID__
+    case IT_TOUCH: return port_touch_setting();
+#endif
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
     case IT_MUSIC: return (mvc2_music_volume() + 2) / 5;
@@ -526,7 +539,7 @@ static const char *set_text(int i)
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? SET_LEVEL[v] : "Needs a sprite filter";
     case IT_STRETCH: return SET_STRETCH[v];
     case IT_MUSIC: case IT_SFX: return "";      /* the bar shows it (draw_settings) */
-    case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: return SET_OFFON[v];
+    case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: case IT_TOUCH: return SET_OFFON[v];
     case IT_AUTO: return !v ? "Off" : s_auto_on && s_auto_level ? "On (turned down now)" : "On";
     case IT_HIRES:
         if (pack_ok()) return SET_OFFON[v];
@@ -643,6 +656,9 @@ static void set_put(int i, int v)
     case IT_AUTO: s_auto = v; cfg_put("online_auto", v); break;
     case IT_RUMBLE: mvc2_rumble_strong_set(v); break;
     case IT_SWAP: mvc2_face_swap_set(v); break;
+#ifdef __ANDROID__
+    case IT_TOUCH: port_touch_set(v); break;
+#endif
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
     case IT_MUSIC: mvc2_music_volume_set(v * 5); break;
@@ -947,6 +963,10 @@ static void settings_hint(char *msg, size_t n)
         } else
             snprintf(msg, n, "Online, a PC that cannot hold 60 frames a second slows both players down. With this on, the game "
                      "turns the picture down a step at a time until it does, in online matches only. Your own settings are kept.");
+        return;
+    case IT_TOUCH:
+        snprintf(msg, n, "The stick and buttons on the touch screen. Off: for playing with a controller. Touch the screen and the "
+                 "MENU button comes up, then fades away.");
         return;
     case IT_SWAP:
         snprintf(msg, n, "For a controller whose buttons are the other way round: A and B (the bottom and right buttons) trade "

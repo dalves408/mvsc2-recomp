@@ -149,7 +149,7 @@ static _Atomic int s_pic_w, s_pic_h;                         /* the pictures the
 void port_window_keyboard(int px) { s_kb_px = px; port_window_wake(); }
 int port_window_typing(void) { return s_kb > 0; }
 int port_window_tall(void) { return s_full_h > s_full_w; }
-int port_window_strip(void) { return s_kb > 0 || !port_touch_shown() ? 0 : port_touch_strip(s_full_w, s_full_h); }
+int port_window_strip(void) { return s_kb > 0 || !port_touch_controls() ? 0 : port_touch_strip(s_full_w, s_full_h); }
 void port_window_flash(void) { s_flash = 1; port_window_wake(); }
 void port_window_text_input(int on, int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; s_text_on = on ? 2 : 1; port_window_wake(); }
 
@@ -187,7 +187,7 @@ static SDL_GPUTexture *tex_of(SDL_GPUCopyPass *cp, uint32_t id, uint32_t version
 }
 
 /* ---- one screen: the list of what is drawn, bottom first ---- */
-typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth, hole; SDL_Rect clip; } Item;
+typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth, hole; float alpha; SDL_Rect clip; } Item;
 static Item s_it[48];
 static int s_nit;
 static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, float dw, float dh, int opaque, int smooth, const SDL_Rect *clip)
@@ -195,7 +195,7 @@ static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, fl
     Item *i;
     if (!t || s_nit >= 48 || clip->w <= 0 || clip->h <= 0) return;
     i = &s_it[s_nit++];
-    i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->hole = 0; i->clip = *clip;
+    i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->hole = 0; i->alpha = 1.0f; i->clip = *clip;
 }
 static void item_border(SDL_GPUTexture *t, uint32_t w, uint32_t h, const SDL_Rect *a)      /* covers the area, centred */
 {
@@ -273,10 +273,10 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
     {   /* the touch controls, over the game's part */
         SDL_Rect r = a; TouchPic p[TOUCH_PICS];
         if (port_ui_root()) { static SDL_Rect had; if (g) { had.x = gx; had.y = gy; had.w = gw; had.h = gh; } if (had.w > 0) r = had; }
-        i = port_touch_strip((int)W, (int)H);
+        i = port_touch_controls() ? port_touch_strip((int)W, (int)H) : 0;
         if (i) { r.x = 0; r.y = (int)H - i; r.w = (int)W; r.h = i; }     /* held upright: under everything */
         n = port_touch_pics(p, r.x, r.y, r.w, r.h, i != 0);
-        for (i = 0; i < n; i++) item(tex_of(cp, 0xE0000000u + (uint32_t)p[i].id, p[i].version, (uint32_t)p[i].w, (uint32_t)p[i].h, p[i].px), (uint32_t)p[i].w, (uint32_t)p[i].h, (float)p[i].x, (float)p[i].y, (float)p[i].w, (float)p[i].h, 0, 1, &all);
+        for (i = 0; i < n; i++) { int k = s_nit; item(tex_of(cp, 0xE0000000u + (uint32_t)p[i].id, p[i].version, (uint32_t)p[i].w, (uint32_t)p[i].h, p[i].px), (uint32_t)p[i].w, (uint32_t)p[i].h, (float)p[i].x, (float)p[i].y, (float)p[i].w, (float)p[i].h, 0, 1, &all); if (s_nit > k) s_it[k].alpha = p[i].a; }
     }
 }
 static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W, uint32_t H)
@@ -293,7 +293,7 @@ static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W,
         if (c.y < 0) { c.h += c.y; c.y = 0; }
         if (c.w <= 0 || c.h <= 0) continue;
         SDL_SetGPUScissor(rp, &c);
-        quad(cb, rp, s_it[i].t, s_it[i].w, s_it[i].h, s_it[i].d, W, H, s_it[i].hole ? 0.0f : 1.0f, s_it[i].opaque, s_it[i].smooth);
+        quad(cb, rp, s_it[i].t, s_it[i].w, s_it[i].h, s_it[i].d, W, H, s_it[i].hole ? 0.0f : s_it[i].alpha, s_it[i].opaque, s_it[i].smooth);
     }
     SDL_EndGPURenderPass(rp);
 }
@@ -722,7 +722,7 @@ static int child_main(int (*guest)(void))
 #ifdef __ANDROID__
         layer_tick();
 #endif
-        { extern int mvc2_overlay_active(void); uint32_t m = mvc2_overlay_active() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } }
+        { extern int mvc2_overlay_active(void); uint32_t m = mvc2_overlay_active() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } m = (uint32_t)port_touch_setting() + 1; if (s_sh->controls != m) { s_sh->controls = m; layers = 1; } }
         share_out(layers);
         if (SDL_GetTicks() - t0 >= 1000) {
             Uint64 t = SDL_GetTicks(); unsigned f = s_flips; char note[120] = "";
