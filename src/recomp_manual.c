@@ -177,7 +177,7 @@ static void kickoff_fast(void)
 unsigned long long g_kick_wait_ticks;   /* QPC ticks the title spent in this wait (RECOMP_GPU_STATS) */
 unsigned g_kick_waits, g_kick_long_waits, g_kick_self_acks;
 static volatile uint32_t s_kick_blk, s_kick_put;     /* the last kick */
-void mvc2_kick_flush_wait(uint32_t regs)
+static void kick_flush_wait(uint32_t regs)
 {
     volatile uint32_t *fl = &KM32(regs + 0x100410u);
     unsigned n = 0;
@@ -244,6 +244,62 @@ void mvc2_kick_flush_wait(uint32_t regs)
     g_kick_wait_ticks += (unsigned long long)(b.QuadPart - a.QuadPart);
     g_kick_waits++;
     if (n >= 64u) g_kick_long_waits++;
+}
+
+void mvc2_kick_flush_wait(uint32_t regs)
+{
+    kick_flush_wait(regs);
+#ifndef _WIN32
+    /* KickOff's sfence: the commands are in memory before DMA_PUT says so. An ARM core may show the two the other way
+     * round (a PC does not), and the pushbuffer thread then read what the ring held a lap ago. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* ---- D3D's wait for a fence (sub_002895C0, loc_002896C0, patch_gen.ps1) ----
+ *
+ * The generated code reads the fence word in a bare loop until the GPU has passed `want`. With RECOMP_FENCE_EXEC the word
+ * moves only when the pushbuffer thread meets the title's own release. Same wait here, called just before the loop; it
+ * yields after a moment, for the title's other threads share this core. If all that was kicked has been drawn and the
+ * word still has not come, it never will (a room match froze so on a tablet): say so, and take it as passed. */
+void mvc2_fence_wait(uint32_t dev, uint32_t want)
+{
+    extern int xbox_Nv2aFenceExecMode(void);
+    uint32_t va = KM32(dev + 0x30u), cur = KM32(dev + 0x2Cu), age = cur - want;
+    unsigned n = 0;
+    DWORD t0 = 0, idle = 0, now;
+    if (!xbox_Nv2aFenceExecMode() || age >= cur - KM32(va)) return;    /* Windows, as released: the generated loop */
+    { extern void xbox_Nv2aKickHint(void); xbox_Nv2aKickHint(); }
+    while (age < cur - KM32(va)) {
+        if (++n < 200u) { YieldProcessor(); continue; }
+        if (n < 400u) { SwitchToThread(); continue; }
+        Sleep(1);
+        now = GetTickCount();
+        if (!t0) t0 = now;
+        if (!s_kick_blk || ((KM32(s_kick_blk + 0x44u) ^ s_kick_put) & 0x0FFFFFFCu)) { idle = 0; continue; }
+        if (!idle) { idle = now; continue; }
+        if (now - idle < 100u) continue;
+        {
+            static volatile LONG lost;
+            LONG k = InterlockedIncrement(&lost);
+            if (k <= 20) fprintf(stderr, "[FENCE] fence %08X never came (the word is %08X, submitted %08X, GET = PUT = %08X, waited %u ms): taken as passed (%ld)\n",
+                                 want, KM32(va), cur, s_kick_put, (unsigned)(now - t0), (long)k);
+            if (k <= 2) {               /* where the title put it, and what was read of late */
+                extern void nv2a_pb_seg_report(void);
+                uint32_t t = KM32(dev + 0x48u), m = KM32(dev + 0x38u), i;
+                for (i = 0; i <= m && i < 256u; i++) if (KM32(t + i * 12u) == want) {
+                    uint32_t a = KM32(t + i * 12u + 4u);
+                    fprintf(stderr, "[FENCE] its release is at %08X: %08X %08X\n", a, KM32(a), KM32(a + 4u));
+                }
+                nv2a_pb_seg_report();
+            }
+        }
+        KM32(va) = want;
+        break;
+    }
+#ifndef _WIN32
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
 }
 
 /* ---- A late frame ----

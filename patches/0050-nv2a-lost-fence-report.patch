@@ -1,0 +1,87 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 9657b36..f2a2511 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -4110,6 +4110,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+     }
+     if (subch == 0 && method == 0x1D70 && s_sem_va) {
+         uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
++#if defined(__aarch64__) || defined(__arm__)
++        __atomic_thread_fence(__ATOMIC_RELEASE);        /* what the fence guards is read before the title may write it */
++#endif
++        { extern void nv2a_pb_note_release(uint32_t); nv2a_pb_note_release(param); }
+         *(volatile uint32_t *)(mem + s_sem_va) = param;
+         return;
+     }
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index 331f05e..1f886ba 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -586,6 +586,25 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+ unsigned long long g_pb_scan_ticks;   /* QPC ticks spent walking+executing segments (perf stats) */
+ unsigned g_pb_scan_segs;
+ unsigned g_pb_walks;                  /* segments so far, for a back end: textures cannot change within one */
++/* The last segments walked and the fences released in each, for a report when a title waits for one that never came. */
++static struct { uint32_t start, end, jump, words, unknown, carry, n, first, last; } s_seg_log[32];
++static unsigned s_seg_n;
++void nv2a_pb_note_release(uint32_t fence)
++{
++    unsigned i = s_seg_n & 31u;
++    if (!s_seg_log[i].n++) s_seg_log[i].first = fence;
++    s_seg_log[i].last = fence;
++}
++void nv2a_pb_seg_report(void)
++{
++    unsigned n = s_seg_n, i;
++    for (i = n > 31u ? n - 31u : 0; i < n; i++) {
++        unsigned k = i & 31u;
++        fprintf(stderr, "  [PB] segment %u %08X-%08X jump %08X, %u words, %u unknown, carry %u, %u fences %08X..%08X\n", i,
++                s_seg_log[k].start, s_seg_log[k].end, s_seg_log[k].jump, s_seg_log[k].words, s_seg_log[k].unknown,
++                s_seg_log[k].carry, s_seg_log[k].n, s_seg_log[k].first, s_seg_log[k].last);
++    }
++}
+ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+ {
+     uint32_t words, jumps = 0, unknown = 0;
+@@ -604,7 +623,14 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+     }
+     g_pb_seg_jump = 0;
+     g_pb_walks++;
++    memset(&s_seg_log[s_seg_n & 31u], 0, sizeof s_seg_log[0]);
+     words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
++    {
++        unsigned k = s_seg_n & 31u;
++        s_seg_log[k].start = start_va; s_seg_log[k].end = end_va; s_seg_log[k].jump = g_pb_seg_jump;
++        s_seg_log[k].words = words; s_seg_log[k].unknown = unknown; s_seg_log[k].carry = s_sp_left;
++        s_seg_n++;
++    }
+ 
+     s_tot_words += words;
+     s_tot_unknown += unknown;
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 13895a7..35c0d25 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1627,6 +1627,12 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+             extern unsigned long long g_pb_scan_ticks; extern unsigned g_pb_scan_segs;
+             LARGE_INTEGER _qa, _qb;
+             uint32_t put = *(volatile uint32_t *)((char *)regs + NV2A_USER_DMA_PUT);
++#if defined(__aarch64__) || defined(__arm__)
++            /* PUT first, then the commands before it: an ARM core may read them the other way round, and got words
++             * from the ring's previous lap. A fence release lost that way is waited for for ever. The title's half is
++             * the sfence in its KickOff. */
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++#endif
+             if (!flip_held
+                     && (put != last_put || (now_ms - last_put_ms) > 2000)) {
+                 QueryPerformanceCounter(&_qa);
+@@ -1738,6 +1744,9 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+                     volatile uint32_t *get =
+                         (volatile uint32_t *)((char *)regs
+                                               + NV2A_USER_DMA_GET);
++#if defined(__aarch64__) || defined(__arm__)
++                    __atomic_thread_fence(__ATOMIC_RELEASE);    /* the commands are read before the title may write there */
++#endif
+                     *get = put;
+                     get_written = put;
+                 }
