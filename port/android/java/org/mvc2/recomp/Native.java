@@ -18,6 +18,17 @@ final class Native {
     static native void surface(android.view.Surface s, int n);
     static native boolean httpGot(long user, byte[] p, int n, int status);
 
+    /* How many samples the device takes at once (main_posix.c, sound_size), before setup or runGame. */
+    static void sound(android.content.Context c) {
+        try {
+            String n = ((android.media.AudioManager) c.getSystemService(android.content.Context.AUDIO_SERVICE))
+                .getProperty(android.media.AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER);
+            if (n != null) android.system.Os.setenv("MVC2_AUDIO_FRAMES", n, true);
+        } catch (Exception e) {
+            android.util.Log.w("mvc2", "sound size: " + e);
+        }
+    }
+
     /* The texture pack's download: 0 done, 1 broken off. */
     static int http(String url, long from, long user) {
         HttpURLConnection c = null;

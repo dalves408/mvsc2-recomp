@@ -4,6 +4,18 @@
 #include <SDL3/SDL.h>
 #include <stdint.h>
 extern SDL_GPUDevice *g_port_gpu;
+/* Buffers the card's pictures are read back through; call _ready after the copy's fence, before reading (layer_android.c). */
+#ifdef __ANDROID__
+SDL_GPUTransferBuffer *port_download_buffer(SDL_GPUDevice *g, uint32_t size);
+void port_download_ready(const void *p, uint32_t size);
+#else
+static inline SDL_GPUTransferBuffer *port_download_buffer(SDL_GPUDevice *g, uint32_t size)
+{
+    SDL_GPUTransferBufferCreateInfo c = { SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size, 0 };
+    return SDL_CreateGPUTransferBuffer(g, &c);
+}
+static inline void port_download_ready(const void *p, uint32_t size) { (void)p; (void)size; }
+#endif
 int  port_gpu_open(SDL_Window *win);                       /* main thread */
 void port_gpu_install(void);
 uint32_t port_gpu_flips(void);

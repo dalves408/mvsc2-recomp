@@ -234,11 +234,27 @@ again:
 }
 #endif
 
+/* An Android device without a fast path for sound takes a big piece at a time (the Fire HD 8: 1536 samples, 32 ms). SDL
+ * keeps two of our buffers ready; at the usual 2 x 512 a third of every piece was silence. Two of these hold a piece. */
+static void sound_size(void)
+{
+#ifdef __ANDROID__
+    const char *e = getenv("MVC2_AUDIO_FRAMES");
+    int n = e ? atoi(e) : 0;
+    char t[16];
+    if (n <= 1024 || getenv("RECOMP_AUDIO_BUF_SAMPLES")) return;
+    n = ((n + 1) / 2 + 63) & ~63;
+    snprintf(t, sizeof t, "%d", n > 2048 ? 2048 : n);
+    setenv("RECOMP_AUDIO_BUF_SAMPLES", t, 1);
+#endif
+}
+
 int mvc2_port_main(int argc, char **argv)
 {
     static const char *const defs[][2] = {   /* as in main.c, where each is explained */
         {"RECOMP_AC97_READY", "1"}, {"RECOMP_PB_EXEC", "1"}, {"RECOMP_FB_WINDOW", "1"}, {"RECOMP_VBLANK", "paced"},
         {"RECOMP_TITLE_KEVENTS", "1"}, {"RECOMP_KEYBOARD", "1"}, {"RECOMP_USB", "1"}, {"RECOMP_GUEST_CPUS", "one"},
+        {"RECOMP_FENCE_EXEC", "1"},        /* memory is the game's again only once drawn: its kicks are not waited for here (recomp_manual.c, MVC2_KICK_ACK) */
         {"RECOMP_DISPATCH_GATE", "1"},
     };
     static char errbuf[1 << 16];
@@ -263,6 +279,7 @@ int mvc2_port_main(int argc, char **argv)
     mvc2_diag_build_line();
     { extern void port_ship_files(void); port_ship_files(); }
     pick_core();
+    sound_size();
     for (i = 0; i < sizeof defs / sizeof defs[0]; i++) if (!getenv(defs[i][0])) setenv(defs[i][0], defs[i][1], 1);
     if (!getenv("RECOMP_NO_HEAP_RECLAIM")) setenv("RECOMP_HEAP_RECLAIM", "1", 1);
 

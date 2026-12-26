@@ -33,6 +33,7 @@ public class GameService extends Service {
             for (int i = 0; i < p.length; i++) fds[i] = p[i] != null ? ((ParcelFileDescriptor) p[i]).detachFd() : -1;
             System.loadLibrary("SDL3");
             System.loadLibrary("main");
+            Native.sound(GameService.this);
             SDL.setupJNI();
             SDL.initialize();
             new Thread(null, new Runnable() { public void run() {

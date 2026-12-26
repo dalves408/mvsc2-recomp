@@ -1,0 +1,75 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index b333d4b..9657b36 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -4056,6 +4056,10 @@ static void flip_hold_report(void)
+ 
+ static int s_exec_inited;
+ 
++/* What the switch in nv2a_pb_exec_method made of a method: 1 not modelled, 2 an immediate-mode vertex's (every value
++ * alike in both), 0 not known yet or anything else. Those two are most of the words of a game that draws sprites. */
++static uint8_t s_kind[0x2000 / 4];
++
+ /* The parameters of one command of the 3D class at once: the vertices of an
+  * INLINE_ARRAY, and vertex programs and constants. They are most of a frame's
+  * words, and need none of the tests nv2a_pb_exec_method makes for each.
+@@ -4128,6 +4132,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+     }
+     if (subch == 0)                        /* the 3D class's register file */
+         s_reg[(method & 0x1FFCu) / 4] = param;
++    if (subch == 0 && s_ftrace != 2 && s_kind[(method & 0x1FFCu) / 4]) {
++        if (s_kind[(method & 0x1FFCu) / 4] == 2)
++            imm_vertex_method(method, param);
++        else
++            note_unhandled(method, param);
++        return;
++    }
+     /* Vertex programs and constants, most of the words of a frame that draws
+      * many small things: not through all the tests below. */
+     if (subch == 0 && method >= 0x0B00 && method < 0x0C00) {
+@@ -4646,8 +4657,11 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+             if (a->size == 7)                   /* SIZE_3W */
+                 a->size = 3;
+             a->stride = (param >> 8)  & 0xFF;
+-        } else if (!imm_vertex_method(method, param)) {
++        } else if (imm_vertex_method(method, param)) {
++            s_kind[(method & 0x1FFCu) / 4] = verbose ? 0 : 2;
++        } else {
+             note_unhandled(method, param);
++            s_kind[(method & 0x1FFCu) / 4] = verbose || (method >= NV_TEX_FIRST && method <= NV_TEX_LAST) ? 0 : 1;
+         }
+         break;
+     }
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index feda339..331f05e 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -78,7 +78,11 @@ static uint16_t s_seen_slot[8][0x2000 / 4];
+ 
+ static void note(uint32_t subch, uint32_t method)
+ {
+-    uint16_t *slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
++    uint16_t *slot;
++
++    if (!s_scan_enabled)            /* only RECOMP_PB_SCAN's report reads it, and this runs for every word */
++        return;
++    slot = &s_seen_slot[subch & 7][(method & 0x1FFC) / 4];
+ 
+     if (*slot) {
+         s_seen[*slot - 1].count++;
+@@ -581,6 +585,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+ 
+ unsigned long long g_pb_scan_ticks;   /* QPC ticks spent walking+executing segments (perf stats) */
+ unsigned g_pb_scan_segs;
++unsigned g_pb_walks;                  /* segments so far, for a back end: textures cannot change within one */
+ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+ {
+     uint32_t words, jumps = 0, unknown = 0;
+@@ -598,6 +603,7 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
+         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
+     }
+     g_pb_seg_jump = 0;
++    g_pb_walks++;
+     words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
+ 
+     s_tot_words += words;

@@ -73,9 +73,10 @@ static void begin(JNIEnv *e, jstring base, jobjectArray env)
     }
 #ifndef MVC2_RELEASE
     {   /* a developer's build: what it says, in a file */
-        char p[1100];
+        char p[1100], o[1110];
         int f;
         snprintf(p, sizeof p, "%s/%s", s_dir, port_status_fd >= 0 ? "game.log" : "out.log");
+        snprintf(o, sizeof o, "%s.old", p); rename(p, o);       /* a crash's report, when the room has started the game again */
         if ((f = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644)) >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
 #endif

@@ -191,6 +191,8 @@ void mvc2_kick_flush_wait(uint32_t regs)
      * its own fences for memory it uses again. Waking the pushbuffer thread and being woken by it is half a millisecond on
      * a phone, a dozen times a frame: a fight ran at 40 frames a second with the wait and at 57 without. The pictures drawn
      * are the same (MVC2_DRAW_HASH in port/src/render_gpu.c, against a run with RECOMP_FLIP_DRAIN=2).
+     * It needs RECOMP_FENCE_EXEC: without it a fence passed before its commands were kicked, and one fight frame in a
+     * hundred showed a sprite page the game had already written again.
      * MVC2_KICK_ACK=0: wait (Windows, as released); 1: only while something is left to draw; 2: never. With a flip held
      * for its vblank the wait is what holds the title, so it stays. */
     {
@@ -242,6 +244,43 @@ void mvc2_kick_flush_wait(uint32_t regs)
     g_kick_wait_ticks += (unsigned long long)(b.QuadPart - a.QuadPart);
     g_kick_waits++;
     if (n >= 64u) g_kick_long_waits++;
+}
+
+/* ---- A late frame ----
+ *
+ * The game waits for the next vertical blank at the end of each frame (sub_00285ED0, patch_gen.ps1). On a slow phone chip
+ * most frames take 5 ms and one in ten 17: that one missed its blank by a hair and slept until the next, 60 frames a
+ * second down to 50. If a blank passed since the last wait, this frame does not wait, and the quick one after it
+ * catches up. Each blank is used once, so there are never more than 60 frames a second. Windows waits as before. */
+int mvc2_vblank_missed(void)
+{
+#ifdef _WIN32
+    return 0;
+#else
+    extern uint32_t xbox_VblankCount(void);
+    extern void sub_00285ED0(void);
+    static __thread uint32_t seen;          /* the count when the last wait ended; the sound thread waits here too */
+    static __thread int in;
+    static int strict = -1;
+    uint32_t c = xbox_VblankCount();
+    if (strict < 0) strict = getenv("MVC2_VBLANK_STRICT") != NULL;
+    if (strict || in) return 0;             /* the game's own wait */
+    if (c != seen) { seen = c; return 1; }
+    in = 1;
+    g_esp -= 4; KM32(g_esp) = 0;
+    sub_00285ED0();
+    in = 0;
+    seen = xbox_VblankCount();
+    return 1;
+#endif
+}
+
+/* A voice's end noticed after the game let the sound go (sub_002B6FF1, patch_gen.ps1): nothing to do but say so. */
+void mvc2_voice_gone(uint32_t voice)
+{
+    static volatile LONG n;
+    LONG k = InterlockedIncrement(&n);
+    if (k <= 5) fprintf(stderr, "[SOUND] voice %u ended after its sound was let go (%ld)\n", voice, (long)k);
 }
 
 /* ---- Flip drain: the frame is drawn before the title starts the next one ----

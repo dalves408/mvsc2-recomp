@@ -120,6 +120,18 @@ Edit-Sub 'sub_00285ED0' 'mvc2_net_fast' {
   param($c)
   return (Sub1 $c '(loc_00285ED0: ;\r?\n)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) { esp += 4; return; } } /* mvc2: no vblank wait while re-simulating */' + "`n") 'net vblank')
 }
+# A frame that took a little longer than a blank slept through the whole next one: on a slow device it goes straight on.
+Edit-Sub 'sub_00285ED0' 'mvc2_vblank_missed' {
+  param($c)
+  return (Sub1 $c '(/\* mvc2: no vblank wait while re-simulating \*/\r?\n)' ('$1    { extern int mvc2_vblank_missed(void); if (mvc2_vblank_missed()) { esp += 4; return; } } /* mvc2: a blank passed while the frame was made */' + "`n") 'late vblank')
+}
+# DirectSound's interrupt routine (sub_002B6FF1) takes the chip's notice that a voice ended and looks the sound up in its
+# table. On the console it runs the moment the notice is there. Here it can come after the game has let the sound go: the
+# entry is empty, and voice 0 passed the checks below with it (they read address 0) and crashed.
+Edit-Sub 'sub_002B6FF1' 'mvc2_voice_gone' {
+  param($c)
+  return (Sub1 $c '(    ecx = MEM32\(ecx \+ eax \* 4 \+ 0x2C0\);\r?\n)' ('$1    if (!ecx) { extern void mvc2_voice_gone(uint32_t); mvc2_voice_gone(eax); esp += 8; return; } /* mvc2: the sound is gone */' + "`n") 'voice gone')
+}
 # D3D KickOff (sub_002893C0) asks for a write-combine flush (NV2A 0x100410 bit 16) and spins until the GPU thread
 # clears it, which it does between commands. A re-simulated frame's draws are skipped, so its kickoffs need not wait.
 Edit-Sub 'sub_002893C0' 'no flush wait while re-simulating' {
