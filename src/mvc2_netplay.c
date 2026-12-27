@@ -1935,7 +1935,13 @@ static void watch_frame(void)
          * caught up through them at 8 frames a tick came out of the menus differently (another team, or stuck at the
          * title) and played the inputs into a different game. */
         int fast_ok = match_mode() && s_frame - s_last_load >= LOAD_QUIET;
-        if (behind > 600) runs = fast_ok ? most : 1;                         /* far behind: catch up */
+        /* Catching up goes on until it has caught up: the room shows the fight from 400 frames behind on (its ready
+         * check). Stopped at 600, a slow tablet, 660 behind after the menus, took most of a match for the rest. */
+        static int catching = 1;
+        if (behind > 600) catching = 1;
+        else if (behind <= 2 * WATCH_BUFFER) catching = 0;
+        if (catching && fast_ok) runs = most;                                /* far behind: catch up */
+        else if (behind > 600) runs = 1;
         else if (behind < WATCH_BUFFER / 4) runs = tick % 4 ? 1 : 0;         /* running low: 75% speed */
         else if (behind < WATCH_BUFFER / 2) runs = tick % 10 ? 1 : 0;        /* 90% */
         else if (!fast_ok) runs = 1;
