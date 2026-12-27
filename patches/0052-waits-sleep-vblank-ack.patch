@@ -1,0 +1,216 @@
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 988bd88..2de5e17 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -2980,6 +2980,20 @@ static long long kernel_clock_ms(void)
+  * thread write the same words. */
+ enum { VBL_ACK_FAST_MS = 2, VBL_ACK_LATE_MS = 1000, VBL_ACK_SLOW_STEP_MS = 16 };
+ 
++/* The ack done by the DPC itself (the title's code, patched to call this after its write): the chip takes the bits down at
++ * the write, and so does this. Left to the watch, the DPC spun until that thread ran, and a phone's scheduler had put it
++ * on the DPC's own core: 1.6 ms of every frame on the fastest core. 0: a new vblank is being raised, the watch does it. */
++static volatile LONG g_vbl_tick_busy;
++static volatile LONG g_vbl_self_ack;
++int xbox_VblankAckNow(void)
++{
++    if (g_vbl_tick_busy) return 0;
++    g_vbl_self_ack = 1;
++    InterlockedAnd((volatile LONG *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0), (LONG)~NV2A_PCRTC_INTR_VBLANK);
++    InterlockedAnd((volatile LONG *)&BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0), (LONG)~NV2A_PMC_INTR_PCRTC);
++    return 1;
++}
++
+ int xbox_VblankAckWait(volatile uint32_t *pcrtc_intr, volatile uint32_t *pmc_intr,
+                        volatile LONG *tick_busy, HANDLE rearm, long *late_ms)
+ {
+@@ -3001,7 +3015,7 @@ int xbox_VblankAckWait(volatile uint32_t *pcrtc_intr, volatile uint32_t *pmc_int
+         }
+         if (!*tick_busy && !(*pmc_intr & NV2A_PMC_INTR_PCRTC))
+             return XBOX_VBL_ACK_NONE;   /* nobody is waiting on it */
+-        if (now - start <= VBL_ACK_FAST_MS) {
++        if (now - start <= VBL_ACK_FAST_MS && !g_vbl_self_ack) {
+             SwitchToThread();
+             now = kernel_clock_ms();
+             continue;
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index e794f7a..d729838 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -289,6 +289,7 @@ typedef struct w32_object {
+     LONG            refcount;
+     pthread_mutex_t lock;
+     pthread_cond_t  cond;
++    int             multi;                  /* waits for several objects this one is part of (multi_note) */
+     w32_waiter     *wait_head, *wait_tail;  /* events and semaphores, oldest first */
+ 
+     /* event */
+@@ -508,6 +509,25 @@ static long waiters_grant(w32_object *o, long n)
+     return done;
+ }
+ 
++/* Waits for several objects (WaitForMultipleObjectsEx). */
++static pthread_mutex_t s_multi_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  s_multi_cond = PTHREAD_COND_INITIALIZER;
++static unsigned        s_multi_seq;
++static int is_object(HANDLE h) { return h && h != PSEUDO_CURRENT_THREAD && h != PSEUDO_CURRENT_PROCESS; }
++static void multi_note(w32_object *o)       /* o has just changed */
++{
++    if (!__atomic_load_n(&o->multi, __ATOMIC_SEQ_CST)) return;
++    pthread_mutex_lock(&s_multi_lock);
++    __atomic_add_fetch(&s_multi_seq, 1, __ATOMIC_SEQ_CST);
++    pthread_cond_broadcast(&s_multi_cond);
++    pthread_mutex_unlock(&s_multi_lock);
++}
++static void multi_count(const HANDLE *h, DWORD n, int by)
++{
++    DWORD i;
++    for (i = 0; i < n; i++) if (is_object(h[i])) __atomic_add_fetch(&((w32_object *)h[i])->multi, by, __ATOMIC_SEQ_CST);
++}
++
+ /* An event or a semaphore: take it if it is there, else queue for it. */
+ static DWORD wait_queued(w32_object *o, DWORD ms)
+ {
+@@ -613,8 +633,11 @@ DWORD WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
+ }
+ 
+ /*
+- * WaitForMultipleObjects: polling implementation. Adequate for the light
+- * multi-object waits the Xbox kernel HLE issues; not a high-throughput path.
++ * WaitForMultipleObjects. It used to look at its objects every millisecond: five of a title's threads doing that woke a
++ * phone's cores 5000 times a second, on battery, for nothing. Now a wait counts itself on each of its objects
++ * (o->multi) and sleeps until one of them changes; whatever changes an object that is counted tells all such waits
++ * (multi_note), and they look again. A waitable timer comes due by itself, so a wait with one in it still looks every
++ * millisecond.
+  */
+ DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, BOOL waitAll, DWORD ms)
+ {
+@@ -625,33 +648,48 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
+                                DWORD ms, BOOL alertable)
+ {
+     struct timespec ts;
+-    int timed = (ms != INFINITE);
++    int timed = (ms != INFINITE), poll = 0;
++    unsigned seq;
++    DWORD r;
+     if (timed) deadline_from_ms(ms, &ts);
++    for (DWORD i = 0; i < count; i++)
++        if (is_object(handles[i]) && ((w32_object *)handles[i])->kind == K_WAITABLE_TIMER) poll = 1;
++    multi_count(handles, count, 1);
++    if (alertable && t_self_obj) __atomic_add_fetch(&t_self_obj->multi, 1, __ATOMIC_SEQ_CST);
+ 
+     for (;;) {
+-        if (alertable && drain_apcs() > 0)
+-            return WAIT_IO_COMPLETION;
++        seq = __atomic_load_n(&s_multi_seq, __ATOMIC_SEQ_CST);   /* before the look: a change after it ends the sleep */
++        if (alertable && drain_apcs() > 0) { r = WAIT_IO_COMPLETION; goto done; }
+ 
+         if (waitAll) {
+             DWORD got = 0;
+             for (DWORD i = 0; i < count; i++)
+                 if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) got++;
+-            if (got == count) return WAIT_OBJECT_0;
++            if (got == count) { r = WAIT_OBJECT_0; goto done; }
+         } else {
+             for (DWORD i = 0; i < count; i++)
+-                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
+-                    return WAIT_OBJECT_0 + i;
++                if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) { r = WAIT_OBJECT_0 + i; goto done; }
+         }
+ 
+         if (timed) {
+             struct timespec now;
+             clock_gettime(CLOCK_REALTIME, &now);
+             if (now.tv_sec > ts.tv_sec ||
+-                (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
+-                return WAIT_TIMEOUT;
++                (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec)) { r = WAIT_TIMEOUT; goto done; }
++        }
++        if (poll) { usleep(1000); continue; }
++        pthread_mutex_lock(&s_multi_lock);
++        while (s_multi_seq == seq) {
++            int rc = timed ? pthread_cond_timedwait(&s_multi_cond, &s_multi_lock, &ts)
++                           : pthread_cond_wait(&s_multi_cond, &s_multi_lock);
++            if (rc == ETIMEDOUT) break;
+         }
+-        usleep(1000);
++        pthread_mutex_unlock(&s_multi_lock);
+     }
++done:
++    multi_count(handles, count, -1);
++    if (alertable && t_self_obj) __atomic_sub_fetch(&t_self_obj->multi, 1, __ATOMIC_SEQ_CST);
++    return r;
+ }
+ 
+ /* ===================================================================== */
+@@ -680,6 +718,7 @@ BOOL SetEvent(HANDLE h)
+     if (o->manual_reset) { o->signaled = 1; waiters_grant(o, LONG_MAX); }
+     else if (!o->signaled && !waiters_grant(o, 1)) o->signaled = 1;
+     pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     pthread_mutex_unlock(&o->lock);
+     return TRUE;
+ }
+@@ -702,6 +741,7 @@ BOOL PulseEvent(HANDLE h)
+     waiters_grant(o, o->manual_reset ? LONG_MAX : 1);
+     o->signaled = 0;
+     pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     pthread_mutex_unlock(&o->lock);
+     return TRUE;
+ }
+@@ -734,6 +774,7 @@ BOOL ReleaseSemaphore(HANDLE h, LONG releaseCount, PLONG previousCount)
+     o->sem_count -= waiters_grant(o, o->sem_count);
+     if (o->sem_max && o->sem_count > o->sem_max) o->sem_count = o->sem_max;
+     pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     pthread_mutex_unlock(&o->lock);
+     return TRUE;
+ }
+@@ -772,6 +813,7 @@ BOOL ReleaseMutex(HANDLE h)
+         o->mtx_owner = 0;
+         o->mtx_recursion = 0;
+         pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     }
+     pthread_mutex_unlock(&o->lock);
+     return TRUE;
+@@ -845,6 +887,7 @@ static void *thread_trampoline(void *arg)
+     o->exited    = 1;
+     o->signaled  = 1;
+     pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     pthread_mutex_unlock(&o->lock);
+ 
+     obj_release(o);   /* drop the trampoline's reference */
+@@ -891,6 +934,7 @@ VOID ExitThread(DWORD exitCode)
+         o->exited    = 1;
+         o->signaled  = 1;
+         pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+         pthread_mutex_unlock(&o->lock);
+         obj_release(o);
+     }
+@@ -959,6 +1003,7 @@ BOOL TerminateThread(HANDLE h, DWORD exitCode)
+     o->exited    = 1;
+     o->signaled  = 1;
+     pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     pthread_mutex_unlock(&o->lock);
+     return TRUE;
+ }
+@@ -1034,6 +1079,7 @@ DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
+         o->apc_data[o->apc_count] = data;
+         o->apc_count++;
+         ok = 1;
++        multi_note(o);
+     }
+     pthread_mutex_unlock(&o->lock);
+     return ok;
+@@ -1204,6 +1250,7 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
+     o->waitable_triggered = 0;
+     pthread_mutex_unlock(&o->lock);
+     pthread_cond_broadcast(&o->cond);
++    multi_note(o);
+     return TRUE;
+ }
+ 

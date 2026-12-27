@@ -1,0 +1,45 @@
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+index 1f886ba..74c109e 100644
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -496,6 +496,24 @@ uint32_t g_pb_seg_jump;
+  * rewritten under the GPU thread (a save state loaded while it scans) can point past it; reading there faults. */
+ #define PB_READABLE(va) ((va) < 0x80000000u || (va) - 0x80000000u <= 0x04000000u - 4u)
+ 
++/* DMA_GET as far as a fence's release, before the fence word says so (RECOMP_FENCE_EXEC only: otherwise the word moves
++ * after GET has). A title that finds GET ahead of where it writes waits for a fence half a ring on, and takes GET to be
++ * past it from then on. With GET still at the start of the segment it wrote on past GET, found nothing ahead of it and
++ * wrote over commands not read yet: a page of a thousand small draws a frame, whose segments go nearly round the ring,
++ * left the graphics state broken and every later picture black. */
++static void pb_get_at_release(uint32_t next_va)
++{
++    extern int xbox_Nv2aFenceExecMode(void);
++    extern volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
++    volatile uint32_t *get;
++    if (!xbox_Nv2aFenceExecMode() || !(get = xbox_Nv2aRegPtr(0x800044u)))
++        return;
++#if defined(__aarch64__) || defined(__arm__)
++    __atomic_thread_fence(__ATOMIC_RELEASE);        /* the commands are read before the title may write there */
++#endif
++    *get = next_va & 0x0FFFFFFFu;
++}
++
+ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+                                 uint32_t *jumps, uint32_t *unknown)
+ {
+@@ -506,6 +524,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+         while (s_sp_left && va < end_va && PB_READABLE(va)) {
+             uint32_t m = s_sp_noninc ? s_sp_method : s_sp_method + s_sp_i * 4;
+             note(s_sp_subch, m);
++            if (m == 0x1D70u && s_sp_subch == 0) pb_get_at_release(va + 4);
+             if (s_exec_enabled)
+                 nv2a_pb_exec_method(s_sp_subch, m, *(const uint32_t *)(mem + va));
+             va += 4;
+@@ -568,6 +587,7 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
+             for (; i < count && va < end_va && PB_READABLE(va); i++) {
+                 uint32_t m = noninc ? method : method + i * 4;
+                 note(subch, m);
++                if (m == 0x1D70u && subch == 0 && !in_call) pb_get_at_release(va + 4);
+                 if (s_exec_enabled)
+                     nv2a_pb_exec_method(subch, m,
+                                         *(const uint32_t *)(mem + va));

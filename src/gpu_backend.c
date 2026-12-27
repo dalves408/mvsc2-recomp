@@ -30,6 +30,7 @@ static unsigned long long gb_qf(void) { static LARGE_INTEGER f; if (!f.QuadPart)
 #include "kernel/nv2a_backend.h"
 #include "mvc2_debug.h"
 #include "sprite_filter.h"
+#include "mvc2_icons.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -1046,6 +1047,32 @@ static void texdump(const Nv2aTexture *t)
  * A texture whose bytes were fully hashed earlier in this same flip interval is re-checked with sample_sig() only
  * (the palette is still hashed in full: palette animation changes it between draws). RECOMP_GPU_TEXHASH_VERIFY=1
  * also computes the full hash on every fast hit and counts disagreements (thstale in [GPUBE]); the result is then exact. */
+/* The icons of the pad in use, for a draw of the game's button icons (mvc2_icons.c). */
+static ID3D11ShaderResourceView *icons_srv(const Nv2aBatch *b, float *du, float *dv, float *k)
+{
+    static ID3D11Texture2D *tex;
+    static ID3D11ShaderResourceView *srv;
+    static unsigned had;
+    unsigned serial = 0;
+    const uint32_t *px = mvc2_icons_for(b, (const uint8_t *)xbox_GetMemoryOffset(), s_frame, &serial, du, dv, k);
+    if (!px) return NULL;
+    if (!srv || had != serial) {
+        D3D11_TEXTURE2D_DESC td;
+        D3D11_SUBRESOURCE_DATA sd;
+        DEFER_REL(srv); DEFER_REL(tex);
+        srv = NULL; tex = NULL;
+        memset(&td, 0, sizeof td); memset(&sd, 0, sizeof sd);
+        td.Width = ICONS_W; td.Height = ICONS_H; td.MipLevels = td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        sd.pSysMem = px; sd.SysMemPitch = ICONS_W * 4;
+        if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, &sd, &tex))) { tex = NULL; return NULL; }
+        if (FAILED(ID3D11Device_CreateShaderResourceView(s_dev, (ID3D11Resource *)tex, NULL, &srv))) { srv = NULL; return NULL; }
+        had = serial;
+    }
+    return srv;
+}
+
 static ID3D11ShaderResourceView *get_tex(const Nv2aTexture *t)
 {
     static int mode = -1, verify = 0;
@@ -1215,7 +1242,8 @@ static void gb_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
     uint32_t i, kept = 0, need;
     Nv2aVertex *dst;
     Cb cb;
-    ID3D11ShaderResourceView *srv;
+    ID3D11ShaderResourceView *srv, *isrv;
+    float du = 0.0f, dv = 0.0f, dk = 1.0f;
     ID3D11SamplerState *smp = NULL;
     ID3D11RenderTargetView *rtv;
     float bf[4];
@@ -1261,6 +1289,7 @@ static void gb_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
                s_vb_off == 0 ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)))
         return;
     dst = (Nv2aVertex *)((uint8_t *)m.pData + s_vb_off);
+    isrv = icons_srv(b, &du, &dv, &dk);
     for (i = 0; i + 2 < b->count; i += 3) {
         const Nv2aVertex *v = &b->vertices[i];
         float area;
@@ -1274,7 +1303,12 @@ static void gb_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
                 continue;
             }
         }
-        dst[kept] = v[0]; dst[kept + 1] = v[1]; dst[kept + 2] = v[2];
+        if (isrv) {
+            Nv2aVertex q[3] = { v[0], v[1], v[2] };
+            int qi;
+            for (qi = 0; qi < 3; qi++) { q[qi].u = (q[qi].u - du) * dk; q[qi].v = (q[qi].v - dv) * dk; }
+            dst[kept] = q[0]; dst[kept + 1] = q[1]; dst[kept + 2] = q[2];
+        } else { dst[kept] = v[0]; dst[kept + 1] = v[1]; dst[kept + 2] = v[2]; }
         kept += 3;
     }
     ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_vb, 0);
@@ -1295,6 +1329,12 @@ static void gb_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
         smp = get_sampler(b->texture);
         cb.textured = (srv != s_white_srv) ? 1 : 0; cb.pad = (s_noalpha ? 1u : 0u) | ((b->texture->use_mask & 1) ? 0u : 2u) | ((b->texture->use_mask & 2) ? 0u : 4u);
         cb.tw = (float)b->texture->width; cb.th = (float)b->texture->height;
+        if (isrv) {
+            Nv2aTexture c = *b->texture;
+            c.addr_u = c.addr_v = 3;
+            smp = get_sampler(&c);
+            srv = isrv; cb.textured = 1; cb.tw = ICONS_TW; cb.th = ICONS_TH;
+        }
     }
     if (!smp) { Nv2aTexture dflt; memset(&dflt, 0, sizeof dflt); dflt.addr_u = dflt.addr_v = 3; smp = get_sampler(&dflt); }
     int td_probe = 0;

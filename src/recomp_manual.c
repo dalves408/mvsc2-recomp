@@ -93,7 +93,7 @@ extern void sub_001FFFF0(void);
 static void idle_thread_nospin(void)
 {
     volatile uint32_t *flag = (volatile uint32_t *)((uintptr_t)g_xbox_mem_offset + 0x593BC8u);
-    while (*flag == 0) Sleep(1);
+    while (*flag == 0) Sleep(20);      /* set once, as the game ends */
     sub_001FFFF0();
 }
 
