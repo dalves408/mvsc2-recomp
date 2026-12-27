@@ -42,6 +42,28 @@ void port_window_wake(void)
     if (!SDL_PushEvent(&e)) s_wake = 0;
 }
 
+/* The next event, or none within ms. On Android SDL_WaitEventTimeout looks every millisecond, all through a game, and each
+ * look wakes a core; this sleeps until an event is pushed. SDL tells a watcher just before the event is in the queue. */
+#ifdef __ANDROID__
+static SDL_Semaphore *s_ev_sem;
+static bool SDLCALL ev_pushed(void *u, SDL_Event *e) { (void)u; (void)e; SDL_SignalSemaphore(s_ev_sem); return true; }
+static bool next_event(SDL_Event *e, int ms)
+{
+    if (!s_ev_sem) {
+        if (!(s_ev_sem = SDL_CreateSemaphore(0))) return SDL_WaitEventTimeout(e, ms);
+        SDL_AddEventWatch(ev_pushed, NULL);
+    }
+    if (SDL_PollEvent(e)) return true;
+    if (!SDL_WaitSemaphoreTimeout(s_ev_sem, ms)) return SDL_PollEvent(e);
+    while (SDL_TryWaitSemaphore(s_ev_sem)) ;
+    if (SDL_PollEvent(e)) return true;
+    SDL_DelayNS(200000);
+    return SDL_PollEvent(e);
+}
+#else
+#define next_event SDL_WaitEventTimeout
+#endif
+
 static void *guest_thread(void *u)
 {
     SDL_Event e;
@@ -202,11 +224,13 @@ static void item_border(SDL_GPUTexture *t, uint32_t w, uint32_t h, const SDL_Rec
     float k = SDL_max((float)a->w / (float)w, (float)a->h / (float)h), dw = w * k, dh = h * k;
     item(t, w, h, a->x + (a->w - dw) / 2, a->y + (a->h - dh) / 2, dw, dh, 1, 0, a);
 }
+_Atomic int port_picture_h;                                  /* the game's picture on the screen, for the render scale "Screen" */
 static void item_frame(SDL_GPUTexture *t, uint32_t w, uint32_t h, const SDL_Rect *a, int stretch, int up)
 {
     float dw = (float)a->w, dh = (float)a->h;                /* 4:3, centred, on whole pixels */
     if (!stretch) { dw = dh * 4.0f / 3.0f; if (dw > (float)a->w) { dw = (float)a->w; dh = dw * 3.0f / 4.0f; } }
     dw = SDL_floorf(dw + 0.5f); dh = SDL_floorf(dh + 0.5f);
+    port_picture_h = (int)dh;
     item(t, w, h, a->x + SDL_floorf((a->w - dw) / 2), a->y + SDL_floorf((a->h - dh) / 2), dw, dh, 1, !up, a);
 }
 #define ID_GAME   0xF0000001u
@@ -706,7 +730,7 @@ static int child_main(int (*guest)(void))
     s_sh->hello = 1; port_share_wake(s_sh);
     while (run) {
         ShEvent s;
-        if (SDL_WaitEventTimeout(&e, 10)) do {
+        if (next_event(&e, 10)) do {
             if (e.type == s_ev_wake) s_wake = 0;
             else if (e.type == s_ev_done) run = 0;
         } while (SDL_PollEvent(&e));
@@ -792,7 +816,7 @@ int port_window_main(int (*guest)(void))
 #endif
     while (run) {
         if (port_touch_tick()) redraw = 1;
-        if (SDL_WaitEventTimeout(&e, 10)) do {
+        if (next_event(&e, 10)) do {
             if (e.type == s_ev_wake) { s_wake = 0; redraw = 1; continue; }
             if (e.type == s_ev_done) { run = 0; break; }
             if (e.type == SDL_EVENT_QUIT) { if (port_ui_root()) { PostMessageA(port_ui_root(), WM_CLOSE, 0, 0); continue; } run = 0; break; }

@@ -79,17 +79,20 @@ void ui_option_row(HDC dc, const UiFonts *f, const RECT *row, const char *label,
 void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int primary, int selected, int hover);
 
 /* Button prompts that match the device in use (mvc2_prompt.c): the keyboard, or an Xbox, PlayStation or Nintendo pad. */
-enum { PR_KEYS, PR_XBOX, PR_PS4, PR_PS5, PR_NINTENDO };
+enum { PR_KEYS, PR_XBOX, PR_PS4, PR_PS5, PR_NINTENDO, PR_RETRO };
 int  mvc2_prompt_style(void);        /* the device used last */
 int  mvc2_prompt_pad_style(void);    /* the pad used last (Xbox until one is): for what only a pad does */
 void mvc2_prompt_set(int style);
-void mvc2_prompt_key(void);          /* a key or a click: the keyboard */
+void mvc2_prompt_key(void);          /* a key: the keyboard */
+void mvc2_prompt_vk(unsigned vk);    /* the same, but not the on-screen MENU and ROOM buttons on Android */
+void mvc2_prompt_click(void);        /* a click: the keyboard, but not a finger on Android */
 void mvc2_prompt_poll(void);         /* the game's process: the pads */
 int  mvc2_face_swap(void);           /* face buttons swapped: bit 0 A and B, bit 1 X and Y (settings.ini [input] face_swap) */
 void mvc2_face_swap_set(int bits);
 extern int ui_face_swap;             /* the same, for the prompts: {A} shows the button pressed for A */
 /* A pad button's icon, by the Xbox name of its place (A bottom, B right, X left, Y top; LB RB LT RT START BACK DPAD),
  * or a key ("k:Esc"), centred on cy, h high, from x; its width. draw 0: only measures. */
+const char *ui_prompt_word(const char *tok, int style);   /* what the pad calls LB, RB, LT, RT, START, BACK */
 int  ui_prompt_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw);
 /* Text with icons in it: {A}, {LB}, {START}, {k:Enter}... DT_LEFT, DT_CENTER or DT_RIGHT; DT_VCENTER; DT_WORDBREAK
  * for more than one line. */

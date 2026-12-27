@@ -567,8 +567,8 @@ static void face(HDC dc, const UiFonts *f, int cx, int cy, int rad, int k, int s
     static const COLORREF XB[4] = { RGB(96, 200, 72), RGB(236, 64, 56), RGB(64, 150, 255), RGB(255, 206, 36) };
     static const COLORREF PS[4] = { RGB(124, 178, 232), RGB(255, 102, 102), RGB(255, 105, 240), RGB(64, 224, 176) };
     static const char XL[4] = { 'A', 'B', 'X', 'Y' }, NL[4] = { 'B', 'A', 'Y', 'X' };   /* Nintendo: by place too */
-    int ps = style == PR_PS4 || style == PR_PS5, nin = style == PR_NINTENDO;
-    COLORREF c = ps ? PS[k] : nin ? RGB(236, 238, 246) : XB[k];
+    int ps = style == PR_PS4 || style == PR_PS5, nin = style == PR_NINTENDO, retro = style == PR_RETRO;
+    COLORREF c = ps ? PS[k] : nin || retro ? RGB(236, 238, 246) : XB[k];
     int lw = ui_px(f, 2) > 1 ? ui_px(f, 2) : 1;
     HBRUSH br = CreateSolidBrush(RGB(14, 14, 22));
     HPEN pen = CreatePen(PS_SOLID, lw, c);
@@ -616,12 +616,26 @@ static int pill(HDC dc, const UiFonts *f, int x, int cy, int h, const char *text
 
 int ui_face_swap;
 
-int ui_prompt_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw)
+/* What a pad of this style calls a bumper, trigger, START or BACK; NULL for anything else. */
+const char *ui_prompt_word(const char *tok, int style)
 {
     static const char *const NAME[] = { "LB", "RB", "LT", "RT", "START", "BACK", "DPAD" };
     static const char *const XBW[] = { "LB", "RB", "LT", "RT", "MENU", "VIEW", "D-PAD" };
     static const char *const PSW[] = { "L1", "R1", "L2", "R2", "OPTIONS", "SHARE", "D-PAD" };
+    static const char *const REW[] = { "L1", "R1", "L2", "R2", "START", "SELECT", "D-PAD" };
     static const char *const NIW[] = { "L", "R", "ZL", "ZR", "+", "-", "D-PAD" };
+    int k;
+    for (k = 0; k < 7; k++)
+        if (!strcmp(tok, NAME[k])) {
+            if (k == 5 && style == PR_PS5) return "CREATE";
+            return style == PR_RETRO ? REW[k] : style == PR_NINTENDO ? NIW[k] : style == PR_PS4 || style == PR_PS5 ? PSW[k] : XBW[k];
+        }
+    return NULL;
+}
+
+int ui_prompt_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *tok, int style, int draw)
+{
+    const char *w;
     int k;
     if (!strncmp(tok, "k:", 2)) return pill(dc, f, x, cy, h, tok + 2, 1, draw);
     if (style == PR_KEYS) style = PR_XBOX;          /* a pad's button with the keyboard in use: the Xbox one */
@@ -632,12 +646,7 @@ int ui_prompt_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char *t
         if (draw) face(dc, f, x + h / 2, cy, h / 2, k, style);
         return h;
     }
-    for (k = 0; k < 7; k++)
-        if (!strcmp(tok, NAME[k])) {
-            const char *w = style == PR_NINTENDO ? NIW[k] : style == PR_PS4 || style == PR_PS5 ? PSW[k] : XBW[k];
-            if (k == 5 && style == PR_PS5) w = "CREATE";
-            return pill(dc, f, x, cy, h, w, 0, draw);
-        }
+    if ((w = ui_prompt_word(tok, style)) != NULL) return pill(dc, f, x, cy, h, w, 0, draw);
     return pill(dc, f, x, cy, h, tok, 0, draw);     /* anything else: its own word */
 }
 

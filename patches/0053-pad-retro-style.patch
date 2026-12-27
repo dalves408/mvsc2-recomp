@@ -1,0 +1,40 @@
+diff --git a/src/input/sdl3_pad.c b/src/input/sdl3_pad.c
+index d0c51ff..b9de77f 100644
+--- a/src/input/sdl3_pad.c
++++ b/src/input/sdl3_pad.c
+@@ -153,6 +153,26 @@ static int ready_locked(void)
+     return 1;
+ }
+ 
++/* A Retroid handheld's own buttons: its "Controller style" is Retro (their letters as on a Super Nintendo pad), and not
++ * Xbox. The system says which in persist.sys.gamepad.type: 0 Retro, 1 Xbox, 2 the pad is off. */
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++static int retro_style(SDL_Gamepad *g)
++{
++    static Uint64 at;
++    static int is;
++    char v[PROP_VALUE_MAX] = "";
++    if (SDL_GetGamepadVendor(g) != 0x2022) return 0;
++    if (!at || SDL_GetTicks() - at > 500) {             /* it can be changed while the game runs */
++        is = __system_property_get("persist.sys.gamepad.type", v) > 0 && v[0] == '0';
++        at = SDL_GetTicks() + 1;
++    }
++    return is;
++}
++#else
++#define retro_style(g) 0
++#endif
++
+ int sdl3pad_get_type(DWORD port)
+ {
+     int t = 0;
+@@ -170,7 +190,7 @@ int sdl3pad_get_type(DWORD port)
+         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+         case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+         case SDL_GAMEPAD_TYPE_GAMECUBE:                         t = 4; break;   /* XBOX_PAD_NINTENDO */
+-        default:                                                t = 1; break;   /* XBOX_PAD_XBOX: Xbox, and the rest */
++        default:                                                t = retro_style(s_pad[port]) ? 5 : 1; break;   /* XBOX_PAD_XBOX: Xbox, and the rest */
+         }
+     } else if (!port && s_touch)
+         t = 1;

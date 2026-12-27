@@ -130,6 +130,12 @@ Edit-Sub 'sub_00285ED0' 'mvc2_vblank_missed' {
   param($c)
   return (Sub1 $c '(/\* mvc2: no vblank wait while re-simulating \*/\r?\n)' ('$1    { extern int mvc2_vblank_missed(void); if (mvc2_vblank_missed()) { esp += 4; return; } } /* mvc2: a blank passed while the frame was made */' + "`n") 'late vblank')
 }
+# D3D's vertical blank routine acknowledges the interrupt and spins until the chip shows it gone. The chip does that at the
+# write; here another thread had to run first, often on this same core: 1.6 ms of every frame lost. Now done at the write.
+Edit-Sub 'sub_0028E6B0' 'xbox_VblankAckNow' {
+  param($c)
+  return (Sub1 $c '(    MEM32\(edi \+ 0x600100\) = ecx;\r?\n)' ('$1    { extern int xbox_VblankAckNow(void); xbox_VblankAckNow(); } /* mvc2: the ack takes effect at once */' + "`n") 'vblank ack')
+}
 # DirectSound's interrupt routine (sub_002B6FF1) takes the chip's notice that a voice ended and looks the sound up in its
 # table. On the console it runs the moment the notice is there. Here it can come after the game has let the sound go: the
 # entry is empty, and voice 0 passed the checks below with it (they read address 0) and crashed.

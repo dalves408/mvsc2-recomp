@@ -262,7 +262,7 @@ static void draw_dial(HDC dc, int x, int y, int d)
     static const COLORREF PSC[4] = { RGB(84, 140, 214), RGB(224, 72, 72), RGB(214, 76, 196), RGB(40, 180, 140) };
     static const COLORREF NIC[4] = { RGB(90, 96, 120), RGB(90, 96, 120), RGB(90, 96, 120), RGB(90, 96, 120) };
     int pst = mvc2_prompt_pad_style();
-    const COLORREF *KEYC = pst == PR_PS4 || pst == PR_PS5 ? PSC : pst == PR_NINTENDO ? NIC : XBC;   /* by the pad's colours */
+    const COLORREF *KEYC = pst == PR_PS4 || pst == PR_PS5 ? PSC : pst == PR_NINTENDO || pst == PR_RETRO ? NIC : XBC;   /* by the pad's colours */
     static const int DX[4] = { 0, 1, -1, 0 }, DY[4] = { 1, 0, 0, -1 };    /* A bottom, B right, X left, Y top */
     const double PI = 3.14159265358979;
     double cx = x + d / 2.0, cy = y + d / 2.0, R = d / 2.0 - 2, r0 = d * 0.15;
@@ -296,6 +296,7 @@ static void draw_dial(HDC dc, int x, int y, int d)
         for (k = 0; k < 4; k++) {
             char t[2] = { DIAL[i][k], 0 };
             int q = (ui_face_swap & 1) && k < 2 ? k ^ 1 : (ui_face_swap & 2) && k >= 2 ? 5 - k : k;   /* where its button is */
+            if (pst == PR_RETRO) q ^= 1;             /* A right, B bottom, X top, Y left */
             int lx = (int)(mx + DX[q] * off), ly = (int)(my + DY[q] * off), rr = (int)(R * 0.085);
             RECT r = { lx - rr - 4, ly - rr - 4, lx + rr + 4, ly + rr + 4 };
             if (caps && t[0] >= 'a' && t[0] <= 'z') t[0] = (char)(t[0] - 32);
@@ -766,7 +767,7 @@ chat:
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if (m == WM_KEYDOWN || m == WM_LBUTTONDOWN) mvc2_prompt_key();   /* typing: the keyboard's prompts */
+    if (m == WM_KEYDOWN) mvc2_prompt_key(); else if (m == WM_LBUTTONDOWN) mvc2_prompt_click();   /* typing: the keyboard's prompts */
     if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
         if (w == VK_RETURN) {
             char t[400];

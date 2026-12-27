@@ -459,7 +459,12 @@ static int addr_is_here(void)
     trimmed(s_addr_txt, a, sizeof a);
     return room_now() && !_stricmp(room_now(), a);
 }
-static const char *const SET_RES[3] = { "Original", "Medium", "High" };
+#ifdef __linux__                                    /* the port's renderer (port/src/render_gpu.c), Android too */
+#define RES_N 4
+#else
+#define RES_N 3
+#endif
+static const char *const SET_RES[4] = { "Original", "Medium", "High", "Screen" };
 static const char *const SET_OFFON[2] = { "Off", "On" };
 static const char *const SET_SPRITE[4] = { "Off", "xBR", "OmniScale", "ScaleFX" };
 static const char *const SET_LEVEL[3] = { "Off", "Low", "High" };
@@ -468,7 +473,7 @@ static const char *const SET_STRETCH[2] = { "Off (4:3)", "On (fills window)" };
 static int set_count(int i)
 {
     switch (i) {
-    case IT_RES: return 3;
+    case IT_RES: return RES_N;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
     case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: return 2;
@@ -1313,7 +1318,7 @@ static LRESULT CALLBACK win_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         mouse_move(-1, -1);
         return 0;
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
-        mvc2_prompt_key();
+        mvc2_prompt_click();
         mouse_click(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         return 0;
     }
@@ -1725,7 +1730,7 @@ static int key_hook(unsigned w, long l, int down)
 {
     int repeat = (l & (1L << 30)) != 0;
 
-    if (down && !s_from_pad) mvc2_prompt_key();     /* a key: the keyboard's prompts */
+    if (down && !s_from_pad) mvc2_prompt_vk(w);     /* a key: the keyboard's prompts */
 
     if (w == VK_F10) {                              /* the bot (mvc2_bot.c) */
         extern void mvc2_bot_toggle(void);
@@ -2240,7 +2245,7 @@ void mvc2_overlay_init(void)
 {
     s_scale = cfg_get("resolution_scale", 1);
     if (s_scale < 1) s_scale = 1;
-    if (s_scale > 3) s_scale = 3;
+    if (s_scale > RES_N) s_scale = RES_N;
     s_stretch = cfg_get("stretch", 0) != 0;
     s_vsync = cfg_get("vsync", 1) != 0;
     if (getenv("RECOMP_PRESENT_VSYNC"))             /* a developer's explicit choice */

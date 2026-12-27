@@ -97,6 +97,7 @@ set(GAME_SOURCES
     src/mvc2_panel.c
     src/mvc2_phone.c
     src/mvc2_prompt.c
+    src/mvc2_icons.c
     src/mvc2_find.c
     src/mvc2_fighters.c
     src/mvc2_bot_moves.c

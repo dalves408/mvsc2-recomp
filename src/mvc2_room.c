@@ -2703,13 +2703,13 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         toggle_fullscreen();
         return 0;
     case WM_KEYDOWN:                                          /* only while the game's window does not have the keyboard */
-        mvc2_prompt_key();
+        mvc2_prompt_vk((unsigned)w);
         if (w == VK_F11 && !(l & (1 << 30))) toggle_fullscreen();
         else if (w == VK_F2 && !(l & (1 << 30))) { extern void mvc2_panel_toggle(void); mvc2_panel_toggle(); }
         return 0;
     case WM_LBUTTONDOWN: {                                    /* the winner's choice (draw_decide) */
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) };
-        mvc2_prompt_key();
+        mvc2_prompt_click();
         if (board_up() && PtInRect(&s_dec_leave, p)) mvc2_room_ready(0);
         else if (board_up() && PtInRect(&s_dec_stay, p)) mvc2_room_ready(1);
         return 0;

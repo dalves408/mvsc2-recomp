@@ -8,6 +8,7 @@
 #include <SDL3/SDL.h>
 #include <math.h>
 #include "nv2a_backend.h"
+#include "mvc2_icons.h"
 #include "port.h"
 #include "render_gpu.h"
 #include "../shaders/spirv.h"
@@ -61,7 +62,9 @@ static SDL_GPUTransferBuffer *s_tb; static uint32_t s_tb_size;
 static SDL_GPUFence *s_rb_fence;
 static void rb_finish(void);
 static uint32_t s_frame, s_tick;
-static int s_ready, s_scale = 1, s_noalpha, s_resets, s_verbose;
+static float s_scale = 1.0f;                /* the picture's size over the game's own 640x480 */
+#define SZ(n) ((uint32_t)((float)(n) * s_scale + 0.5f))
+static int s_ready, s_noalpha, s_resets, s_verbose;
 static volatile int s_want_scale = 1, s_want_hires = 1, s_want_sf, s_want_smooth, s_want_sharpen;
 static int s_hires = 1;
 /* The sprite layer (gpu_backend.c explains it): with the F1 sprite filter on, a run of character sprites goes to a clear
@@ -238,7 +241,7 @@ static Rt *get_rt(const Nv2aSurface *s)
     if (f < 0) { f = lru; rt_release(&s_rt[f]); }
     r = &s_rt[f];
     if (!s->width || !s->height || s->width > 4096 || s->height > 4096) return NULL;
-    r->tex = port_gpu_texture(s->width * (uint32_t)s_scale, s->height * (uint32_t)s_scale, FMT, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1);
+    r->tex = port_gpu_texture(SZ(s->width), SZ(s->height), FMT, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1);
     if (!r->tex) return NULL;
     if (s_scale > 1) r->down = port_gpu_texture(s->width, s->height, FMT, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1);
     r->va = s->color_va; r->w = s->width; r->h = s->height; r->pitch = s->pitch; r->bpp = s->bytes_per_pixel; r->used = s_tick;
@@ -256,7 +259,7 @@ static Ds *get_ds(const Nv2aSurface *s, uint32_t va, Rt *rt)
     for (i = 0; i < MAX_DS; i++) if (s_ds[i].tex && s_ds[i].va == va && s_ds[i].w == s->width && s_ds[i].h == s->height) { s_ds[i].used = s_tick; return &s_ds[i]; }
     for (i = 0; i < MAX_DS; i++) { if (!s_ds[i].tex) { k = i; break; } if (k < 0 || s_ds[i].used < s_ds[k].used) k = i; }
     bury(s_ds[k].tex);
-    s_ds[k].tex = port_gpu_texture(s->width * (uint32_t)s_scale, s->height * (uint32_t)s_scale, s_dsfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, 1);
+    s_ds[k].tex = port_gpu_texture(SZ(s->width), SZ(s->height), s_dsfmt, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, 1);
     if (!s_ds[k].tex) return NULL;
     s_ds[k].va = va; s_ds[k].w = s->width; s_ds[k].h = s->height; s_ds[k].used = s_tick;
     c = cmd_new(C_CLEAR); c->rt = rt->tex; c->ds = s_ds[k].tex; c->w = s->width; c->h = s->height; c->flags = 3; c->zst = 0;
@@ -501,6 +504,23 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
     return e->tex;
 }
 
+/* The icons of the pad in use, for a draw of the game's button icons (mvc2_icons.c). */
+static SDL_GPUTexture *icons_tex(const Nv2aBatch *b, float *du, float *dv, float *k)
+{
+    static SDL_GPUTexture *tex;
+    static unsigned had;
+    unsigned serial = 0;
+    const uint32_t *px = mvc2_icons_for(b, (const uint8_t *)xbox_GetMemoryOffset(), s_frame, &serial, du, dv, k);
+    if (!px) return NULL;
+    if (!tex || had != serial) {
+        bury(tex);
+        if (!(tex = pool_take(ICONS_W, ICONS_H))) return NULL;
+        upload(tex, ICONS_W, ICONS_H, 0, px, ICONS_W * ICONS_H * 4);
+        had = serial;
+    }
+    return tex;
+}
+
 /* ---- what the game asks for --------------------------------------------------------------------- */
 
 static void play(int flip);
@@ -595,7 +615,8 @@ static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     Ds *ds;
     Cmd *c;
     Nv2aVertex *d;
-    SDL_GPUTexture *tex = s_white;
+    SDL_GPUTexture *tex = s_white, *itex;
+    float du = 0.0f, dv = 0.0f, dk = 1.0f;
     SDL_GPUSampler *smp;
     SDL_GPUGraphicsPipeline *pipe;
     uint32_t i, first = s_nv, kept = 0;
@@ -629,6 +650,12 @@ static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         u.textured = tex != s_white;
         u.flags = (s_noalpha ? 1u : 0u) | ((b->texture->use_mask & 1) ? 0u : 2u) | ((b->texture->use_mask & 2) ? 0u : 4u);
         u.tw = (float)b->texture->width; u.th = (float)b->texture->height;
+        if (b->texture->color == 0x0B && b->texture->width >= 256 && (itex = icons_tex(b, &du, &dv, &dk)) != NULL) {
+            tex = itex;
+            u.tw = ICONS_TW; u.th = ICONS_TH;
+            for (i = 0; i < kept; i++) { d[i].u = (d[i].u - du) * dk; d[i].v = (d[i].v - dv) * dk; }
+            smp = get_sampler(b->texture->filter, 3, 3);
+        }
     } else smp = get_sampler(0, 3, 3);
     /* Character sprites: the 128x128 sheets the game rewrites as it goes, alpha-blended onto a full-screen target. */
     if (s_sf && b->texture && b->texture->color == 0x0B && b->texture->width == 128 && b->texture->height == 128
@@ -804,9 +831,9 @@ static void play(int flip)
         if (!rp && cf && (!c || clr || c->kind == C_SEED || c->kind == C_FILTER || c->rt != prt || c->ds != pds)) goto pass_open;     /* a clear nobody drew after */
         if (rp && (!c || clr || c->kind == C_SEED || c->kind == C_FILTER || c->rt != prt || c->ds != pds)) { SDL_EndGPURenderPass(rp); rp = NULL; prt = pds = NULL; }
         if (!c) break;
-        if (c->kind == C_SEED) { blit(cb, c->tex, c->w, c->h, c->rt, c->w * (uint32_t)s_scale, c->h * (uint32_t)s_scale); continue; }
+        if (c->kind == C_SEED) { blit(cb, c->tex, c->w, c->h, c->rt, SZ(c->w), SZ(c->h)); continue; }
         if (c->kind == C_FILTER) {
-            port_sprite_filter(cb, s_sf_tex, SF_W, SF_H, c->rt, c->w * (uint32_t)s_scale, c->h * (uint32_t)s_scale, s_sf, s_smooth, s_sharpen);
+            port_sprite_filter(cb, s_sf_tex, SF_W, SF_H, c->rt, SZ(c->w), SZ(c->h), s_sf, s_smooth, s_sharpen);
             continue;
         }
         if (clr) { prt = c->rt; pds = c->ds; cf = c->flags; cargb = c->argb; czst = c->zst; continue; }
@@ -829,8 +856,8 @@ pass_open:
                     SDL_GPUBufferBinding bb = { s_vb, 0 };
                     float su[4] = { (float)c->w, (float)c->h, 0, 0 };
                     /* half a pixel right and down, as gpu_backend.c: the NV2A's pixel centres are on whole numbers */
-                    SDL_GPUViewport vp = { 0.5f * (float)s_scale, 0.5f * (float)s_scale, (float)(c->w * (uint32_t)s_scale), (float)(c->h * (uint32_t)s_scale), 0.0f, 1.0f };
-                    SDL_Rect sc = { 0, 0, (int)(c->w * (uint32_t)s_scale), (int)(c->h * (uint32_t)s_scale) };
+                    SDL_GPUViewport vp = { 0.5f * (float)s_scale, 0.5f * (float)s_scale, (float)(SZ(c->w)), (float)(SZ(c->h)), 0.0f, 1.0f };
+                    SDL_Rect sc = { 0, 0, (int)(SZ(c->w)), (int)(SZ(c->h)) };
                     if (c->layer) {
                         vp.x = 0.5f * (float)SF_W / (float)c->w; vp.y = 0.5f * (float)SF_H / (float)c->h; vp.w = (float)SF_W; vp.h = (float)SF_H;
                         sc.w = (int)SF_W; sc.h = (int)SF_H;
@@ -855,7 +882,7 @@ pass_open:
     if (flip) {
         for (j = 0; j < MAX_RT; j++) if (s_rt[j].tex && s_rt[j].va == g_nv2a_flip_va) { show = &s_rt[j]; break; }
         if (show && show->shown_dirty) {
-            uint32_t w = show->w * (uint32_t)s_scale, h = show->h * (uint32_t)s_scale;
+            uint32_t w = SZ(show->w), h = SZ(show->h);
             if (s_img[s_iback].w != w || s_img[s_iback].h != h) {
                 if (s_img[s_iback].tex) SDL_ReleaseGPUTexture(g_port_gpu, s_img[s_iback].tex);
                 s_img[s_iback].tex = port_gpu_texture(w, h, FMT, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, 1);
@@ -870,7 +897,7 @@ pass_open:
             r->dirty = 0;
             if (r->sampled + 2 >= s_frame) continue;
             if (!r->rb && !(r->rb = port_download_buffer(g_port_gpu, r->w * r->h * 4))) continue;
-            if (r->down) blit(cb, r->tex, r->w * (uint32_t)s_scale, r->h * (uint32_t)s_scale, r->down, r->w, r->h);
+            if (r->down) blit(cb, r->tex, SZ(r->w), SZ(r->h), r->down, r->w, r->h);
             r->pend = 1; r->pva = r->va; r->ppitch = r->pitch; r->pbpp = r->bpp; nrb++;
         }
         if (nrb) {
@@ -902,6 +929,7 @@ static void g_flip(void)
 {
     static uint64_t last; static uint32_t lf;
     int i;
+    float want = s_scale;
     if (!s_ready) return;
     s_frame++; s_tick++;
     if (s_dh > 0) { fprintf(stderr, "[DH] %u %u %016llX %016llX %016llX %016llX\n", s_frame, s_dh_n, (unsigned long long)s_dh_v, (unsigned long long)s_dh_t[0], (unsigned long long)s_dh_t[1], (unsigned long long)s_dh_t[2]); s_dh_v = 0; memset(s_dh_t, 0, sizeof s_dh_t); s_dh_n = 0; }
@@ -916,11 +944,20 @@ static void g_flip(void)
     for (i = 0; i < s_npool; i++) if (s_pool[i].f + 300 < s_frame) { SDL_ReleaseGPUTexture(g_port_gpu, s_pool[i].tex); s_pool[i--] = s_pool[--s_npool]; }
     { extern void mvc2_overlay_flip_wait(void); mvc2_overlay_flip_wait(); }
     { extern void port_background_wait(void); port_background_wait(); }
-    if (s_want_scale != s_scale && s_want_scale >= 1 && s_want_scale <= 8) {
+    {   /* 4, "Screen": as many lines as the picture has on the screen, so nothing is drawn that is not shown. A size that
+         * is still changing (the room's panel, the screen turned) waits until it has settled. */
+        static int had, still;
+        extern _Atomic int port_picture_h;
+        int h = port_picture_h;
+        still = h == had ? still + 1 : 0; had = h;
+        if (s_want_scale != 4) want = (float)s_want_scale;
+        else if (h > 0 && still >= 20) want = SDL_clamp((float)h / 480.0f, 1.0f, 4.5f);
+    }
+    if (want != s_scale && want >= 1.0f) {
         for (i = 0; i < MAX_RT; i++) rt_release(&s_rt[i]);
         for (i = 0; i < MAX_DS; i++) { bury(s_ds[i].tex); memset(&s_ds[i], 0, sizeof s_ds[i]); }
-        s_scale = s_want_scale; s_resets++;
-        fprintf(stderr, "[GPU] render scale %dx\n", s_scale);
+        s_scale = want; s_resets++;
+        fprintf(stderr, "[GPU] render scale %.2fx\n", s_scale);
     }
     if (s_verbose && SDL_GetTicks() - last >= 2000) {
         uint64_t t = SDL_GetTicks();
