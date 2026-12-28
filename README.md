@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="resources/readme/banner.jpg" alt="MvC2 Recomp: Marvel vs. Capcom 2, native, with rollback online" width="100%">
+<img src="resources/readme/banner.jpg" alt="MvC2 Recomp: Marvel vs. Capcom 2, native on Windows, Linux and Android, with rollback online" width="100%">
 
 **Marvel vs. Capcom 2 (Original Xbox, NTSC-U), recompiled to a native program for Windows, Linux and Android.** Not an emulator: the game's own code runs directly on your CPU.
 
@@ -20,7 +20,7 @@
 </tr>
 </table>
 
-<div align="center"><sub>Version 1.1.0 with High render scale, the ScaleFX sprite filter and the optional hi-res stages.</sub></div>
+<div align="center"><sub>High render scale, the ScaleFX sprite filter and the optional hi-res stages.</sub></div>
 
 > [!IMPORTANT]
 > **This repo has no game data.** You need your own copy of the game, serial CC-007. The repo does not contain the disc image, the game's files, `default.xbe`, the C code generated from the game, or a built game.
@@ -99,6 +99,20 @@ Put `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks.
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+### 📱 Windows, Linux and Android
+The same game on a PC, a tablet, a phone or a handheld, and they all play each other online. [On Android.](#on-android)
+
+</td>
+<td valign="top">
+
+### 🤖 A room of your own
+Host a room on Windows, Linux, a Raspberry Pi or Docker, and run it from its web page: usage, pings, bots and updates. [How to.](#hosting-a-room)
+
+</td>
+</tr>
 </table>
 
 ### Sprite filters
@@ -118,12 +132,31 @@ Press **F1** in the game for the picture, the sound, the controls and online pla
 </tr>
 </table>
 
+### On Android
+
+Play with a controller or on the touch screen. **MENU** opens the settings.
+
+<img src="resources/readme/android-fight.jpg" alt="A fight on an Android tablet: the stick on the left, the buttons on the right, MENU in the corner" width="100%">
+
+<table>
+<tr>
+<td width="56%"><img src="resources/readme/android-touch-editor.jpg" alt="The touch control editor: Smaller, Bigger, Remove, Reset and Done, with LB and RB to add" width="100%"></td>
+<td width="44%"><img src="resources/readme/android-menu.jpg" alt="The GAME tab on Android: on-screen controls, screen rotation, Edit touch controls, Report a problem and Open music folder" width="100%"></td>
+</tr>
+<tr>
+<td align="center"><sub>Move, resize, add or remove any control</sub></td>
+<td align="center"><sub>Screen rotation, problem reports and your music folder in the GAME tab</sub></td>
+</tr>
+</table>
+
+The on-screen controls can be turned off in the GAME tab. **Open border folder**, for your own art beside the picture, is in the VIDEO tab.
+
 <details>
 <summary><b>The full feature list</b></summary>
 
 - Online play with rollback netcode: rooms with a line, spectators and chat, a public room, your own room server, or a direct match with a friend (see Playing online).
 - Direct3D 11 rendering on Windows and Vulkan on Linux and Android, with three render scales: Original, Medium and High (and Screen on Linux and Android, which matches the display).
-- On Android, on-screen controls you can move, resize, add and remove: **Edit touch controls** in the GAME tab. They can also be turned off.
+- On Android, on-screen controls you can move, resize, add, remove or turn off (see On Android).
 - An upscaler (Lanczos resampling and contrast-adaptive sharpening) for when the picture is shown larger than it is drawn.
 - Sprite filters for the characters: xBR, OmniScale or ScaleFX, with optional smoothing and sharpening. Stages are left alone.
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
@@ -188,9 +221,24 @@ For two players without a room: in the **DIRECT** tab, one hosts and the other j
 
 Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** from the Start menu (`mvc2_server.exe`): it runs in the notification area, and its menu opens the web page with the room's settings, players and chat tools. For players outside your network, forward port **7400, TCP and UDP**, to that PC. Never forward 7401, the web page's port. The releases also have the server for Linux as an AppImage (x86-64, and ARM for a Raspberry Pi), and as a Docker image, `ghcr.io/dalves408/mvc2-lobby`.
 
-The web page also shows how much of the PC and network the server uses and each player's ping, can add bots to the room, sets which stages matches are played on, and tells you when a newer server is out.
-
 <img src="resources/readme/server-page.jpg" alt="The web page of a room server: the match on, and everyone in the room" width="100%">
+
+**Usage** shows how busy the room is, what it takes from the PC and the network, and every player's ping. Click a player for a graph of theirs.
+
+<table>
+<tr>
+<td width="50%"><img src="resources/readme/server-usage.jpg" alt="The Usage page: players, matches, ping, traffic and memory, with charts" width="100%"></td>
+<td width="50%"><img src="resources/readme/server-pings.jpg" alt="The Usage page's list of players: time, matches, wins, and their ping now, on average and at its highest" width="100%"></td>
+</tr>
+</table>
+
+**Bots** adds computer players to the room. People always go first in the line, and the bots learn from every fight. A server on Linux can run them itself, with its own copy of the game and its game files; a server on Windows can use bots that run on a Linux PC.
+
+<img src="resources/readme/server-bots.jpg" alt="The Bots page: how many, when they play, their level, and their results" width="100%">
+
+**Settings** has the room's rules, which stages matches are played on, the chat's limits and hidden words, and **Updates**, which tells you when a newer server is out.
+
+<div align="center"><sub>Demo rooms, with bots and simulated players.</sub></div>
 
 ### What others can see
 
@@ -206,7 +254,7 @@ The web page also shows how much of the PC and network the server uses and each 
 | Backspace | Back | | W A S D | Left stick |
 | Z / X / C / V | A / B / X / Y | | Left Shift / Left Ctrl | Left / Right thumb click |
 
-The keyboard always counts as player 1, alongside any controller. The keys above are the defaults: the Controls tab of the settings program (`config.exe`, "Marvel vs. Capcom 2 Settings" in the Start menu) gives each Xbox control a key and an alternate key.
+The keyboard always counts as player 1, alongside any controller. The keys above are the defaults. On Windows, the Controls tab of the settings program (`config.exe`, "Marvel vs. Capcom 2 Settings" in the Start menu) gives each Xbox control a key and an alternate key.
 
 To choose which button does which move, open F1 and the **CONTROLS** tab: pick a move, then press the button you want for it. **Swap buttons** there trades A with B, X with Y, or both, for a controller that has them the other way round. In an online room these settings go with you, whichever side you play.
 
@@ -240,7 +288,7 @@ Your save isn't changed. The game still records only what you've bought yourself
 
 ## Custom music
 
-Put songs in the `music` folder beside the game, each named after the track it replaces (`menu.ogg`, `select.mp3`, `stage_01.wav` and so on); `music\README.txt` lists the names. To find a track's name, open the F1 menu while it plays: the red strip at the top shows it (for example `MUSIC: STAGE_05`).
+Put songs in the `music` folder beside the game (on Android, choose **Open music folder** in the menu's GAME tab), each named after the track it replaces (`menu.ogg`, `select.mp3`, `stage_01.wav` and so on); `music\README.txt` lists the names. To find a track's name, open the F1 menu while it plays: the red strip at the top shows it (for example `MUSIC: STAGE_05`).
 
 Songs can be any sample rate, mono or stereo. At start the game converts them to ADX, the format of its own tracks, and plays them in place of the originals; your game files are not changed. A song loops when the track it replaces loops, from its start or from `loop_start` in `music\music.ini` (or an `.ogg` file's `LOOPSTART` tag). The converted songs are kept in `data\music_cache`, so only the first start after you add or change a song takes longer.
 
@@ -250,7 +298,8 @@ Each run writes a log to `data\logs` in the game's folder (the last 20 runs are 
 
 - **RecompLauncher:** its report button sends the newest log for you.
 - **Android:** choose **Report a problem** in the menu's GAME tab. It gathers the logs, with names and addresses taken out, into one file to share or attach to the issue.
-- **Otherwise:** click **Report a problem** in the settings program (`config.exe`). It opens the logs folder with the newest log selected, and a new [GitHub issue](https://github.com/dalves408/mvsc2-recomp/issues) already filled in with the game version and your PC details. Say what happened, drag the log onto the page and submit it. GitHub needs a free account.
+- **Linux:** attach the newest file from `MvC2Recomp/data/logs` to a new [GitHub issue](https://github.com/dalves408/mvsc2-recomp/issues), and say what happened.
+- **Windows:** click **Report a problem** in the settings program (`config.exe`). It opens the logs folder with the newest log selected, and a new [GitHub issue](https://github.com/dalves408/mvsc2-recomp/issues) already filled in with the game version and your PC details. Say what happened, drag the log onto the page and submit it. GitHub needs a free account.
 
 Report soon after the problem: after about 20 more matches or starts, the log will be gone.
 
@@ -335,10 +384,10 @@ cmake --build build_lobby --config Release
 <details>
 <summary><b>How the recompilation runs, and what is where in this repo</b></summary>
 
-The Xbox executable is disassembled and translated to C, then built with MSVC against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads.
+The Xbox executable is disassembled and translated to C, then built against a small runtime that stands in for the Xbox kernel, the NV2A GPU, the sound hardware and the USB pads.
 
 1. The [xboxrecomp](https://github.com/sp00nznet/xboxrecomp) toolkit parses the XBE, finds its functions and translates them to C.
-2. The game writes NV2A pushbuffers directly. The toolkit's executor decodes them on its own thread and runs the game's vertex programs, and `src/gpu_backend.c` draws the result with Direct3D 11.
+2. The game writes NV2A pushbuffers directly. The toolkit's executor decodes them on its own thread and runs the game's vertex programs, and `src/gpu_backend.c` draws the result with Direct3D 11 on Windows. Linux and Android use Vulkan.
 3. The window presents each frame on its own thread, so the display cannot hold up the game.
 4. Input is an emulated Xbox USB gamepad, fed from SDL3 controllers and the keyboard.
 5. Online, both PCs run the same game from the same inputs. When the other player's arrive late, the game goes back a few frames and runs them again with the right ones (rollback). Spectators run it too, from the inputs the server passes on.
@@ -347,6 +396,7 @@ The Xbox executable is disassembled and translated to C, then built with MSVC ag
 | Path | Contents |
 |---|---|
 | `src/` | Entry point, renderer, menus, netplay and the room's window, hand-written overrides |
+| `port/` | The Linux and Android versions: window, sound, touch controls and packaging |
 | `lobby/` | The room server, its web page, its tests, and the Linux and Docker packaging |
 | `patches/` | Changes to the xboxrecomp toolkit, applied in order |
 | `config/` | Extra function entry points for the recompiler |
