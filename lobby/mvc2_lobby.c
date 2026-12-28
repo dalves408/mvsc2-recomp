@@ -282,6 +282,15 @@ typedef struct {
                            * always that one; several ("1,4,7"), one of them at random each match */
     /* the room's own bots (lobby_bots.c) */
     int bots, bot_level, bots_ranked;
+    int bots_upto;        /* a bot lines up only while 1 to this many people wait (1: for one with nobody to play); 0: always */
+    int bots_below;       /* a bot lines up only while fewer people than this are here; 0: no limit */
+    int bots_wait;        /* seconds people have to line up first, after a match of theirs, before a bot does */
+    int bots_from, bots_to;       /* they play from this hour to that one, the server's clock; the same: all day */
+    int bots_row, bots_rest;      /* after this many matches in a row with people (0: no limit) they rest this many minutes */
+    int bots_ask;         /* 1: a bot plays only who asked for it in the chat with !bot */
+    int bots_adapt;       /* 1: a bot's level follows who it plays (kept for each person, bots_people.txt): */
+    int bots_start, bots_down, bots_up;   /* the first level; down one after so many wins in a row; when it loses: 0 stays, 1 up one, 2 back to the first */
+    char bots_chars[180]; /* the characters they pick from, "0,4,7"; empty: any */
     char bots_when[16], bot_program[400];
     int update_check;     /* 1: looks on GitHub once a day for a newer version (lobby_update.c) */
 } Settings;
@@ -289,6 +298,7 @@ static Settings S;
 /* The game's stage numbers (mvc2_bot.c, mvc2_stage_set): 0-16. Its own stage menu has 0-7 and 11 without unlocks;
  * unlocking adds 9, 10 and 12-16, and 8 comes with a game option. Each one plays (the web UI names them). */
 #define NSTAGES 17
+#define NCHARS  59               /* the characters, numbered as in the web UI's list */
 #define STAGES_ALL  ((1 << NSTAGES) - 1)
 #define STAGES_BASE 0x08FF
 
@@ -322,6 +332,9 @@ static void settings_defaults(void)
     S.chat_no_links = 1;
     S.chat_filter = 1;
     S.bot_level = 6;
+    S.bots_wait = 15;
+    S.bots_start = 10; S.bots_down = 3; S.bots_up = 1;
+    S.bots_rest = 5;
     S.update_check = 1;
     snprintf(S.bots_when, sizeof S.bots_when, "people");
 }
@@ -355,9 +368,18 @@ static void settings_save(void)
             S.chat_burst, S.chat_window, S.chat_repeat_secs, S.chat_max_len, S.chat_strikes, S.chat_mute_mins, S.chat_no_links, S.chat_filter);
     fprintf(f, "# the room's own bots: how many, when (people: while someone is here, always, alone: while fewer than two people are),\n"
                "# a new one's level (1-10), whether their matches count in the rankings, and the game that plays them (a Linux build\n"
-               "# with its game files; empty: mvc2_recomp beside this server)\n");
+               "# with its game files; empty: mvc2_recomp beside this server)\n"
+               "# bots_upto: a bot lines up only while at least one and at most this many people wait to play, and steps out when more do\n"
+               "# (1: only for one person with nobody to play; 0: whenever it can);\n"
+               "# bots_below: a bot lines up only while fewer people than this are here (0: however many);\n"
+               "# bots_wait: seconds a bot waits after a match with a person in it before it lines up, so that people can first;\n"
+               "# bots_from, bots_to: the hours they play, by this server's clock (0-23; the same: all day); bots_row: after this many\n"
+               "# matches in a row with people (0: no limit) they rest bots_rest minutes; bots_ask=1: only for who writes !bot in the chat;\n"
+               "# bots_adapt=1: the level follows each person: from bots_start, one down when the bot has won bots_down in a row,\n"
+               "# and when it loses, bots_up: 0 stays, 1 one up, 2 back to bots_start. bots_chars: characters they pick from (0-58; empty: any)\n");
     fprintf(f, "# update_check=1 looks on GitHub once a day for a newer version of the server; it is only put in from the web UI\nupdate_check=%d\n", S.update_check);
-    fprintf(f, "bots=%d\nbots_when=%s\nbot_level=%d\nbots_ranked=%d\nbot_program=%s\n", S.bots, S.bots_when, S.bot_level, S.bots_ranked, S.bot_program);
+    fprintf(f, "bots=%d\nbots_when=%s\nbot_level=%d\nbots_ranked=%d\nbots_upto=%d\nbots_below=%d\nbots_wait=%d\nbots_from=%d\nbots_to=%d\nbots_row=%d\nbots_rest=%d\nbots_ask=%d\nbots_adapt=%d\nbots_start=%d\nbots_down=%d\nbots_up=%d\nbots_chars=%s\nbot_program=%s\n", S.bots, S.bots_when, S.bot_level, S.bots_ranked, S.bots_upto, S.bots_below, S.bots_wait,
+            S.bots_from, S.bots_to, S.bots_row, S.bots_rest, S.bots_ask, S.bots_adapt, S.bots_start, S.bots_down, S.bots_up, S.bots_chars, S.bot_program);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -384,6 +406,35 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "bots")) S.bots = clampi(atoi(v), 0, ROOM_LIMIT - 1);
     else if (!strcmp(k, "bot_level")) S.bot_level = clampi(atoi(v), 1, 10);
     else if (!strcmp(k, "bots_ranked")) S.bots_ranked = atoi(v) != 0;
+    else if (!strcmp(k, "bots_upto")) S.bots_upto = clampi(atoi(v), 0, ROOM_LIMIT);
+    else if (!strcmp(k, "bots_from")) S.bots_from = clampi(atoi(v), 0, 23);
+    else if (!strcmp(k, "bots_to")) S.bots_to = clampi(atoi(v), 0, 23);
+    else if (!strcmp(k, "bots_row")) S.bots_row = clampi(atoi(v), 0, 100);
+    else if (!strcmp(k, "bots_rest")) S.bots_rest = clampi(atoi(v), 1, 240);
+    else if (!strcmp(k, "bots_ask")) S.bots_ask = atoi(v) != 0;
+    else if (!strcmp(k, "bots_adapt")) S.bots_adapt = atoi(v) != 0;
+    else if (!strcmp(k, "bots_start")) S.bots_start = clampi(atoi(v), 1, 10);
+    else if (!strcmp(k, "bots_down")) S.bots_down = clampi(atoi(v), 1, 20);
+    else if (!strcmp(k, "bots_up")) S.bots_up = clampi(atoi(v), 0, 2);
+    else if (!strcmp(k, "bots_chars")) {         /* character numbers, each once, in order */
+        uint8_t on[NCHARS] = { 0 };
+        const char *q = v;
+        char out[sizeof S.bots_chars] = "";
+        int i, n = 0;
+        while (*q) {
+            char *e;
+            long ch;
+            if (*q == ',' || *q == ' ') { q++; continue; }
+            ch = strtol(q, &e, 10);
+            if (e == q || ch < 0 || ch >= NCHARS) return 0;
+            on[ch] = 1;
+            q = e;
+        }
+        for (i = 0; i < NCHARS; i++) if (on[i]) n += snprintf(out + n, sizeof out - (size_t)n, "%s%d", n ? "," : "", i);
+        snprintf(S.bots_chars, sizeof S.bots_chars, "%s", out);
+    }
+    else if (!strcmp(k, "bots_below")) S.bots_below = clampi(atoi(v), 0, ROOM_LIMIT);
+    else if (!strcmp(k, "bots_wait")) S.bots_wait = clampi(atoi(v), 0, 300);
     else if (!strcmp(k, "bots_when")) {
         if (strcmp(v, "people") && strcmp(v, "always") && strcmp(v, "alone")) return 0;
         snprintf(S.bots_when, sizeof S.bots_when, "%s", v);
@@ -577,6 +628,7 @@ typedef struct {
     uint64_t t_away;
     char buttons[10];        /* its Button Config (9 hex digits); empty: the game's defaults */
     int bot;                 /* one of the room's bots (lobby_bots.c) */
+    int bot_told;            /* it was told how to ask for a bot (bots_ask) */
     char bname[NAME_LEN + 1];  /* the name it is kept under: the one asked for (without a clash number) */
 } Client;
 
@@ -722,6 +774,11 @@ static void server_say(const char *fmt, ...)
 /* lobby_bots.c */
 static int is_bot(int num);
 static int bots_may_start(void);
+static int bots_may_line(void);
+static void bots_line(void);
+static void bots_match_starts(void);
+static int bots_asked(Client *c, const char *t);
+static void bots_brain_send_all(void);
 static void bots_match_over(int winner_side, const char *result);
 static int bots_make_room(void);
 static const char *bot_check(Client *c, const char *key, char *name, size_t n);
@@ -951,6 +1008,7 @@ static void match_try_start(void)
         snprintf(g_m.buttons[k], sizeof g_m.buttons[k], "%s", pc[k]->buttons[0] ? pc[k]->buttons : BUTTONS_DEFAULT);
     }
     g_m.id = ++S.match_seq;
+    bots_match_starts();
     g_m.stage = stage_draw();
     settings_save();
     g_m.state = MS_STARTING;
@@ -1134,6 +1192,7 @@ static int act_set(const char *k, const char *v, const char *by)
     if (!strcmp(k, "match_seq") || !strcmp(k, "paused") || !setting_set(k, v)) return 0;
     settings_save();
     action_log(by, "set %s to %s", k, v);
+    if (!strcmp(k, "bots_chars")) bots_brain_send_all();
     g_dirty = 1;
     return 1;
 }
@@ -1651,6 +1710,7 @@ static void on_chat(Client *c, const char *text)
         chat_strike(c, why);
         return;
     }
+    if (bots_asked(c, t)) return;
     if (S.chat_no_links && has_link(t)) {
         chat_strike(c, "Links aren't allowed in chat");
         return;
@@ -1836,7 +1896,7 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     else if (!c->num) ;                                  /* nothing else before the hello */
     else if (type == 'R') {
         if (g_champ == c->num) { if (g_champ_until) { g_champ_until = 0; g_dirty = 1; } }   /* the winner plays on, now */
-        else if (!in_match(c->num)) line_add(c->num);
+        else if (!in_match(c->num) && (!c->bot || bots_may_line())) line_add(c->num);   /* a bot asks again and again */
     } else if (type == 'U') {
         if (g_champ == c->num) { g_champ = 0; server_say("%s leaves the queue as the winner", c->name); g_dirty = 1; }
         line_remove(c->num);
@@ -2368,6 +2428,7 @@ static void tick(void)
     } else if (g_m.state != MS_NONE && g_m.t_report && now - g_m.t_report > REPORT_WAIT_MS) {
         match_end(-1, "void-one-result");
     }
+    bots_line();
     match_try_start();
     if ((g_dirty && now - t_room >= 250) || now - t_room > PING_MS) { send_room(); t_room = now; }   /* at most 4 a second */
 }

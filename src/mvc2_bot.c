@@ -853,8 +853,24 @@ static int pick_score(int c, int m, const int *mine, int nmine, const int *their
     return score * 8 + (int)(pk_rnd() % 6);                    /* a little variety between close choices */
 }
 
+/* MVC2_BOT_CHARS="0,4,7" (a room's bots_chars setting): the characters to pick from, by number; empty: any. */
+static int chars_listed(int c)                                 /* c < 0: whether there is a list */
+{
+    const char *v = getenv("MVC2_BOT_CHARS");
+    char *e;
+    if (!v || !*v) return c >= 0;
+    if (c < 0) return 1;
+    for (; *v; v = e) {
+        long k = strtol(v, &e, 10);
+        if (e == v) e++;
+        else if (k == c) return 1;
+    }
+    return 0;
+}
+
 static int pick_choose(int sd, int m)
 {
+    int pass;                                                  /* with a list: from it, then without the rests, then any */
     int mine[3], theirs[3], nm = 0, nt = 0, i, best = -1, bs = -1000000, c;
     char why[160], bwhy[160] = "";
     for (i = 0; i < 3; i++) {
@@ -862,12 +878,14 @@ static int pick_choose(int sd, int m)
         if (GP(SEL_PICKS + (uint32_t)(1 - sd))[0] >> i & 1) theirs[nt++] = member(1 - sd, i)[1];
     }
     rot_load();
+    for (pass = 0; pass < (chars_listed(-1) ? 3 : 1) && best < 0; pass++)
     for (c = 0; c < 64; c++) {
         int s, dup = 0, rp;
         char rw[48];
         if (!team_known(c) || grid_cell(c) < 0) continue;
         for (i = 0; i < nm; i++) if (mine[i] == c) dup = 1;
-        if (dup || rot_rests(c)) continue;                       /* on the team too often lately: it rests */
+        if (pass < 2 && !chars_listed(c)) continue;
+        if (dup || (pass != 1 && rot_rests(c))) continue;                       /* on the team too often lately: it rests */
         s = pick_score(c, m, mine, nm, theirs, nt, why, sizeof why);
         rp = rot_points(c, rw, sizeof rw);
         s += rp * 8;

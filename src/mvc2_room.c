@@ -999,6 +999,9 @@ static uint32_t s_ib_match;
 static void inputs_keep(const uint8_t *d, size_t n)
 {
     uint32_t id, len = (uint32_t)n;
+#ifdef MVC2_BOT_ONLY
+    return;                                                   /* it never watches */
+#endif
     if (n < 12) return;
     memcpy(&id, d, 4);
     if (id != s_ib_match) { s_ib_match = id; s_ib_n = 0; }
@@ -1051,6 +1054,10 @@ static void bot_from_server(const char *d, size_t n)
     if (!s_bot_key[0] || !b) return;
     b += 2;
     if (kv_get(d, "level", v, sizeof v)) _putenv_s("MVC2_BOT_LEVEL", v);
+    {
+        char ch[200];                                     /* the characters it picks from; none sent: any */
+        _putenv_s("MVC2_BOT_CHARS", kv_get(d, "chars", ch, sizeof ch) ? ch : "");
+    }
     bot_file(path, sizeof path, "bot_brain.txt");
     snprintf(tmp, sizeof tmp, "%s.new", path);
     if ((f = fopen(tmp, "wb")) == NULL) return;
@@ -1512,6 +1519,13 @@ static void start_game(const char *extra)
     LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
     SIZE_T sz = 0;
     int nh = 0, i, ok = 0;
+#ifdef MVC2_BOT_ONLY                                          /* a game runs only for the bot's own matches */
+    if (!strstr(extra, "--lobby-match ")) {
+        s_match_arg = s_watch_arg = 0; s_side_arg = 0;
+        s_next_set = 0; s_fallback[0] = 0; s_fallback_t = 0; s_fallback_play = 0;
+        return;
+    }
+#endif
     s_game_t = GetTickCount();
     win_cover();
     if (!s_cover) { s_cover = 1; s_cover_from = s_cover_t = s_game_t; }

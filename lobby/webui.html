@@ -561,8 +561,13 @@ async function sendBrain(text, mode) {
   let j = {}; try { j = await r.json(); } catch (e) {}
   if (!r.ok) throw new Error(j.error || 'error ' + r.status);
 }
+let botCharsOpen = false;
 function botsTab(m) {
   const B = S.bots, own = B.list.filter(b => !b.away), away = B.list.filter(b => b.away), br = B.brain;
+  const opt = (v, cur, text) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${text}</option>`, nums = (a, b) => Array.from({ length:Math.max(0, b - a + 1) }, (_, i) => a + i);
+  const chars = B.chars ? B.chars.split(',').map(Number) : [], shift = -new Date().getTimezoneOffset() - B.utc;     // the server's clock to this browser's
+  const hrs = cur => nums(0, 23).map(h => [((h * 60 + shift) % 1440 + 1440) % 1440, h]).sort((a, b) => a[0] - b[0])
+    .map(([t, h]) => opt(h, cur, new Date(2000, 0, 1, Math.floor(t / 60), t % 60).toLocaleTimeString([], { hour:'numeric', minute:'2-digit' }))).join('');
   const row = (b, off) => `<tr><td><b>${esc(b.name)}</b></td><td><select data-lv="${b.id}" style="width:72px;min-height:32px;padding:3px 6px">${lvls(b.level)}</select></td>
     <td>${off ? 'off' : esc(b.state)}</td><td class="num">${b.w} - ${b.l}</td><td class="num">${b.bw} - ${b.bl}</td>
     <td><button class="small" data-rn="${b.id}">Rename</button> ${b.away ? `<button class="small" data-key="${b.id}">Set up</button> ` : ''}<button class="small danger" data-rm="${b.id}">Remove</button></td></tr>`;
@@ -577,6 +582,30 @@ function botsTab(m) {
     </div>
     <div class="sub" style="margin:10px 0">People always go first: bots stand behind them in the line, stop their own match when someone gets ready, and leave when the room is full.</div>
     ${table(own, B.count)}</div>
+  <div class="card"><h2>When they line up</h2>
+    <div class="sub" style="margin-bottom:8px">For all the room's bots, here and on other PCs. A match that has begun is played to its end.</div>
+    <div class="grid2">
+      <div><label>People waiting for a match</label><select id="bUpto"><option value="0">However many</option>${nums(1, Math.max(S.room.max_players, B.upto)).map(i => opt(i, B.upto, i === 1 ? 'Only 1, with no opponent' : '1 to ' + i)).join('')}</select></div>
+      <div><label>People in the room</label><select id="bBelow"><option value="0">However many</option>${nums(2, Math.max(S.room.max_players, B.below)).map(i => opt(i, B.below, 'Fewer than ' + i)).join('')}</select></div>
+      <div><label>Seconds people get to line up first after a match (0-300)</label><input type="number" id="bWait" min="0" max="300" value="${B.wait}"></div>
+      <div><label>Only when someone asks</label><select id="bAsk"><option value="0">No</option>${opt(1, B.ask, 'Yes: they write !bot in the chat')}</select></div>
+      <div><label>Play from (your time)</label><select id="bFrom">${hrs(B.from)}</select></div>
+      <div><label>Until (the same hour: all day)</label><select id="bTo">${hrs(B.to)}</select></div>
+      <div><label>Matches in a row with people</label><select id="bRow"><option value="0">No limit</option>${[...new Set([1,2,3,4,5,6,8,10,15,20,B.row])].filter(i => i).sort((a, b) => a - b).map(i => opt(i, B.row, i)).join('')}</select></div>
+      <div><label>Then they rest, minutes (1-240)</label><input type="number" id="bRest" min="1" max="240" value="${B.rest}"></div>
+    </div></div>
+  <div class="card"><h2>How they play</h2>
+    <div class="grid2">
+      <div><label>Skill</label><select id="bAdapt"><option value="0">Always the bot's own level</option>${opt(1, B.adapt, 'Follows each player, remembered between visits')}</select></div>
+      ${B.adapt ? `<div><label>First level against a new player</label><select id="bStart">${[1,2,3,4,5,6,7,8,9,10].map(n => opt(n, B.start, n)).join('')}</select></div>
+      <div><label>Down one level when the bot wins</label><select id="bDown">${[1,2,3,4,5,6,7,8,9,10,15,20].map(n => opt(n, B.down, n === 1 ? 'Every time' : n + ' in a row')).join('')}</select></div>
+      <div><label>When the bot loses</label><select id="bUp"><option value="0">Stay at that level</option>${opt(1, B.up, 'Up one level')}${opt(2, B.up, 'Back to the first level')}</select></div>` : ''}
+    </div>
+    <label style="margin-top:10px">Characters they pick from: <b id="bCharN">${chars.length ? chars.length + ' chosen' : 'any'}</b></label>
+    <details id="bCharBox" ${botCharsOpen ? 'open' : ''}><summary class="sub">Choose</summary>
+      <div id="bChars" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px 10px;margin:8px 0">${CHARS.map((n, i) => n.startsWith('Abyss') ? '' : `<label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" style="width:auto;min-height:0" value="${i}" ${chars.includes(i) ? 'checked' : ''}>${esc(n)}</label>`).join('')}</div>
+      <div class="sub">With fewer than three chosen, they fill the team with characters of their own choice.</div>
+      <div class="btns" style="margin-top:8px"><button id="bCharSave">Save</button><button id="bCharNone">Any character</button></div></details></div>
   <div class="card"><h2>Bots on other PCs</h2>
     <div class="sub" style="margin-bottom:8px">A game on another PC can play here as one of the room's bots. It shares the same learning.</div>
     ${table(away, away.length)}<div class="btns" style="margin-top:10px"><button id="bAdd">Add one</button></div></div>
@@ -588,6 +617,10 @@ function botsTab(m) {
     <input type="file" id="brFile" class="hidden" accept=".txt,text/plain"></div>`;
   const set = (id, key, done) => $(id).onchange = () => act({ a:'set', key, value:$(id).value }, done);
   set('bCount', 'bots', 'Saved'); set('bWhen', 'bots_when', 'Saved'); set('bLevel', 'bot_level', 'Saved'); set('bRank', 'bots_ranked', 'Saved');
+  for (const [id, key] of [['bUpto','upto'],['bBelow','below'],['bWait','wait'],['bAsk','ask'],['bFrom','from'],['bTo','to'],['bRow','row'],['bRest','rest'],['bAdapt','adapt'],['bStart','start'],['bDown','down'],['bUp','up']]) if ($(id)) set(id, 'bots_' + key, 'Saved');
+  $('bCharBox').ontoggle = e => botCharsOpen = e.target.open;
+  $('bCharSave').onclick = () => act({ a:'set', key:'bots_chars', value:[...m.querySelectorAll('#bChars input:checked')].map(e => e.value).join(',') }, 'From their next match');
+  $('bCharNone').onclick = () => act({ a:'set', key:'bots_chars', value:'' }, 'From their next match');
   m.querySelectorAll('[data-lv]').forEach(e => e.onchange = () => act({ a:'bot_set', id:e.dataset.lv, level:e.value }, 'From its next match'));
   const name = id => B.list.find(b => b.id === id).name;
   m.querySelectorAll('[data-rn]').forEach(e => e.onclick = () => { const n = prompt('Its name', name(e.dataset.rn)); if (n) act({ a:'bot_set', id:e.dataset.rn, name:n }, 'Renamed'); });

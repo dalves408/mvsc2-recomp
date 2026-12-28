@@ -106,6 +106,123 @@ def main():
         line = [next(p for p in state()['people'] if p['num'] == n)['name'] for n in state()['line']]
         check(ok or line[:1] in (['Ana'], ['Ben']), 'people stand before the bots in the line (%s; %s)' % (st, line))
 
+        print('only for one person with nobody to play')
+        def names():
+            s = state()
+            return [next(p for p in s['people'] if p['num'] == n)['name'] for n in s['line']]
+        def match():
+            s = state()['match']
+            return {s['p1'], s['p2']} if s else set()
+        def until(f, secs=4):
+            t1 = time.time() + secs
+            while time.time() < t1:
+                robo('R')                                     # as a real one: it asks all the time, unless it plays
+                if f():
+                    return True
+                time.sleep(.2)
+            return False
+        def robo(what):
+            for r_ in (r1, r2):
+                if not r_.closed:
+                    r_.send(what)
+        def over(winner):                                     # the match on now ends, won by that name
+            s = state()['match']
+            by = {'Ana': a, 'Ben': b, 'Robo': r1, 'Tin': r2}
+            pl = [by[s['p1']], by[s['p2']]]
+            for c_ in pl:
+                c_.send('S', 'match=%d\nstate=running' % s['id'])
+            time.sleep(.2)
+            for c_ in pl:
+                c_.send('M', 'match=%d\nwinner=%d\ndamage1=1' % (s['id'], 1 if s['p1'] == winner else 2))
+            time.sleep(.3)
+        bots_ = {'Robo', 'Tin'}
+        for p_ in (a, b):
+            p_.send('U')
+        robo('U'); cmd('void')
+        for p_ in (a, b):
+            p_.send('U')
+        check(state()['bots']['wait'] == 15 and w.act(a='set', key='bots_wait', value=4)[0] == 200 and state()['bots']['wait'] == 4, 'the wait after a match is 15 s and the page changes it')
+        w.act(a='set', key='bots_upto', value=1); w.act(a='set', key='bots_below', value=3)
+        time.sleep(1); robo('R'); time.sleep(.4)
+        check(not names() and not match(), 'nobody waits: the bots are not in the line (%s)' % names())
+        a.send('R')
+        check(not until(lambda: bots_ & set(names()) or match(), 2.5), 'one person waits, another is here: no bot yet')
+        b.send('R'); time.sleep(.5)
+        check(match() == {'Ana', 'Ben'} and not names(), 'another person lines up: the two play (%s, %s)' % (match(), names()))
+        check(not until(lambda: names(), 1.5), 'no bot lines up during their match')
+        over('Ana')
+        time.sleep(.3)
+        a.send('U'); b.send('U'); time.sleep(.3)
+        a.send('R')
+        check(not until(lambda: names() != ['Ana'], 2.8), 'with someone else here the bot gives them time first')
+        check(until(lambda: 'Ana' in match(), 4) and match() & bots_, 'then it plays the one who waits (%s)' % match())
+        b.send('R'); time.sleep(.5)
+        check(names() == ['Ben'], 'someone lines up during the bot\'s match: they are next (%s)' % names())
+        over(next(iter(match() & bots_)))
+        a.send('R')
+        check(until(lambda: match() == {'Ana', 'Ben'}, 3), 'the bot won but gives its place up: the two people play (%s, %s)' % (match(), names()))
+        over('Ben')
+        time.sleep(.3); a.send('U'); b.send('U'); time.sleep(.3)
+        w.act(a='set', key='bots_below', value=2); time.sleep(4.2); a.send('R')
+        check(not until(lambda: bots_ & set(names()) or match(), 5.5), 'too many people here: no bot lines up')
+        a.send('U'); b.close(); time.sleep(3); a.send('R')
+        check(until(lambda: 'Ana' in match(), 3) and match() & bots_, 'alone in the room: the bot plays them at once')
+        time.sleep(.3); over('Ana'); t0 = time.time(); a.send('R')
+        check(until(lambda: 'Ana' in match(), 8) and 3.3 < time.time() - t0 < 6, 'and lines up again only after the wait (%.1f s)' % (time.time() - t0))
+        print('the other rules')
+        put_ = lambda k, v: w.act(a='set', key=k, value=v)[0]
+        def fresh():                                          # nobody plays or waits
+            a.send('U'); time.sleep(.2); cmd('void'); a.send('U'); time.sleep(.2)
+        put_('bots_wait', 0); fresh()
+        hr = time.localtime().tm_hour
+        check(put_('bots_from', (hr + 2) % 24) == 200 and put_('bots_to', (hr + 5) % 24) == 200, 'the hours are set')
+        a.send('R')
+        check(not until(lambda: match() or bots_ & set(names()), 2), 'outside their hours no bot lines up')
+        put_('bots_from', (hr + 23) % 24); put_('bots_to', (hr + 2) % 24)
+        check(until(lambda: 'Ana' in match(), 3), 'inside them one does')
+        put_('bots_from', 0); put_('bots_to', 0); fresh()
+        put_('bots_row', 2); put_('bots_rest', 1)
+        for k_ in range(2):
+            a.send('R'); check(until(lambda: 'Ana' in match(), 4), 'match %d in a row' % (k_ + 1)); time.sleep(.3); over('Ana')
+        a.send('R')
+        check(not until(lambda: match(), 2.5), 'then the bot rests')
+        check(a.wait('C', lambda p_: 'rests for 1 minute' in (p_ if isinstance(p_, str) else p_.decode('utf-8', 'replace')), 3) is not None, 'the room is told')
+        put_('bots_row', 0); b = L.Client('Ben'); b.wait('W'); b.send('R'); a.send('R'); time.sleep(.6)
+        check(match() == {'Ana', 'Ben'}, 'two people play meanwhile'); over('Ana')
+        b.send('U'); time.sleep(.2); b.close(); time.sleep(3)
+        a.send('R')
+        check(until(lambda: match() & bots_, 4), 'and that ends the rest'); fresh()
+        put_('bots_ask', 1); a.send('R')
+        check(not until(lambda: match(), 2), 'only when asked: no bot comes by itself')
+        a.send('C', '!bot')
+        check(until(lambda: match() & bots_, 3), '!bot in the chat brings one')
+        check('!bot' not in json.dumps(state().get('chat', '')), 'the others do not see it')
+        fresh(); put_('bots_ask', 0)
+        check([state()['bots'][k_] for k_ in ('start', 'down', 'up')] == [10, 3, 1], 'from level 10, down after 3 wins in a row, up one')
+        put_('bots_adapt', 1); put_('bots_down', 2)
+        lv = []
+        for who in ('Ana', 'bot', 'Ana', 'bot', 'bot', 'Ana', 'bot', 'bot'):
+            for r_ in (r1, r2):
+                r_.drain()
+            a.send('R'); until(lambda: match() & bots_, 4); time.sleep(.3)
+            rob = r1 if 'Robo' in match() else r2
+            t_ = rob.wait('A', timeout=2) or b''
+            lv.append(int(t_.split(b'\n')[0][6:] or 0)); over('Ana' if who == 'Ana' else next(iter(match() & bots_)))
+        a.send('R'); until(lambda: match() & bots_, 4); time.sleep(.3)
+        lv.append(int(open(os.path.join(data, 'bots_people.txt')).read().split()[-2]))
+        check(lv == [10, 10, 10, 10, 10, 9, 10, 10, 9], 'the level follows the player: %s' % lv)
+        put_('bots_adapt', 0); put_('bots_down', 3); fresh()
+        r1.drain()
+        check(put_('bots_chars', '7,0,7,23') == 200 and state()['bots']['chars'] == '0,7,23', 'the characters are set')
+        check((r1.wait('A') or b'').startswith(b'level=7\nchars=0,7,23\n\n'), 'and sent to the bots')
+        every = ','.join(str(i_) for i_ in range(59) if i_ not in (24, 25, 26))
+        check(put_('bots_chars', every) == 200 and state()['bots']['chars'] == every, 'every character that can be picked is accepted')
+        check(put_('bots_chars', '99') != 200 and put_('bots_chars', '') == 200, 'an unknown one is refused')
+        put_('bots_wait', 15)
+        b = L.Client('Ben'); b.wait('W')
+        w.act(a='set', key='bots_below', value=0); w.act(a='set', key='bots_upto', value=0)
+        a.send('U'); time.sleep(.3)
+
         print('a full room')
         c = L.Client('Cal')
         check(c.wait('W') is not None, 'a person gets in when a bot can make room')
