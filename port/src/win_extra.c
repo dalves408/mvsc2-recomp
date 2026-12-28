@@ -258,6 +258,12 @@ void port_set_base(const char *dir) { snprintf(s_base, sizeof s_base, "%s", dir)
 DWORD GetModuleFileNameA(HMODULE m, LPSTR out, DWORD n)
 {
     (void)m;
+#ifndef __ANDROID__
+    if (!s_base[0]) {                                    /* RecompLauncher's folder: beside the program is replaced by updates */
+        const char *own = getenv("RECOMPLAUNCHER_DATA");
+        if (own && *own) { mkdir(own, 0755); if (!access(own, W_OK)) port_set_base(own); }
+    }
+#endif
     if (!s_base[0]) {
         char b[1024];
         ssize_t k = readlink("/proc/self/exe", b, sizeof b - 1);
@@ -324,7 +330,7 @@ void port_ship_files(void)
     const char *a = getenv("APPDIR");
     char p[1100], from[1100];
     GetModuleFileNameA(NULL, p, sizeof p);               /* sets s_base */
-    if (!a || !*a || !getenv("APPIMAGE")) return;
+    if (!a || !*a) return;                               /* APPIMAGE is not set in one that was unpacked */
     snprintf(from, sizeof from, "%s/usr/share/mvc2-recomp", a);
     ship(from, "borders");
     ship(from, "music");

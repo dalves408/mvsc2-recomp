@@ -37,6 +37,7 @@
 #include "mvc2_keymap.h"
 #include "mvc2_ui.h"
 #include "texture_job.h"
+#include "mvc2_datadir.h"
 
 #define TITLE "Marvel vs. Capcom 2 - Settings"
 #define TEX_URL "https://github.com/dalves408/mvsc2-recomp/releases/tag/textures-1"
@@ -188,16 +189,12 @@ static int has_textures(const char *dir, int depth)
     return found;
 }
 
-/* The game's data folder: "data" beside this program, which Setup installs next to the game (the install is
- * portable: settings, saves and logs all live there, see src/mvc2_paths.c). */
+/* The game's data folder, as the game finds it (src/mvc2_datadir.h): "data" beside this program, or RecompLauncher's
+ * recompdata there. */
 static void data_dir(char *out, size_t n, int create_dir)
 {
-    char *sl;
-    if (!GetModuleFileNameA(NULL, out, (DWORD)n - 8) || (sl = strrchr(out, '\\')) == NULL)
-        snprintf(out, n, ".\\data");
-    else
-        strcpy(sl, "\\data");
-    if (create_dir) CreateDirectoryA(out, NULL);
+    (void)create_dir;
+    datadir_find(out, n);
 }
 
 /* The pack the installer put next to this program, or one in the data folder (where the game also looks) */

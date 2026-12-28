@@ -98,6 +98,45 @@ static void walk(unsigned long long sector, unsigned size, const char *prefix, i
     free(d);
 }
 
+/* An extracted copy: the folder with default.xbe in it, or the one above it. */
+static int import_folder(const char *src)
+{
+    char root[1200], p[1500], b[1500];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    int i, k, found = 0;
+    snprintf(root, sizeof root, "%s", src);
+    snprintf(p, sizeof p, "%s/default.xbe", root);
+    found = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+    snprintf(p, sizeof p, "%s\\*", src);
+    if (!found && (h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
+            snprintf(root, sizeof root, "%s/%s", src, fd.cFileName);
+            snprintf(p, sizeof p, "%s/default.xbe", root);
+            found = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+        } while (!found && FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (!found) return 4;
+    for (k = 0; k < 2; k++) for (i = 0; i < MANIFEST_COUNT; i++) {      /* the version first */
+        Sha sha = SHA_START;
+        char hex[65], ok[65];
+        int r, n;
+        if (!k == !!_stricmp(MANIFEST[i].path, "default.xbe")) continue;
+        snprintf(p, sizeof p, "%s/%s", root, MANIFEST[i].path);
+        if (!(s_img = SDL_IOFromFile(port_path(p, b, sizeof b), "rb"))) { fprintf(stderr, "[SETUP] missing %s\n", MANIFEST[i].path); return 5; }
+        r = SDL_GetIOSize(s_img) == (Sint64)MANIFEST[i].size ? write_file(i, 0, k ? NULL : &sha) : k ? 5 : 4;
+        SDL_CloseIO(s_img);
+        if (r) return r;
+        if (k) continue;
+        sha_hex(&sha, hex);
+        for (n = 0; n < 32; n++) sprintf(ok + n * 2, "%02x", XBE_SHA256[n]);
+        if (strcmp(hex, ok)) return 4;
+    }
+    return 0;
+}
+
 static int import(const char *src)
 {
     static const unsigned long long AT[] = { 0, 0x18300000ull, 0x0FD90000ull, 0x02080000ull };     /* where a disc image's game part begins */
@@ -107,6 +146,12 @@ static int import(const char *src)
     memset(s_have, 0, sizeof s_have);
     snprintf(s_stage, sizeof s_stage, "%s.stage", s_dest);
     port_rmtree(s_stage);
+    { DWORD a = GetFileAttributesA(src);
+      if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!CreateDirectoryA(s_stage, NULL)) return 6;
+        r = import_folder(src);
+        goto copied;
+      } }
     if (!(s_img = SDL_IOFromFile(src, "rb"))) return 2;
     if (!CreateDirectoryA(s_stage, NULL)) { SDL_CloseIO(s_img); return 6; }
     for (i = 0; i < 4; i++) if (img_read(AT[i] + 32 * SECTOR, v, 28) && !memcmp(v, "MICROSOFT*XBOX*MEDIA", 20)) break;
@@ -122,6 +167,7 @@ static int import(const char *src)
         r = s_bad;
     }
     SDL_CloseIO(s_img);
+copied:
     for (i = 0; !r && i < (int)(sizeof MANIFEST_EMPTY_DIRS / sizeof *MANIFEST_EMPTY_DIRS); i++) {     /* folders the game looks in */
         char p[1400], *q;
         snprintf(p, sizeof p, "%s/%s/", s_stage, MANIFEST_EMPTY_DIRS[i]);
@@ -138,11 +184,11 @@ static int import(const char *src)
     return r;
 }
 
+static const char *const WHY[] = { "", "", "The disc image could not be opened.", "This is not an Xbox disc image.",
+    "This is not the supported version of Marvel vs. Capcom 2 (Xbox, NTSC-U, CC-007).", "The disc image is damaged or incomplete.",
+    "The game files could not be written. Is the drive full?" };
 static void *copy_thread(void *u)
 {
-    static const char *const WHY[] = { "", "", "The disc image could not be opened.", "This is not an Xbox disc image.",
-        "This is not the supported version of Marvel vs. Capcom 2 (Xbox, NTSC-U, CC-007).", "The disc image is damaged or incomplete.",
-        "The game files could not be written. Is the drive full?" };
     int r = import(s_src);
     (void)u;
     fprintf(stderr, "[SETUP] game files: %s\n", r ? WHY[r] : "copied");
@@ -150,6 +196,62 @@ static void *copy_thread(void *u)
     s_state = r ? FAILED : READY;
     return NULL;
 }
+
+#ifndef __ANDROID__
+/* --prepare [--game=<disc image or folder>] --out=<folder>: RecompLauncher's setup step, as mvc2_import.exe on Windows. It
+ * runs again for every release: complete files stay, and --game= is left out when the player no longer has the copy. */
+static int complete(void)
+{
+    char p[1400], hex[65], ok[65];
+    static unsigned char buf[1 << 16];
+    Sha sha = SHA_START;
+    SDL_IOStream *f;
+    size_t n;
+    int i;
+    for (i = 0; i < MANIFEST_COUNT; i++) {
+        SDL_PathInfo a;
+        snprintf(p, sizeof p, "%s/%s", s_dest, MANIFEST[i].path);
+        if (!SDL_GetPathInfo(p, &a) || a.type != SDL_PATHTYPE_FILE || a.size != MANIFEST[i].size) return 0;
+    }
+    snprintf(p, sizeof p, "%s/default.xbe", s_dest);
+    if (!(f = SDL_IOFromFile(p, "rb"))) return 0;
+    while ((n = SDL_ReadIO(f, buf, sizeof buf)) > 0) sha_add(&sha, buf, n);
+    SDL_CloseIO(f);
+    sha_hex(&sha, hex);
+    for (i = 0; i < 32; i++) sprintf(ok + i * 2, "%02x", XBE_SHA256[i]);
+    return !strcmp(hex, ok);
+}
+static volatile int s_result = -1;
+static void *prepare_thread(void *u) { (void)u; s_result = import(s_src); return NULL; }
+int port_prepare(int argc, char **argv)
+{
+    const char *out = NULL, *src = NULL;
+    char parent[1100], *s;
+    pthread_t t;
+    int i;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    for (i = 2; i < argc; i++) {
+        if (!strncmp(argv[i], "--game=", 7)) src = argv[i] + 7;
+        else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
+    }
+    if (!out || !*out) { puts("--out=<folder> is missing."); return 6; }
+    snprintf(s_dest, sizeof s_dest, "%s", out);
+    while (strlen(s_dest) > 1 && s_dest[strlen(s_dest) - 1] == '/') s_dest[strlen(s_dest) - 1] = 0;
+    if (complete()) { puts("progress 1 Already set up"); return 0; }
+    if (!src || !*src) { puts("The game files are not complete. Choose your disc image or folder again."); return 2; }
+    snprintf(parent, sizeof parent, "%s", s_dest);
+    if ((s = strrchr(parent, '/')) != NULL && s > parent) { *s = 0; SDL_CreateDirectory(parent); }
+    puts("progress 0.02 Checking your copy of the game");
+    snprintf(s_src, sizeof s_src, "%s", src);
+    if (pthread_create(&t, NULL, prepare_thread, NULL)) return 6;
+    while (s_result < 0) { SDL_Delay(250); printf("progress %.3f Copying the game files\n", 0.05 + 0.9 * (double)s_done / (double)MANIFEST_BYTES); }
+    pthread_join(t, NULL);
+    if (!s_result) { puts("progress 1 The game files are ready"); return 0; }
+    if (s_result < 6) printf("wrong-input game %s\n", WHY[s_result]);
+    puts(WHY[s_result]);
+    return s_result;
+}
+#endif
 
 static void start(const char *src)
 {

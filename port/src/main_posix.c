@@ -229,7 +229,8 @@ again:
     CreateDirectoryA(p, NULL);
     _putenv_s("RECOMP_SAVE_DIR", p);
     setenv("RECOMP_NO_KERNEL_LOG", "1", 1);
-    setenv("MVC2_FULLSCREEN", GetPrivateProfileIntA("display", "fullscreen", 1, s_ini) || getenv("SteamDeck") ? "1" : "0", 1);
+    setenv("MVC2_FULLSCREEN", GetPrivateProfileIntA("display", "fullscreen", 1, s_ini) || getenv("SteamDeck")
+        || (getenv("RECOMPLAUNCHER_MODE") && !strcasecmp(getenv("RECOMPLAUNCHER_MODE"), "bigpicture")) ? "1" : "0", 1);
     xbox_fb_fullscreen_changed = save_fullscreen;
 }
 #endif
@@ -265,6 +266,9 @@ int mvc2_port_main(int argc, char **argv)
 #define xbe_size s_xbe_size
 
     __argc = argc; __argv = argv;
+#ifndef __ANDROID__
+    if (argc > 1 && !strcmp(argv[1], "--prepare")) { extern int port_prepare(int, char **); return port_prepare(argc, argv); }     /* RecompLauncher's setup step: no window */
+#endif
     port_child_args(argc, argv);                 /* a game started by a room's window */
     setlocale(LC_ALL, "C");
     signal(SIGPIPE, SIG_IGN);

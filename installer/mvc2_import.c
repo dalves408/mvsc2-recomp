@@ -1,7 +1,8 @@
 /* mvc2_import: copies the game's data files out of the player's own copy of the disc.
  *
  *   mvc2_import <source> <dest_dir>
- *   mvc2_import --prepare <source> <dest_dir>   (RecompLauncher setup: see below)
+ *   mvc2_import --prepare <source> <dest_dir>   (the game's own first start)
+ *   mvc2_import --prepare [--game=<source>] --out=<dest_dir>   (RecompLauncher setup: see below)
  *
  * <source> is an Xbox disc image (.iso: a full Redump image or a plain XISO) or a
  * folder holding the game's files (the disc's root, with default.xbe). Only the files
@@ -12,6 +13,8 @@
  * "progress <0..1> <text>" lines, exit 0 only when <dest_dir> holds a complete, verified copy. The files
  * are written to a staging folder beside <dest_dir> and swapped in at the end, so a failed or
  * interrupted run never leaves a half-written game folder (an existing one is kept until then).
+ * The launcher runs it again for every release: with --out= a complete <dest_dir> is left as it is, and the launcher
+ * leaves --game= out when the player no longer has the copy. A wrong copy is told as "wrong-input game <why>".
  *
  * Exit codes: 0 ok, 2 source not found, 3 not an Xbox disc image, 4 wrong game or
  * version (default.xbe differs), 5 files missing or the wrong size, 6 cannot write. */
@@ -379,8 +382,44 @@ static int sdk_prepare(const WCHAR *source, const WCHAR *destination)
     return 0;
 }
 
+/* Every file there with its size, and default.xbe the right one. */
+static int complete(const WCHAR *dir)
+{
+    WCHAR p[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    int i;
+    if (wcslen(dir) >= MAX_PATH - 100) return 0;
+    for (i = 0; i < MANIFEST_COUNT; i++) {
+        swprintf_s(p, MAX_PATH, L"%s\\%hs", dir, MANIFEST[i].path);
+        if (!GetFileAttributesExW(p, GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            || (((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow) != MANIFEST[i].size) return 0;
+    }
+    swprintf_s(p, MAX_PATH, L"%s\\default.xbe", dir);
+    return xbe_ok(p);
+}
+
+static int launcher_prepare(int argc, wchar_t **argv)
+{
+    static const char *const WHY[] = { "", "", "The disc image or folder could not be opened.", "That file is not an Xbox disc image.",
+        "That is not the supported version of Marvel vs. Capcom 2 (Xbox, NTSC-U, serial CC-007).",
+        "The disc image or folder is damaged or incomplete." };
+    const WCHAR *game = NULL, *out = NULL;
+    int i, r;
+    for (i = 2; i < argc; i++) {
+        if (!wcsncmp(argv[i], L"--game=", 7)) game = argv[i] + 7;
+        else if (!wcsncmp(argv[i], L"--out=", 6)) out = argv[i] + 6;
+    }
+    if (!out || !*out) { printf("ERROR --out=<folder> is missing.\n"); return 6; }
+    if (complete(out)) { puts("progress 1 Already set up"); return 0; }
+    if (!game || !*game) { printf("ERROR The game files are not complete. Choose your disc image or folder again.\n"); return 2; }
+    r = sdk_prepare(game, out);
+    if (r >= 2 && r <= 5) printf("wrong-input game %s\n", WHY[r]);
+    return r;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc >= 3 && !wcscmp(argv[1], L"--prepare") && !wcsncmp(argv[2], L"--", 2)) return launcher_prepare(argc, argv);
     if (argc == 4 && !wcscmp(argv[1], L"--prepare")) return sdk_prepare(argv[2], argv[3]);
     if (argc < 3) { printf("usage: mvc2_import <iso or folder> <dest folder> | --prepare <iso or folder> <dest folder>\n"); return 2; }
     return run_import(argv[1], argv[2]);

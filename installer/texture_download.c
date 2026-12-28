@@ -449,7 +449,8 @@ int wmain(int argc, wchar_t **argv)
         wcscpy_s(url, CAP, TP_URL);
         wcscpy_s(expected_hash, 65, TP_SHA256);
         expected_size = TP_DOWNLOAD_BYTES;
-        if (swprintf_s(cache, CAP, L"%s\\data\\Downloads\\%s", game, expected_hash) < 0) return 6;
+        if (swprintf_s(cache, CAP, L"%s\\recompdata", game) < 0) return 6;      /* RecompLauncher's data folder, where there is one */
+        if (swprintf_s(cache, CAP, L"%s\\%s\\Downloads\\%s", game, GetFileAttributesW(cache) != INVALID_FILE_ATTRIBUTES ? L"recompdata" : L"data", expected_hash) < 0) return 6;
     }
     if (!url[0] || !cache[0] || !expected_size || wcslen(expected_hash) != 64) return 6;
     for (int i = 0; i < 64; ++i) if (!iswxdigit(expected_hash[i])) return 6;
