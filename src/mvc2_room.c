@@ -52,6 +52,14 @@
 #include "mvc2_fighters.h"
 #include "mvc2_room.h"
 #include "mvc2_ui.h"
+#include "../lobby/lobby_version.h"         /* the version, told to the room's server */
+#ifdef __ANDROID__
+#define SYSTEM "Android"
+#elif defined(__linux__)
+#define SYSTEM "Linux"
+#else
+#define SYSTEM "Windows"
+#endif
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -264,6 +272,44 @@ static void watchdog(void)
     restart(extra);
 }
 
+/* How this game is getting on with the other player's ('S', net=), for the server's log: said when the two are connected,
+ * and while they are not, from 5 s on, whenever something changes. What netplay (mvc2_netplay.c) knows is in the log it
+ * writes; only these facts go out, no addresses. Called every so often on the room's or the game's watch thread. */
+static void net_report(void)
+{
+    extern const char *mvc2_data_dir(void);
+    extern int mvc2_net_waiting(void);
+    static DWORD t0, last;
+    static char said[96];
+    char path[MAX_PATH], line[512], now[96];
+    const char *refused = "", *via = NULL;
+    int addr = 0;
+    FILE *f;
+    if (!s_match_arg || !mvc2_net_session() || !strncmp(said, "net=connected", 13)) return;
+    if (!t0) { t0 = last = GetTickCount(); return; }
+    if (GetTickCount() - last < 1000) return;
+    last = GetTickCount();
+    snprintf(path, sizeof path, "%s\\netplay.log", mvc2_data_dir());
+    if ((f = fopen(path, "rb")) == NULL) return;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "lobby: the other player is at", 29)) addr = 1;
+        else if (!strncmp(line, "peer has a different build", 26)) refused = "\nrefused=version";
+        else if (!strncmp(line, "peer has other game settings", 28)) refused = "\nrefused=settings";
+        else if (!strncmp(line, "a game for match", 16) || !strncmp(line, "a host for match", 16)) refused = "\nrefused=match";
+        else if (!strncmp(line, "connected through the lobby server", 34)) via = "relay";
+        else if (!strncmp(line, "connected to host", 17)) { if (!via) via = "direct"; break; }
+        else if (!strncmp(line, "peer ", 5) && strstr(line, " joined")) { via = strstr(line, "relay") ? "relay" : "direct"; break; }
+    }
+    fclose(f);
+    if (via && !mvc2_net_waiting()) snprintf(now, sizeof now, "net=connected\nvia=%s", via);
+    else if (GetTickCount() - t0 < 5000) return;
+    else snprintf(now, sizeof now, "net=waiting\naddr=%d%s", addr, refused);
+    if (!strcmp(now, said)) return;
+    snprintf(said, sizeof said, "%s", now);
+    snprintf(line, sizeof line, "match=%u\n%s", s_match_arg, now);
+    send_text('S', line);
+}
+
 static DWORD WINAPI room_thread(LPVOID unused)
 {
     int backoff = 500;
@@ -295,7 +341,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
             extern void mvc2_buttons_hello(char *out, size_t n);   /* your Button Config (mvc2_buttons.c) */
             char btn[64];
             mvc2_buttons_hello(btn, sizeof btn);
-            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
+            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nver=" LOBBY_VERSION "\nsys=" SYSTEM "\nid=%s\nname=%s\nport=%d%s%s%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
                      s_token[0] ? "\nresume=" : "", s_token, btn, s_bot_key[0] ? "\nbot=" : "", s_bot_key);
         }
         send_text('H', hello);
@@ -313,6 +359,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
             r = select(0, &rf, &wf, NULL, &tv);
             if (r < 0) break;
             watchdog();
+            net_report();
             if (FD_ISSET(s, &rf)) {
                 int got;
                 if (in_n + 65536 > in_cap) {
@@ -1430,7 +1477,7 @@ static DWORD WINAPI game_pipe_thread(LPVOID unused)      /* the lobby's messages
 static DWORD WINAPI game_watch_thread(LPVOID unused)
 {
     (void)unused;
-    for (;;) { Sleep(1000); watchdog(); }
+    for (;;) { Sleep(1000); watchdog(); net_report(); }
 }
 /* For the panel's calls in a game (mvc2_panel.c): the pads go to the lobby's letter dial, F2 and T to its panel. */
 int mvc2_room_game_pad(uint32_t b, int playing)

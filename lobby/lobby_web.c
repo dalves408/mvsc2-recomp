@@ -418,6 +418,8 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "weak", c->weak, 1);
         jkv_int(b, "bot", c->bot, 1);
         jkv_int(b, "line", line_pos(c->num) + 1, 1);
+        jkv_str(b, "ver", c->ver, 1);
+        jkv_str(b, "sys", c->sys, 1);
         jkv_str(b, "ip", c->ip, 1);
         jkv_str(b, "install", c->install, 1);
         jkv_int(b, "secs", (long long)((now_ms() - c->t_conn) / 1000u), 1);
@@ -437,6 +439,8 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "n2", g_m.num[1], 1);
         jkv_int(b, "frames", g_m.frames, 1);
         jkv_int(b, "ping", g_m.p2p_ping, 1);
+        jkv_int(b, "link", g_m.link, 1);
+        { char t[260]; net_text(g_m.net_said ? g_m.why : 0, g_m.name[0], g_m.name[1], t, sizeof t); jkv_str(b, "why", t, 1); }
         jkv_int(b, "secs", (long long)((now_ms() - g_m.t_start) / 1000u), 1);
         buf_add(b, "}", 1);
     }

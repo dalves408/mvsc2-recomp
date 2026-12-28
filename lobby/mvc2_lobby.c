@@ -34,10 +34,12 @@
  *                  buttons=<Button Config> and buttons_t=<when it changed, unix time> (or buttons=- for a bot: the game's
  *                  defaults always). A Button Config is 9 hex digits: what X, Y, A, B, White, Black, L and R do (0-11, the
  *                  game's menu order) and COMMAND (0-1); see the game's mvc2_buttons.c
+ *                  ver=<the game's version>, sys=<Windows, Linux or Android> (after 1.1.2; for the log and the web UI)
  *   'T' buttons    buttons=, buttons_t=: the player changed theirs
  *   'R' ready      (get in line)           'U' unready (leave the line; a waiting winner gives up the spot)
  *   'C' chat       the text                'P' pong (echoes the server's ping payload)
- *   'S' status     match=<id>, state=running (the player's game is in the match), ping=<ms to the other player>
+ *   'S' status     match=<id>, state=running (the player's game is in the match), ping=<ms to the other player>;
+ *                  net=waiting|connected: how it is getting on with the other game (after 1.1.2; lobby_net.c)
  *   'M' result     match=<id>, winner=1|2, then the match's stats as key=value lines
  *   'I' inputs     (the host only) u32 match, u32 first frame, u16 frame count, u16 bytes a frame, the frames
  *   'h' state      (every game of a match, once a second) u32 match, u32 frame, u64 hash of its state before that frame
@@ -628,6 +630,7 @@ typedef struct {
     uint64_t t_away;
     char buttons[10];        /* its Button Config (9 hex digits); empty: the game's defaults */
     int bot;                 /* one of the room's bots (lobby_bots.c) */
+    char ver[16], sys[16];   /* its game's version and system, as it says (none up to 1.1.2) */
     int bot_told;            /* it was told how to ask for a bot (bots_ask) */
     char bname[NAME_LEN + 1];  /* the name it is kept under: the one asked for (without a clash number) */
 } Client;
@@ -662,6 +665,12 @@ typedef struct {
     int udp_known[2];
     uint64_t relayed[2];      /* bytes relayed from each side */
     int relay_capped[2];      /* a side sent more than RELAY_BPS (said once in the log) */
+    /* how the two games get connected (lobby_net.c) */
+    uint32_t regs[2], relayed_n[2];   /* registrations over UDP, and packets relayed, from each side */
+    uint64_t t_known[2], t_reg[2];    /* the first and the last registration */
+    int link, why, net_said;  /* NL_*; NW_* * 2 + side while they are not connected; the players were told */
+    int rp[2], rp_addr[2], rp_refused[2];   /* what each game says: 1 waiting, 2 connected; it hears the server; NW_* */
+    char ver[2][64];
     int stage;                /* the stage, 0-16 */
     char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
@@ -674,6 +683,11 @@ static void usage_ping(const Client *c, int ms);
 static void usage_match_ping(int ms);
 static void usage_match_start(void);
 static void usage_match_end(int winner_side, const char *result);
+static const char *net_version(const Client *c);     /* lobby_net.c */
+static void net_report(int side, const char *text);
+static void net_look(void);
+static void net_end(void);
+static void net_text(int why, const char *p1, const char *p2, char *out, size_t n);
 
 /* from: the sender's number, 0 for the room itself; admin: an operator's message (the web UI's Chat, the console's say),
  * shown as "Admin" in its own colour. */
@@ -884,6 +898,7 @@ static void match_end(int winner_side, const char *result)
 {
     char t[256];
     int k;
+    net_end();
     usage_match_end(winner_side, result);
     bots_match_over(winner_side, result);
     g_fin_id = g_m.id;
@@ -921,7 +936,8 @@ static void match_end(int winner_side, const char *result)
             }
         }
     } else {
-        if (strcmp(result, "void-left-early") && strcmp(result, "void-bots")) server_say("Match %u does not count (%s)", g_m.id, result);
+        if (!strcmp(result, "void-no-start")) server_say("Match %u does not count: %s", g_m.id, g_m.why ? "the two games could not connect" : "the fight did not start in time");
+        else if (strcmp(result, "void-left-early") && strcmp(result, "void-bots")) server_say("Match %u does not count (%s)", g_m.id, result);
     }
     for (k = 0; k < 2; k++) { free(g_m.report[k]); g_m.report[k] = NULL; }
     for (k = 0; k < 2; k++) { Client *c = by_num(g_m.num[k]); if (c) c->slow_pc = 0; }   /* measured in a match only */
@@ -1005,6 +1021,7 @@ static void match_try_start(void)
         snprintf(g_m.name[k], sizeof g_m.name[k], "%s", pc[k]->name);
         snprintf(g_m.install[k], sizeof g_m.install[k], "%s", pc[k]->install);
         g_m.bot[k] = pc[k]->bot;
+        snprintf(g_m.ver[k], sizeof g_m.ver[k], "%s", net_version(pc[k]));
         snprintf(g_m.buttons[k], sizeof g_m.buttons[k], "%s", pc[k]->buttons[0] ? pc[k]->buttons : BUTTONS_DEFAULT);
     }
     g_m.id = ++S.match_seq;
@@ -1394,6 +1411,8 @@ static void on_hello(Client *c, const char *text)
         if ((no = bot_check(c, tok, name, sizeof name)) != NULL) { refuse(c, no); return; }
     }
     if (kv_get(text, "port", v, sizeof v)) c->netport = clampi(atoi(v), 1, 65535); else c->netport = 7000;
+    if (kv_get(text, "ver", v, sizeof v)) { clean_text(v, sizeof v); snprintf(c->ver, sizeof c->ver, "%.15s", v); }
+    if (kv_get(text, "sys", v, sizeof v)) { clean_text(v, sizeof v); snprintf(c->sys, sizeof c->sys, "%.15s", v); }
     if (!kv_get(text, "build", v, sizeof v) || !v[0]) { refuse(c, "no game build"); return; }
     if ((ban = ban_find(c->install, c->ip)) != NULL) {
         char t[200];
@@ -1459,7 +1478,7 @@ static void on_hello(Client *c, const char *text)
     }
     send_welcome(c, 1);
     buttons_hello(c, text, name);
-    logf_("%s joined as %d from %s (install %s)", c->name, c->num, c->ip, c->install);
+    logf_("%s joined as %d from %s (install %s), %s", c->name, c->num, c->ip, c->install, net_version(c));
     if (!c->bot) server_say("%s joined", c->name);
     else bot_brain_send(c);
     usage_join(c);
@@ -1737,6 +1756,7 @@ static void on_status(Client *c, const char *text)
         g_m.running[side] = 1;
         if (g_m.running[0] && g_m.running[1]) { g_m.state = MS_RUNNING; g_m.t_fight = now_ms(); g_dirty = 1; }
     }
+    net_report(side, text);
     if (kv_get(text, "perf", v, sizeof v) && c->slow_pc != (atoi(v) != 0)) {   /* perf=1: this game cannot hold 60 */
         c->slow_pc = atoi(v) != 0;
         g_dirty = 1;
@@ -2293,6 +2313,8 @@ static void udp_drain(void)
                 logf_("match %u: player %d's netplay is at %s port %u", g_m.id, side + 1, at, ntohs(from.sin6_port));
             }
             g_m.udp[side] = from;
+            if (!g_m.regs[side]++) g_m.t_known[side] = now_ms();
+            g_m.t_reg[side] = now_ms();
             g_m.udp_known[side] = 1;
             memset(r, 0, sizeof r);
             memcpy(r, "MVPE", 4);
@@ -2321,6 +2343,7 @@ static void udp_drain(void)
             continue;
         }
         g_m.relayed[side] += (uint64_t)n;
+        g_m.relayed_n[side]++;
         g_bytes_out += (uint64_t)n;
         g_bytes_relay += (uint64_t)n;
         sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_m.udp[!side], sizeof g_m.udp[!side]);
@@ -2420,6 +2443,7 @@ static void tick(void)
             send_msg(c, 'P', c->ping_tok, 8);
         }
     }
+    net_look();
     if (g_m.state == MS_STARTING && now - g_m.t_start > (uint64_t)S.start_secs * 1000u) {
         if (g_m.running[0] != g_m.running[1]) match_left_early(g_m.running[0] ? 1 : 0);   /* the one who never came */
         else match_end(-1, "void-no-start");
@@ -2448,6 +2472,7 @@ static const char *bots_action(const Account *a, const char *act, const char *bo
 static void bots_web(WebConn *w, const Account *a, const char *method, const char *what, const char *query, char *body);
 #include "lobby_web.c"
 #include "lobby_stats.c"
+#include "lobby_net.c"
 #include "lobby_usage.c"
 #include "lobby_bots.c"
 
