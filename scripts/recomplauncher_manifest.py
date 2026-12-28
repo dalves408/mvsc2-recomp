@@ -1,12 +1,15 @@
-"""The RecompLauncher manifest (recomplauncher.json) for the Marvel vs. Capcom 2 Windows release, and the SDK ZIP that carries it.
+"""The RecompLauncher manifest (recomplauncher.json) of the Windows ZIP and the Linux AppImage, and the ZIP itself.
 
     python scripts/recomplauncher_manifest.py --version 1.0.0 [--build build_release/Release] [--out installer/Output]
 
 writes MvC2-v<version>-Windows-x64.zip (player, importer, settings program, recomplauncher.json) and its .sha256.
-Level 3 of the RecompLauncher guide: prepare (headless mvc2_import --prepare) and game.dumps (Redump).
+With --json-only it prints the file instead (--linux: the AppImage's, which port/linux/build_appimage.sh packs). Android
+players get theirs from the Windows one (inputs, android_saves_shared). The guide: https://recomplauncher.com/sdk
+prepare is headless (mvc2_import --prepare; on Linux the game's own --prepare) and the disc is checked by Redump's CRC-32.
 The Inno Setup installer stays the choice for players who do not use the launcher.
 """
 import argparse
+import ast
 import hashlib
 import json
 import sys
@@ -18,13 +21,19 @@ from pathlib import Path
 # not been checked, so they are not listed.
 DUMPS = [{'name': 'Marvel vs. Capcom 2: New Age of Heroes', 'size': 7825162240, 'crc32': '8caa7541'}]
 
-DATA = '{install}/data'        # data beside the game: settings.ini, SaveData, logs (the install is portable)
+DATA = '{data}'        # settings.ini, SaveData, logs (src/mvc2_datadir.h, src/mvc2_paths.c)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from borders_art import BORDERS, DEFAULT as DEFAULT_BORDER, make_all  # noqa: E402
+# The built-in borders' names, read and not imported: drawing them needs Pillow, which a Linux build does without.
+_names = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse((Path(__file__).resolve().parent / 'borders_art.py').read_text(encoding='utf-8')).body
+          if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id in ('BORDERS', 'DEFAULT')}
+BORDERS, DEFAULT_BORDER = _names['BORDERS'], _names['DEFAULT']
 
 
-def manifest():
+def manifest(linux=False):
+    # On Linux beside the program is the AppImage's usr/bin, which updates replace: the game keeps everything in {data}.
+    home = DATA if linux else '{install}'
+    menu = "the game's F1 menu" if linux else "the game's F1 menu or in config.exe"
     def setting(identifier, label, key, choices, default, help_text=None):
         row = {
             'id': identifier, 'label': label,
@@ -37,7 +46,7 @@ def manifest():
 
     toggle = [('Off', 0), ('On', 1)]
     settings = [
-        setting('scale', 'Render scale', 'display/resolution_scale', [('Original', 1), ('Medium', 2), ('High', 3)], 1,
+        setting('scale', 'Render scale', 'display/resolution_scale', [('Original', 1), ('Medium', 2), ('High', 3)] + ([('Screen', 4)] if linux else []), 1,
                 'Original is the game as it was; Medium and High draw it sharper but need a faster graphics card.'),
         setting('upscaling', 'Upscaling', 'display/upscaling', toggle, 0,
                 'Sharper resampling and sharpening when the picture is shown larger than it is drawn.'),
@@ -55,7 +64,7 @@ def manifest():
         setting('border', 'Border', 'display/border',
                 [('None', 'none')] + [(n[:-4], n) for n in BORDERS], DEFAULT_BORDER,
                 'A picture beside the 4:3 game on a wide screen. Your own pictures in the borders folder can be chosen '
-                "in the game's F1 menu or in config.exe."),
+                f'in {menu}.'),
         setting('vsync', 'VSync', 'display/vsync', toggle, 1),
         setting('hires-textures', 'Hi-res textures', 'display/hires_textures', toggle, 1,
                 'Only has an effect when a texture pack is installed.'),
@@ -65,23 +74,37 @@ def manifest():
                 'All 56 characters, every extra color, all stages and gallery artworks, without spending points. '
                 'Your save is not changed: switching it off brings back your own progress.'),
     ]
+    if linux:
+        settings = [row for row in settings if row['id'] != 'window-size']
+    program = 'MvC2-Recomp-x86_64.AppImage' if linux else 'mvc2_recomp.exe'      # the launcher finds the AppImage under any version
     return {
         '$schema': 'https://recomplauncher.com/schema/recomplauncher.json',
         'format': 1,
         'name': 'Marvel vs. Capcom 2',
         'repo': 'dalves408/mvsc2-recomp',
-        'game': {
-            'kind': 'iso_or_folder',
-            'label': 'Your Marvel vs. Capcom 2 Xbox disc image (serial CC-007) or the folder with its files (the one that holds default.xbe).',
+        'inputs': [{
+            'id': 'game',
+            'label': 'Your Marvel vs. Capcom 2 Xbox disc image (.iso, serial CC-007) or the folder with its files (the one that holds default.xbe).',
+            'formats': [{'type': 'file', 'extensions': ['iso', 'xiso']}, {'type': 'folder'}],
             'check': {'file': 'default.xbe', 'xdvdfs': 'default.xbe'},
             'dumps': DUMPS,
-        },
-        'start': {'program': ['mvc2_recomp.exe']},
+        }],
+        'start': {'program': [program], 'opens': 'game'},
         'prepare': {
-            'program': ['mvc2_import.exe'],
-            'args': ['--prepare', '{game}', '{install}/game_files'],
+            'program': [program if linux else 'mvc2_import.exe'],
+            'args': ['--prepare', '--game={input:game}', f'--out={home}/game_files'],
             'label': 'Game files from your disc',
-            'timeout': 900,
+            'done': [f'{home}/game_files/default.xbe'],
+            'keeps_copy': True,       # a new release finds the files complete and asks for no disc
+        },
+        'system': {
+            **({'linux': {'glibc': '2.35', 'graphics': {'vulkan': '1.0'}}} if linux
+               else {'windows': {'version': '10', 'graphics': {'d3d11': '11_0'}}}),
+            'minimum': {
+                'os': '64-bit Linux from 2022 or later (SteamOS 3, Ubuntu 22.04)' if linux else 'Windows 10 or 11, 64-bit',
+                'gpu': 'A graphics card with a Vulkan driver' if linux else 'A graphics card with Direct3D 11',
+                'storage': '300 MB, and 700 MB more for the optional hi-res textures',
+            },
         },
         'config': [{
             'format': 'ini',
@@ -90,35 +113,31 @@ def manifest():
         }],
         'settings': settings,
         'saves': [DATA + '/SaveData'],
+        'android_saves_shared': True,         # the same files; the app's side is its save door (AndroidManifest.xml)
         # Named places for the buttons below. 'saves' is the launcher's own name for the save folder.
         'folders': {
             'saves': [{'path': DATA + '/SaveData'}],
             'data': [{'path': DATA}],
-            'textures': [{'path': '{install}/texture_pack'}],
-            # The game's own log, one file per run, the last three kept (src/mvc2_diag.c). The launcher puts the newest
+            'game': [{'path': home + '/game_files'}],
+            'textures': [{'path': home + '/texture_pack'}],
+            # The game's own log, one file per run, the last 20 kept (src/mvc2_diag.c). The launcher puts the newest
             # .log from here in the crash report a player sends.
             'logs': [{'path': DATA + '/logs'}],
         },
         'actions': [
             {'id': 'open-saves', 'label': 'Open the save folder', 'open': 'saves'},
             {'id': 'open-data', 'label': 'Open the settings folder', 'open': 'data',
-             'help': 'settings.ini: the video options and your keyboard keys ([keys]), also set by config.exe.'},
+             'help': 'settings.ini: the video options and your keyboard keys ([keys])'
+                     + ('.' if linux else ', also set by config.exe.')},
             {'id': 'open-textures', 'label': 'Open the hi-res texture folder', 'open': 'textures',
-             'help': 'Where the hi-res textures go. To install them, open the Textures tab in config.exe, or press F1 in '
-                     'the game and choose Hi-res textures.'},
+             'help': 'Where the hi-res textures go. To install them, press F1 in the game and choose Hi-res textures'
+                     + ('.' if linux else ', or open the Textures tab in config.exe.')},
             {'id': 'open-logs', 'label': 'Open the logs folder', 'open': 'logs',
-             'help': 'One log per run, the last three kept. Attach the newest to a problem report.'},
+             'help': 'One log per run, the last 20 kept. Attach the newest to a problem report.'},
             {'id': 'clear-downloads', 'label': 'Delete saved texture downloads', 'clear': 'data/Downloads',
              'help': 'Texture pack downloads you chose to keep for repairs (Setup deletes them by default). The installed textures stay.'},
         ],
-        'exit_codes': {
-            '2': 'The disc image or folder could not be found.',
-            '3': 'That file is not an Xbox disc image.',
-            '4': 'That is not the supported version of Marvel vs. Capcom 2.',
-            '5': 'The disc image is damaged or incomplete.',
-            '6': 'The game files could not be written to the install folder.',
-        },
-        'looks': {'graphics': 'd3d11', 'lines': 480},
+        'looks': {'graphics': 'vulkan' if linux else 'd3d11', 'lines': 480},
     }
 
 
@@ -129,8 +148,9 @@ def main():
     parser.add_argument('--build', type=Path, default=here / 'build_release' / 'Release')
     parser.add_argument('--out', type=Path, default=here / 'installer' / 'Output')
     parser.add_argument('--json-only', action='store_true', help='print recomplauncher.json and exit')
+    parser.add_argument('--linux', action='store_true', help="with --json-only: the AppImage's file")
     args = parser.parse_args()
-    text = json.dumps(manifest(), indent=2) + '\n'
+    text = json.dumps(manifest(args.linux), indent=2) + '\n'
     if args.json_only:
         sys.stdout.write(text)
         return
@@ -140,6 +160,7 @@ def main():
         for name in ('mvc2_recomp.exe', 'SDL3.dll', 'mvc2_import.exe', 'config.exe', 'mvc2_texture_download.exe',
                      'mvc2_server.exe', 'mvc2_server_cli.exe'):   # the room server: tray and terminal (lobby/)
             package.write(args.build / name, name)
+        from borders_art import make_all
         for picture in make_all(here / 'installer' / 'borders') + [here / 'installer' / 'borders' / 'README.txt']:
             package.write(picture, f'borders/{picture.name}')
         package.write(here / 'installer' / 'music' / 'README.txt', 'music/README.txt')   # custom music: how to add songs

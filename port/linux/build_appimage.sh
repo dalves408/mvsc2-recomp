@@ -59,6 +59,7 @@ PY
 if [ -f "$SRC/private/public_server.txt" ] && grep -a -q -F "$(tr -d '\r\n ' < "$SRC/private/public_server.txt")" "$A/usr/bin/mvc2_recomp"; then echo "the public server's address is readable in the program"; exit 1; fi
 SYNC=$(python3 "$SRC/scripts/build_id.py" --shared "$A/usr/bin/mvc2_recomp")
 [ "${SYNC_ID:-$SYNC}" = "$SYNC" ] || { echo "this game's sync ID is $SYNC, not $SYNC_ID: it could not play the other systems' games"; exit 1; }
+python3 "$SRC/scripts/recomplauncher_manifest.py" --version "$VER" --json-only --linux > "$A/recomplauncher.json"      # RecompLauncher reads it there
 chmod 755 "$A/AppRun" "$A/usr/bin/mvc2_recomp"
 bad=$(for f in "$A/usr/bin/mvc2_recomp" "$A/usr/lib/libSDL3.so.0"; do readelf --version-info -W "$f" | grep -o "GLIBC_2\.[0-9]*" | sort -t. -k2 -n -u | tail -1; done | awk -F. '$2 > 35')
 [ -z "$bad" ] || { echo "needs a glibc newer than 2.35: $bad"; exit 1; }

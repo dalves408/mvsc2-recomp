@@ -710,6 +710,11 @@ static void on_finger(const SDL_Event *e)
     else if (held && mouse == e->tfinger.fingerID) { if (t < 0) { held = 0; port_ui_mouse(x, y, 1, 0, 0); } else port_ui_mouse(x, y, 0, 0, 0); }
 }
 
+#ifndef __ANDROID__
+/* The pads are the game's only while its window is in front (a desktop that never tells of the focus: always). */
+static int in_front(void) { static volatile int had; if (SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS) had = 1; else if (had) return 0; return 1; }
+#endif
+
 /* The room's window hands its pads to the game in it. */
 static void *pads_thread(void *u)
 {
@@ -847,6 +852,9 @@ int port_window_main(int (*guest)(void))
         port_fatal("The game needs a graphics card with a Vulkan driver.");
         return 1;
     }
+#if !defined(__ANDROID__) && defined(MVC2_RELEASE)
+    sdl3pad_set_focus_check(in_front);
+#endif
     { extern const uint32_t *port_badge_px(int *, int *); int bw, bh; const uint32_t *px = port_badge_px(&bw, &bh); SDL_Surface *ic = SDL_CreateSurfaceFrom(bw, bh, SDL_PIXELFORMAT_ARGB8888, (void *)px, bw * 4); if (ic) { SDL_SetWindowIcon(s_win, ic); SDL_DestroySurface(ic); } }
     if (setting("MVC2_FULLSCREEN", 0)) SDL_SetWindowFullscreen(s_win, true);
     if (getenv("MVC2_VSYNC")) s_vsync = setting("MVC2_VSYNC", 1);

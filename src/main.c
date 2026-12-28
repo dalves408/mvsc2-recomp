@@ -399,6 +399,18 @@ static void player_save_fullscreen(int fullscreen)
     WritePrivateProfileStringA("display", "fullscreen", fullscreen ? "1" : "0", s_player_ini);
 }
 
+/* The pads are the game's only while its window (or the room's window it is in) is in front: RecompLauncher's overlay and
+ * other programs use them too. */
+static int player_in_front(void)
+{
+    extern HWND xbox_fb_window(void);
+    HWND g = xbox_fb_window(), f = GetForegroundWindow();
+    DWORD pid = 0;
+    if (!g || !f) return 1;
+    GetWindowThreadProcessId(f, &pid);
+    return pid == GetCurrentProcessId() || f == GetAncestor(g, GA_ROOT);
+}
+
 static void player_setup(void)
 {
     extern void (*xbox_fb_fullscreen_changed)(int);
@@ -443,6 +455,7 @@ static void player_setup(void)
         _putenv_s("RECOMP_WINDOW_SCALE", path);
     }
     xbox_fb_fullscreen_changed = player_save_fullscreen;
+    { extern void sdl3pad_set_focus_check(int (*)(void)); sdl3pad_set_focus_check(player_in_front); }
 }
 #endif
 

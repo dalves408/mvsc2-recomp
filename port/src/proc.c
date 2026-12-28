@@ -147,7 +147,12 @@ static int spawn(const char *exe, const char *cmd, int out, int err, int suspend
     if (!v || !n) { free(v); return 0; }
     if (exe) run = port_path(exe, path, sizeof path);
 #if defined(__linux__) && !defined(__ANDROID__)
-    if (getenv("APPIMAGE") && access(run, X_OK)) run = getenv("APPIMAGE");
+    if (access(run, X_OK)) {                             /* the game again, whose program is not in the folder it keeps things in */
+        static char self[1100];
+        ssize_t l;
+        if (getenv("APPIMAGE")) run = getenv("APPIMAGE");
+        else if ((l = readlink("/proc/self/exe", self, sizeof self - 1)) > 0) { self[l] = 0; run = self; }
+    }
 #endif
     for (i = 1; i + 1 < n; i++) if (!strcmp(v[i], "--lobby-child")) {       /* a game in this room's window: its pipes by number, and its pictures */
         unsigned long long a = 0, b = 0, w = 0;

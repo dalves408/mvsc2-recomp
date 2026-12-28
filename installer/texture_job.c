@@ -121,9 +121,12 @@ void tj_start(void)
         fail("mvc2_texture_download.exe is missing from the game folder. Reinstall the game, or use the texture addon Setup.");
         return;
     }
-    _snwprintf_s(s_flag, MAX_PATH, _TRUNCATE, L"%s\\data", dir);
-    CreateDirectoryW(s_flag, NULL);
-    _snwprintf_s(s_flag, MAX_PATH, _TRUNCATE, L"%s\\data\\stop-texture-install", dir);
+    _snwprintf_s(s_flag, MAX_PATH - 24, _TRUNCATE, L"%s\\recompdata", dir);         /* RecompLauncher's data folder, where there is one */
+    if (GetFileAttributesW(s_flag) == INVALID_FILE_ATTRIBUTES) {
+        _snwprintf_s(s_flag, MAX_PATH - 24, _TRUNCATE, L"%s\\data", dir);
+        CreateDirectoryW(s_flag, NULL);
+    }
+    wcscat_s(s_flag, MAX_PATH, L"\\stop-texture-install");
     DeleteFileW(s_flag);
     _snwprintf_s(cmd, sizeof cmd / sizeof *cmd, _TRUNCATE, L"\"%s\" --install \"%s\" --parent %lu --cancel \"%s\"",
                  exe, dir, GetCurrentProcessId(), s_flag);

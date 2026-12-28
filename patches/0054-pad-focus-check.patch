@@ -1,0 +1,46 @@
+diff --git a/src/input/sdl3_pad.c b/src/input/sdl3_pad.c
+index b9de77f..54db8d1 100644
+--- a/src/input/sdl3_pad.c
++++ b/src/input/sdl3_pad.c
+@@ -11,7 +11,7 @@
+  * the callers can be any threads; one lock keeps them out of each other.
+  *
+  * Pads read in the background like XInput did, so a pad keeps working when
+- * another window has the focus.
++ * another window has the focus, unless the title sets sdl3pad_set_focus_check.
+  */
+ #include "sdl3_pad.h"
+ 
+@@ -205,6 +205,9 @@ void sdl3pad_set_swap(int bits)
+     if (s_remote) s_remote->swap = 4u | (uint32_t)(bits & 3);
+ }
+ 
++static int (*volatile s_focus)(void);
++void sdl3pad_set_focus_check(int (*in_front)(void)) { s_focus = in_front; }
++
+ static SHORT flip_y(Sint16 v)
+ {
+     return v == -32768 ? 32767 : (SHORT)-v;     /* SDL's Y points down, XInput's up */
+@@ -266,6 +269,8 @@ DWORD sdl3pad_get_state(DWORD port, XINPUT_STATE *st)
+         x.sThumbLY = flip_y(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY));
+         x.sThumbRX = SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX);
+         x.sThumbRY = flip_y(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY));
++        if (s_focus && !s_focus())
++            memset(&x, 0, sizeof x);                      /* another window has it: nothing held */
+         if (memcmp(&x, &s_last[port], sizeof x) != 0) {   /* XInput's rule: new number on change */
+             s_last[port] = x;
+             s_packet[port]++;
+diff --git a/src/input/sdl3_pad.h b/src/input/sdl3_pad.h
+index e51014d..506c164 100644
+--- a/src/input/sdl3_pad.h
++++ b/src/input/sdl3_pad.h
+@@ -37,6 +37,9 @@ int sdl3pad_get_type(DWORD port);
+ /* Face buttons swapped for every pad: bit 0 A and B, bit 1 X and Y (a pad whose labels sit the other way). */
+ void sdl3pad_set_swap(int bits);
+ 
++/* Asked at every read: 0 = the title is not in front, and its pads read as untouched (NULL, the default: always read). */
++void sdl3pad_set_focus_check(int (*in_front)(void));
++
+ /* Pads another process reads (a title whose window belongs to another program, POSIX only): the one with the window calls
+  * sdl3pad_publish every few milliseconds, the title's calls sdl3pad_use_remote once and then has no pads of its own. */
+ typedef struct {
