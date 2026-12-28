@@ -685,10 +685,11 @@ void mvc2_music_resend(void)
  * The music is CRI ADX streams fed through ring buffers. Handing a chunk back to a ring (sub_002011D0: ring, side 0 or 1,
  * chunk {address, size}) checks that the chunk is the one the ring expects next; when it is not, or the side is neither,
  * the ring's error handler is called with -3. The game leaves the library's default handler there, sub_00200F20, which
- * is `jmp $`: the game stops for good (players' "freezes"; docs/STATUS.md had it as a decompression error). On the
- * console's one CPU it never fires, so it is a sign of two threads at one ring. This records what the handler was
- * given, the ring and the chunk, so the next report says which ring and how far off; then it stops as the original
- * does (asleep, not spinning). The freeze report repeats the record (mvc2_ring_error_line). */
+ * is `jmp $`: the thread stops for good, and the game with it at the next character change, which waits for the music
+ * (players' "freezes"). On the console's one CPU it never fires: it takes two threads at one stream, which the lock
+ * below now rules out. Should it fire all the same, this records what the handler was given, the ring and the chunk,
+ * and returns: the chunk is dropped (a skip in the music) and the game goes on. The freeze report repeats the record
+ * (mvc2_ring_error_line). */
 static char s_ringerr[1024];
 const char *mvc2_ring_error_line(void) { return s_ringerr[0] ? s_ringerr : NULL; }
 static void ring_error_trap(void)
@@ -696,6 +697,8 @@ static void ring_error_trap(void)
     uint32_t sp = g_esp, ring = KM32(sp + 0x1C), side = KM32(sp + 0x20), chunk = KM32(sp + 0x24);
     uint32_t r[16] = {0}, c[2] = {0}, cap, exp = 0, got = 0;
     int n, k;
+    static volatile LONG times;
+    if (InterlockedIncrement(&times) > 20) { g_esp += 4; return; }
     __try {
         for (k = 0; k < 16; k++) r[k] = KM32(ring + 4u * k);
         c[0] = KM32(chunk); c[1] = KM32(chunk + 4);
@@ -713,7 +716,95 @@ static void ring_error_trap(void)
         n += snprintf(s_ringerr + n, sizeof s_ringerr - n, " %08X", r[k]);
     fprintf(stderr, "%s\n", s_ringerr);
     fflush(stderr);
-    for (;;) Sleep(1000);                                    /* the original: jmp $ */
+    g_esp += 4;                                              /* ret; the original: jmp $ */
+}
+
+/* ---- the music library's lock ----------------------------------------------------------------------------------------
+ * The library (CRI ADX) runs on three threads: the game's own (starts and stops songs, and one tick a frame), the music
+ * thread (a tick every vertical blank) and the file thread (starts the next part of a stream when its file is ready).
+ * Its lock, the callbacks sub_001FFF10/sub_001FFF50 (called by sub_00204F00/F20 and by sub_00204FD0, sub_00205070,
+ * sub_00205130 and sub_00205180 themselves), only raises the thread's priority and counts at 0x593BA8; the
+ * tick, sub_001FF8C0, keeps itself out with a plain flag; and a ring's own lock, sub_00208140/sub_00208160, only counts.
+ * On the console's one CPU that is enough: the higher thread runs until it is done. With several cores nothing kept a
+ * song change from resetting a stream in the middle of another thread's tick: the ring then got back a chunk of the old
+ * song ([RINGERR]). All of them now take this one lock (scripts/patch_gen.ps1). Every caller of the callbacks must: one
+ * left out upset the count, and sub_00209870/sub_00209890 (let go of all of it round a file call, then take it back as
+ * often) took it once too often, so the game froze with nobody to give it back. sub_00200EF0/sub_00200F10 take it before
+ * they look at their count, 0x593C3C: they call the callbacks only at 0, so a second thread that saw the first one's 1 went
+ * in without the lock, and the first one, done before it, found the count not at 0 and kept the lock for good. It can be
+ * taken again by the thread that has it. Nothing under it waits for another thread. After 5 s it is taken as before, without the lock, rather than
+ * stopping the game. */
+static CRITICAL_SECTION s_adx_cs;
+static volatile LONG s_adx_init, s_adx_waits, s_adx_holder, s_adx_holds;   /* who has it and how often, for the log */
+static __declspec(thread) int s_adx_depth;                   /* this thread's holds */
+static __declspec(thread) int s_adx_missed;                  /* ... and takes given up on */
+/* The last takes (+) and gives (-), with the game's return addresses on the stack: who has it, when it is not free. */
+static struct { DWORD tid; int depth; uint32_t at[6]; } s_adx_ev[256];
+static volatile LONG s_adx_evn;
+static void adx_note(int depth)
+{
+    unsigned i = (unsigned)InterlockedIncrement(&s_adx_evn) & 255, k, n = 0;
+    s_adx_ev[i].tid = GetCurrentThreadId();
+    s_adx_ev[i].depth = depth;
+    for (k = 0; k < 40 && n < 6; k++) {
+        uint32_t v = KM32(g_esp + k * 4);
+        if (v > 0x11000u && v < 0x2C0000u) s_adx_ev[i].at[n++] = v;
+    }
+    while (n < 6) s_adx_ev[i].at[n++] = 0;
+}
+static void adx_tell(DWORD tid)
+{
+    static volatile LONG times;
+    unsigned k, i, n = 0;
+    if (InterlockedIncrement(&times) > 2) return;
+    for (k = 0; k < 256 && n < 40; k++) {
+        i = ((unsigned)s_adx_evn - k) & 255;
+        if (!s_adx_ev[i].tid || (k > 12 && s_adx_ev[i].tid != tid)) continue;
+        n++;
+        fprintf(stderr, "[MUSICLOCK]  %u ago: thread %lu %s, from %08X %08X %08X %08X %08X %08X\n", k, s_adx_ev[i].tid, s_adx_ev[i].depth > 0 ? "took it" : "gave it",
+                s_adx_ev[i].at[0], s_adx_ev[i].at[1], s_adx_ev[i].at[2], s_adx_ev[i].at[3], s_adx_ev[i].at[4], s_adx_ev[i].at[5]);
+    }
+}
+void mvc2_adx_lock(void)
+{
+    ULONGLONG t0 = 0;
+    int n = 0;
+    LONG w;
+    while (s_adx_init != 2) {
+        if (InterlockedCompareExchange(&s_adx_init, 1, 0) == 0) { InitializeCriticalSection(&s_adx_cs); InterlockedExchange(&s_adx_init, 2); }
+        else Sleep(0);
+    }
+    while (s_adx_missed || !TryEnterCriticalSection(&s_adx_cs)) {
+        if (s_adx_missed) { s_adx_missed++; return; }        /* inside one given up on: the same way out */
+        if (!t0) t0 = GetTickCount64();
+        if (n++ < 200) SwitchToThread(); else Sleep(1);
+        if (GetTickCount64() - t0 < 5000) continue;
+        fprintf(stderr, "[MUSICLOCK] not free after 5 s, going on without it (thread %lu; thread %ld has it, %ld times)\n",
+                GetCurrentThreadId(), s_adx_holder, s_adx_holds);
+        adx_tell((DWORD)s_adx_holder);
+        fflush(stderr);
+        s_adx_missed++;
+        return;
+    }
+    s_adx_depth++;
+    s_adx_holder = (LONG)GetCurrentThreadId(); s_adx_holds = s_adx_depth;
+    adx_note(s_adx_depth);
+    if (!t0) return;
+    w = InterlockedIncrement(&s_adx_waits);                  /* two threads were at the music at once */
+    t0 = GetTickCount64() - t0;
+    if (t0 >= 100 || (w & (w - 1)) == 0) {
+        fprintf(stderr, "[MUSICLOCK] kept two threads apart %ld times (this one waited %llu ms)\n", w, (unsigned long long)t0);
+        fflush(stderr);
+    }
+}
+void mvc2_adx_unlock(void)
+{
+    if (s_adx_missed) { s_adx_missed--; return; }
+    if (s_adx_depth <= 0) return;                            /* not this thread's */
+    adx_note(-s_adx_depth);
+    s_adx_depth--;
+    s_adx_holds = s_adx_depth;
+    LeaveCriticalSection(&s_adx_cs);
 }
 
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)

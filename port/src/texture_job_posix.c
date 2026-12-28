@@ -96,7 +96,7 @@ static int http_curl(const char *url, uint64_t from, HttpGot got, void *user, ch
     set(c.curl, 45 /* FAILONERROR */, 1L);
     set(c.curl, 78 /* CONNECTTIMEOUT */, 15L);
     set(c.curl, 19 /* LOW_SPEED_LIMIT */, 100L); set(c.curl, 20 /* LOW_SPEED_TIME */, 20L);
-    if (from) set(c.curl, 30115 /* RESUME_FROM_LARGE */, (int64_t)from);
+    if (from) set(c.curl, 30116 /* RESUME_FROM_LARGE */, (int64_t)from);
     r = go(c.curl);
     c.info(c.curl, 0x200002, &code);
     if (r) { snprintf(err, en, "%s", text ? text(r) : "The download broke off."); fprintf(stderr, "[TEXTURES] download: curl %d, status %ld\n", r, code); }
@@ -114,7 +114,7 @@ static int dl_got(void *user, const void *p, size_t n, int status)
         if (d->from && status != 206) {                 /* the whole file again: never append it to a part */
             fflush(d->f);
             if (ftruncate(fileno(d->f), 0)) return 0;
-            rewind(d->f); s_done = 0;
+            rewind(d->f); phase(DOWNLOADING, 0, TP_DOWNLOAD_BYTES);
         }
     }
     if (s_done + n > TP_DOWNLOAD_BYTES) { fail("The server sent an unexpected texture pack."); return 0; }
@@ -355,7 +355,7 @@ void tj_text(char *out, size_t n)
     else {
         uint64_t d = s_done, t = s_total, now = GetTickCount64();
         double pct = t ? (double)(d > t ? t : d) * 100.0 / (double)t : 0.0;
-        if (now - s_rt >= 1000) { double r = (double)(d - s_rd) * 1000.0 / (double)(now - s_rt); s_rate = s_rate ? s_rate * 0.6 + r * 0.4 : r; s_rt = now; s_rd = d; }
+        if (now - s_rt >= 1000) { double r = (double)(d > s_rd ? d - s_rd : 0) * 1000.0 / (double)(now - s_rt); s_rate = s_rate ? s_rate * 0.6 + r * 0.4 : r; s_rt = now; s_rd = d; }
         if (s_phase == DOWNLOADING && s_rate > 0) snprintf(out, n, "Downloading %.0f%% (%.0f / %.0f MB, %.1f MB/s)", pct, d / 1e6, t / 1e6, s_rate / 1e6);
         else if (s_phase == DOWNLOADING) snprintf(out, n, "Downloading %.0f%% (%.0f / %.0f MB)", pct, d / 1e6, t / 1e6);
         else if (s_phase == VERIFYING) snprintf(out, n, "Checking the download %.0f%%", pct);

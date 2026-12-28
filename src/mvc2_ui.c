@@ -548,13 +548,24 @@ void ui_option_row(HDC dc, const UiFonts *f, const RECT *row, const char *label,
     if (right) *right = rr;
 }
 
+/* The font for a button's text in "room" pixels: closer letters first, then the smaller fonts. */
+static HFONT button_font(HDC dc, const UiFonts *f, const char *text, int room, int *ex)
+{
+    *ex = ui_px(f, 2);
+    if (spaced_w(dc, f->head, text, *ex) <= room) return f->head;
+    *ex = 0;
+    if (spaced_w(dc, f->head, text, 0) <= room) return f->head;
+    return spaced_w(dc, f->body, text, 0) <= room ? f->body : f->fine;
+}
+
 void ui_button(HDC dc, const UiFonts *f, const RECT *r, const char *text, int primary, int selected, int hover)
 {
-    int ex = ui_px(f, 2);
+    int ex;
+    HFONT font = button_font(dc, f, text, r->right - r->left - ui_px(f, 16), &ex);
     COLORREF fill_c = primary ? (hover || selected ? UI_RED_HOT : UI_RED) : (hover || selected ? UI_PANEL_HOT : UI_PANEL);
     COLORREF edge = selected ? UI_YELLOW : (hover ? UI_WHITE : (primary ? RGB(255, 150, 150) : UI_EDGE));
     ui_round(dc, r, ui_px(f, 10), fill_c, edge, ui_px(f, 2));
-    spaced(dc, f->head, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), r, text,
+    spaced(dc, font, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), r, text,
            DT_CENTER | DT_VCENTER | DT_SINGLELINE, ex);
 }
 
@@ -749,15 +760,17 @@ static int combo_icon(HDC dc, const UiFonts *f, int x, int cy, int h, const char
 void ui_button_glyph(HDC dc, const UiFonts *f, const RECT *r, const char *text, const char *tok, int style, int primary,
                      int selected, int hover)
 {
-    int ex = ui_px(f, 2), h = (r->bottom - r->top) * 6 / 10, gap = ui_px(f, 10), iw, tw, w, x;
+    int ex, h = (r->bottom - r->top) * 6 / 10, gap = ui_px(f, 10), iw, tw, w, x;
+    HFONT font;
     RECT t = *r;
     if (style == PR_KEYS || !tok || !tok[0]) { ui_button(dc, f, r, text, primary, selected, hover); return; }
     iw = combo_icon(dc, f, 0, 0, h, tok, style, 0);
-    tw = spaced_w(dc, f->head, text, ex); w = iw + gap + tw; x = (r->left + r->right - w) / 2;
+    font = button_font(dc, f, text, r->right - r->left - ui_px(f, 16) - iw - gap, &ex);
+    tw = spaced_w(dc, font, text, ex); w = iw + gap + tw; x = (r->left + r->right - w) / 2;
     ui_button(dc, f, r, "", primary, selected, hover);
     combo_icon(dc, f, x, (r->top + r->bottom) / 2, h, tok, style, 1);
     t.left = x + iw + gap;
-    spaced(dc, f->head, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), &t, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ex);
+    spaced(dc, font, primary ? UI_WHITE : (hover || selected ? UI_YELLOW : UI_WHITE), &t, text, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ex);
 }
 
 void ui_progress(HDC dc, const UiFonts *f, const RECT *r, int permille, const char *text)

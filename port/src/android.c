@@ -17,7 +17,7 @@
 extern char **environ;
 extern int mvc2_port_main(int argc, char **argv);
 static JavaVM *s_vm;
-static jclass s_act, s_nat, s_str;
+static jclass s_act, s_nat, s_rep, s_fil, s_str;
 static char s_dir[1024];
 int port_status_fd = -1;                /* a room's game: its number, and at the end its code, for the room (proc.c) */
 
@@ -29,6 +29,8 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *u)
     if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return -1;
     s_act = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "org/mvc2/recomp/GameActivity"));
     s_nat = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "org/mvc2/recomp/Native"));
+    s_rep = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "org/mvc2/recomp/Report"));
+    s_fil = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "org/mvc2/recomp/Files"));
     s_str = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "java/lang/String"));
     return JNI_VERSION_1_6;
 }
@@ -94,6 +96,13 @@ JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_pausing(JNIEnv *e, jclass c)
     extern void port_window_pausing(void);
     (void)e; (void)c;
     port_window_pausing();
+}
+
+JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_fresh(JNIEnv *e, jclass c)
+{
+    extern void port_window_fresh(void);
+    (void)e; (void)c;
+    port_window_fresh();
 }
 
 JNIEXPORT void JNICALL Java_org_mvc2_recomp_Native_keyboard(JNIEnv *e, jclass c, jint px)
@@ -208,6 +217,39 @@ void port_android_immersive(void)
     JNIEnv *e = env_get(&mine);
     if (!e) return;
     (*e)->CallStaticVoidMethod(e, s_act, (*e)->GetStaticMethodID(e, s_act, "immersive", "()V"));
+    env_done(e, mine);
+}
+
+/* The menu's "Screen rotation": 0 sideways only, 1 as the player holds it once it was held sideways, 2 at once. */
+void port_android_turn(int how)
+{
+    int mine;
+    JNIEnv *e = env_get(&mine);
+    if (!e) return;
+    (*e)->CallStaticVoidMethod(e, s_act, (*e)->GetStaticMethodID(e, s_act, "turn", "(I)V"), (jint)how);
+    env_done(e, mine);
+}
+
+/* The menu's "Open music folder" and "Open border folder": in Android's Files app (Files.java). */
+void port_android_folder(const char *top)
+{
+    int mine;
+    JNIEnv *e = env_get(&mine);
+    if (!e) return;
+    (*e)->CallStaticBooleanMethod(e, s_fil, (*e)->GetStaticMethodID(e, s_fil, "open", "(Ljava/lang/String;)Z"), (*e)->NewStringUTF(e, top));
+    env_done(e, mine);
+}
+
+/* The menu's "Report a problem": the logs in one file, on Android's share screen (Report.java). */
+void port_android_report(void)
+{
+    extern void mvc2_diag_flush(void);
+    int mine;
+    JNIEnv *e;
+    fprintf(stderr, "[REPORT] the player asked for a problem report\n");
+    mvc2_diag_flush();
+    if (!(e = env_get(&mine))) return;
+    (*e)->CallStaticVoidMethod(e, s_rep, (*e)->GetStaticMethodID(e, s_rep, "send", "()V"));
     env_done(e, mine);
 }
 

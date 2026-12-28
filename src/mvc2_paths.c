@@ -9,6 +9,7 @@
  * LOCALAPPDATA. */
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 const char *mvc2_data_dir(void)
@@ -16,6 +17,14 @@ const char *mvc2_data_dir(void)
     static char dir[MAX_PATH];
     if (!dir[0]) {
         char *slash;
+        /* A server's bots all run from one copy of the game: each has its own folder, above all for netplay_save, which every
+         * match empties first. Sharing it, two games starting together met different saves and went out of step. */
+        const char *bot = getenv("MVC2_BOT_DIR");
+        if (bot && *bot && strlen(bot) < MAX_PATH - 8) {
+            snprintf(dir, sizeof dir, "%s\\data", bot);
+            CreateDirectoryA(dir, NULL);
+            return dir;
+        }
 #ifdef MVC2_RELEASE
         if (!GetModuleFileNameA(NULL, dir, MAX_PATH - 8) || (slash = strrchr(dir, '\\')) == NULL)
             strcpy(dir, ".\\data");

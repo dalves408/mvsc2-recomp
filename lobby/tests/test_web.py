@@ -122,7 +122,7 @@ def lan_ip():
 
 def main():
     data = tempfile.mkdtemp(prefix='mvc2lobby_web_')
-    env = dict(os.environ, MVC2_LOBBY_ADMIN_PASSWORD=PW, MVC2_LOBBY_WEB_PORT=str(WEB))
+    env = dict(os.environ, MVC2_LOBBY_ADMIN_PASSWORD=PW, MVC2_LOBBY_WEB_PORT=str(WEB), MVC2_LOBBY_USAGE_SECS='3')
     srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, env=env)
     out = []
@@ -215,6 +215,37 @@ def main():
         ps = op.json('/api/history/Season-2')[1]['players']
         check(len(ps) == 1 and ps[0]['matches'] == 0, 'after the merge both sides are one player (a match against oneself does not count)')
 
+        print('usage')
+        check(Web().req('/api/usage?h=24')[0] == 401, 'the usage needs signing in')
+        time.sleep(4)
+        st, u = op.json('/api/usage?h=24')
+        kinds = [e[0] for e in u['events']]
+        names = {int(k): v[1] for k, v in u['who'].items()}
+        check(st == 200 and kinds.count('S') == 1 and kinds.count('J') == 2 and kinds.count('M') == 4, 'the start, both joins and the four matches are in it')
+        ms = [e for e in u['events'] if e[0] == 'M']
+        check([names[ms[0][2]], names[ms[0][3]]] == ['Ana', 'Ben'] and [m[5] for m in ms] == [1, 1, 2, 2] and ms[0][13] == 'ok', 'a match has its players, winner and result')
+        check(all(0 <= v[2] < 100 and v[2] <= v[3] and v[4] == 0 for v in u['who'].values()), "both players' pings were measured, none lost")
+        check(u['load'] and max(l[2] for l in u['load']) == 2 and u['rss_kb'] > 500 and u['in_kb'] >= 1 and u['out_kb'] >= 1, 'people, memory and traffic are measured')
+        st, pg = op.json('/api/usage/ping?h=1&id=' + a.install)
+        check(st == 200 and pg['name'] == 'Ana' and pg['step'] == 60 and sum(q[3] for q in pg['ping']) >= 2, "one player's ping over time")
+        check(op.req('/api/usage/ping?h=1&id=ffff')[0] == 404, 'an unknown player is refused')
+        p0 = op.json('/api/state')[1]['people'][0]
+        check(p0['ping_avg'] >= 0 and p0['ping_max'] >= p0['ping_avg'] and p0['ping_lost'] == 0, 'the room shows the average and highest ping')
+        c = Player('Cy\tO')
+        c.wait('W')
+        c.q.put(('stop', b''))
+        slow = Player('Slow')
+        slow.wait('W')
+        slow.send = lambda *x: None                              # answers no pings from here on
+        time.sleep(7)
+        w = [v for v in op.json('/api/usage?h=1')[1]['who'].values() if v[1] == 'Slow'][0]
+        check(w[4] >= 400, 'pings not answered are counted as lost (%d in 1000)' % w[4])
+        ns = [p['num'] for p in op.json('/api/state')[1]['people'] if p['name'] == 'Slow'][0]
+        op.act(a='kick', num=ns)
+        time.sleep(0.3)
+        ev = [e for e in op.json('/api/usage?h=1')[1]['events'] if e[0] == 'L']
+        check(len(ev) == 1 and ev[0][4] >= 6 and ev[0][5] == 0, 'someone who leaves is recorded with their time here')
+
         print('sign-out')
         sid = [x['id'] for x in op.json('/api/state')[1]['sessions'] if x['account'] == 'mod1'][0]
         check(op.act(a='signout', id=sid)[0] == 200 and mod.req('/api/state')[0] == 401, 'the operator signs a moderator out')
@@ -250,6 +281,20 @@ def main():
             srv.stdin.write('quit\n'); srv.stdin.flush(); srv.wait(timeout=5)
         except Exception:
             srv.kill()
+        try:                                                     # what is kept: everyone's visit ended, and it reads back
+            lines = open(os.path.join(data, 'usage.txt'), encoding='utf-8').read().splitlines()
+            check(sum(l[0] == 'J' for l in lines) == sum(l[0] == 'L' for l in lines) == 4, 'stopping the server ends the visits in usage.txt')
+            srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env, text=True)
+            time.sleep(1.0)
+            again = Web()
+            again.login('operator', PW)
+            u = again.json('/api/usage?h=0')[1]
+            kinds = [e[0] for e in u['events']]
+            check(kinds.count('M') == 4 and kinds.count('S') == 2 and len(u['who']) == 4, 'after a restart the usage is still there')
+            srv.stdin.write('quit\n'); srv.stdin.flush(); srv.wait(timeout=5)
+        except Exception as e:
+            check(False, 'usage after a restart: %r' % e)
+            srv.kill()
         shutil.rmtree(data, ignore_errors=True)
     print('\n%d failed' % len(failures) if failures else '\nall passed')
     if failures:
@@ -257,4 +302,5 @@ def main():
     sys.exit(1 if failures else 0)
 
 
-main()
+if __name__ == '__main__':
+    main()

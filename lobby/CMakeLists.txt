@@ -35,7 +35,7 @@ if(WIN32)
     target_include_directories(mvc2_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     foreach(t mvc2_lobby mvc2_server mvc2_server_cli)
         target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-        target_link_libraries(${t} PRIVATE ws2_32 bcrypt advapi32 iphlpapi)
+        target_link_libraries(${t} PRIVATE ws2_32 bcrypt advapi32 iphlpapi winhttp)
         set_target_properties(${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
         if(MSVC)
             # the C runtime linked in, so the server runs on a PC without the Visual C++ redistributable

@@ -999,6 +999,8 @@ static int tray_main(int argc, char **argv)
     }
     if (g_logf != INVALID_HANDLE_VALUE) CloseHandle(g_logf);
     ReleaseMutex(mx);
+    CloseHandle(mx);
+    if (g_upd_restart) upd_again(NULL);              /* the updated server, with its icon */
     return (int)msg.wParam;
 }
 

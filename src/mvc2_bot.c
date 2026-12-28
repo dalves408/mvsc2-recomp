@@ -81,6 +81,7 @@ static void watch_opponent(const Mvc2Fighter *o)
     s_opp_busy = busy;
 }
 
+
 static int react_frames(void);
 
 /* The opponent's move once the bot has had time to notice it, else NULL. */
@@ -91,10 +92,12 @@ static const Mvc2Move *opp_move_noticed(void)
 
 static FILE *s_log;               /* MVC2_BOT_LOG=<file>: each decision, for tests */
 
+#include "mvc2_bot_learn.inc"
+
 static uint32_t rnd(void) { s_rng = s_rng * 1103515245u + 12345u; return s_rng >> 8; }
 static int chance(int percent) { return (int)(rnd() % 100) < percent; }
 
-static int react_frames(void) { int r = 28 - s_level * 2; return r < 6 ? 6 : r; }   /* level 6: 16 frames */
+static int react_frames(void) { int r = 28 - s_level * 2 + s_set[SET_REACT].v; return r < 6 ? 6 : r > 50 ? 50 : r; }   /* level 6: 16 frames */
 
 static int is_free(int st) { return st == MVC2_ST_STAND || st == MVC2_ST_WALK || st == MVC2_ST_CROUCH_DOWN || st == MVC2_ST_CROUCH || st == MVC2_ST_CROUCH_UP; }
 static int is_attack(int st) { return st == MVC2_ST_NORMAL || st == MVC2_ST_SPECIAL || st == MVC2_ST_HYPER || st == 30; }
@@ -137,7 +140,8 @@ enum { PICK_HYPER = 1, PICK_NO_THROW = 2 };
 static const Mvc2Move *pick(const Mvc2Move *mv, int n, int dist, int want_fast, int opp_air, int flags)
 {
     const Mvc2Move *best = NULL;
-    int i, bs = -1000000;
+    int i, bs = -1000000, pts[LN_MOVES];
+    ln_points(dist, n, pts);
     for (i = 0; i < n; i++) {
         const Mvc2Move *m = &mv[i];
         int s;
@@ -153,9 +157,11 @@ static const Mvc2Move *pick(const Mvc2Move *mv, int n, int dist, int want_fast, 
         if (m->stand == GUARD_HIT || m->crouch == GUARD_HIT) s += 40;   /* a low or an overhead */
         if (m->kind == MK_AIR && !opp_air) s += 20;
         if (m->kind == MK_HYPER) s += 150;
+        if (i < LN_MOVES) s += pts[i];                                  /* what its fights taught it */
         s += (int)(rnd() % (unsigned)(400 - s_level * 25));            /* variety; less at higher levels */
         if (s > bs) { bs = s; best = m; }
     }
+    if (best) ln_move(dist, (int)(best - mv));
     return best;
 }
 
@@ -168,6 +174,8 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
 
     if (s_nhist <= (uint32_t)react_frames()) return;
     mv = mvc2_moves_of(me->character, &n);
+    s_ln_char = me->character;
+    s_ln_ctx = LC_ATTACK;
 
     {
         const Mvc2Move *om = opp_move_noticed();
@@ -177,7 +185,11 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
             threat = (is_attack(opp->state) && (dist < 300 || opp->state == MVC2_ST_SPECIAL || opp->state == MVC2_ST_HYPER)) ||
                      (opp->y > 30 && dist < 260);
     }
-    if (threat && !s_threat) s_will_guard = chance(45 + s_level * 5);   /* decided once per attack it notices */
+    if (threat && !s_threat) {
+        s_will_guard = chance(45 + s_level * 5 + s_set[SET_GUARD].v + ln_guard_adj(dist));
+        ln_guard(dist, s_will_guard);
+    }
+      /* decided once per attack it notices */
     s_threat = threat;
     threat = threat && s_will_guard;
     /* a move under way: follow it, noting whether it hit; walking and waiting give way to a guard */
@@ -189,7 +201,9 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
     /* it hit: keep going with something fast (a chain or a special) */
     if (s_plan.name && s_plan.is_attack && (s_plan.hit_seen || opp_now->state == MVC2_ST_HIT) && s_combo < 4 && mv &&
         chance(40 + s_level * 6)) {
-        const Mvc2Move *m = pick(mv, n, dist, s_combo >= 1 ? 70 : 14, 0, PICK_NO_THROW | (s_combo >= 1 && chance(25 + s_level * 4) ? PICK_HYPER : 0));
+        const Mvc2Move *m;
+        s_ln_ctx = LC_COMBO;
+        m = pick(mv, n, dist, s_combo >= 1 ? 70 : 14, 0, PICK_NO_THROW | (s_combo >= 1 && chance(25 + s_level * 4) ? PICK_HYPER : 0));
         if (m) { s_combo++; plan_move(m); snprintf(s_status, sizeof s_status, "combo %d: %s", s_combo, m->name); return; }
     }
     s_plan.name = NULL;
@@ -227,10 +241,11 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
     s_combo = 0;
     if (!mv) { plan_hold("no moves", FWDF(face), 20); snprintf(s_status, sizeof s_status, "no move library for this character"); return; }
 
+    s_ln_ctx = LC_PUNISH;
     /* punish: a move it knows leaves the opponent open longer than one of its own takes to land */
     {
         const Mvc2Move *om = opp_move_noticed();
-        if (om && om->duration < 255 && opp_now->y == 0 && chance(30 + s_level * 6)) {
+        if (om && om->duration < 255 && opp_now->y == 0 && chance(30 + s_level * 6 + s_set[SET_PUNISH].v)) {
             int left = om->duration - (int)(s_frame - s_opp_t0);
             const Mvc2Move *m = left > 3 ? pick(mv, n, dist, left - 1, 0, PICK_NO_THROW) : NULL;
             if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "punish %s: %s", om->name, m->name); return; }
@@ -238,15 +253,16 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
     }
     /* punish: the opponent is stuck in an attack's recovery close by */
     if (is_attack(opp_now->state) && is_attack(s_hist[(s_nhist - 8) % HIST].state) && opp_now->y == 0 && dist < 260 &&
-        chance(20 + s_level * 6)) {
+        chance(20 + s_level * 6 + s_set[SET_PUNISH].v)) {
         const Mvc2Move *m = pick(mv, n, dist, 8, 0, PICK_NO_THROW);
         if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "punish: %s", m->name); return; }
     }
     /* anti-air */
-    if (opp->y > 60 && dist < 240 && chance(30 + s_level * 5)) {
+    if (opp->y > 60 && dist < 240 && chance(30 + s_level * 5 + s_set[SET_ANTIAIR].v)) {
         const Mvc2Move *m = pick(mv, n, dist, 10, 1, PICK_NO_THROW);
         if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "anti-air: %s", m->name); return; }
     }
+    s_ln_ctx = LC_ATTACK;
     /* tag a partner in: LP+LK brings the first partner, HP+HK the second (probe, from a standing point character).
      * When the point character is hurt and a partner is fitter, with room to do it; now and then anyway. Which
      * partner a button brings after earlier tags is not known, so a tag that changed nothing tries the other one. */
@@ -270,16 +286,17 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         }
     }
     /* an assist now and then */
-    if (s_assist_cool <= 0 && dist > 200 && chance(2)) {
+    if (s_assist_cool <= 0 && dist > 200 && chance(2 + (s_set[SET_ASSIST].v + ln_adj(dist, LA_ASSIST)) / 10)) {
+        ln_act(dist, LA_ASSIST);
         plan_hold("assist", rnd() & 1 ? MVC2_IN_A1 : MVC2_IN_A2, 4);
         s_assist_cool = 600;
         snprintf(s_status, sizeof s_status, "calls a partner");
         return;
     }
     /* attack when something reaches, else close in or wait */
-    if (chance(25 + s_level * 4)) {
+    if (chance(25 + s_level * 4 + s_set[SET_ATTACK].v + ln_adj(dist, LA_ATTACK))) {
         const Mvc2Move *m = pick(mv, n, dist, 0, opp->y > 0, 0);
-        if (m) { plan_move(m); snprintf(s_status, sizeof s_status, "attack: %s (%d dmg, %d frames)", m->name, m->damage, m->startup); return; }
+        if (m) { ln_act(dist, LA_ATTACK); plan_move(m); snprintf(s_status, sizeof s_status, "attack: %s (%d dmg, %d frames)", m->name, m->damage, m->startup); return; }
     }
     if (dist > 160 && (is_attack(opp->state) || is_attack(opp_now->state))) {
         /* it is still attacking (a projectile or a beam reaches further than the move's reach): don't walk or dash
@@ -289,11 +306,11 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         snprintf(s_status, sizeof s_status, "wait out its attack");
         return;
     }
-    if (dist > 380 && chance(30)) {
+    if (dist > 380 && chance(30 + ln_adj(dist, LA_DASH))) {
         int i;
-        for (i = 0; i < n; i++) if (mv[i].kind == MK_MOVE && mv[i].dx > 100) { plan_move(&mv[i]); snprintf(s_status, sizeof s_status, "dash in"); return; }
+        for (i = 0; i < n; i++) if (mv[i].kind == MK_MOVE && mv[i].dx > 100) { ln_act(dist, LA_DASH); plan_move(&mv[i]); snprintf(s_status, sizeof s_status, "dash in"); return; }
     }
-    if (dist > 160 && chance(75)) {
+    if (dist > 160 && chance(75 + ln_adj(dist, LA_WALK))) {
         int i, best = 0, frames, on = 0, oreach = 0;
         const Mvc2Move *om = mvc2_moves_of(opp_now->character, &on);
         for (i = 0; i < n; i++)                      /* the reach of its usual ground attacks */
@@ -307,15 +324,18 @@ static void think(const Mvc2Fighter *me, const Mvc2Fighter *opp_now)
         if (oreach && dist - frames * 5 < oreach && best && best - REACH_MARGIN < oreach && chance(50 + s_level * 4)) {
             /* the next steps enter its reach before ours: wait at the edge for it to commit, or jump in */
             /* a jump from 300-499 lands on it; from closer it is hit on the way up, from further it lands short */
-            if ((!(s_exp & 16) || (dist >= 300 && dist < 500)) && chance(s_exp & 8 ? 12 : 25)) { plan_hold("jump in", FWDF(face) | MVC2_IN_UP, 4); snprintf(s_status, sizeof s_status, "jump in"); return; }
+            if ((!(s_exp & 16) || (dist >= 300 && dist < 500)) && chance((s_exp & 8 ? 12 : 25) + s_set[SET_JUMP].v + ln_adj(dist, LA_JUMP))) { ln_act(dist, LA_JUMP); plan_hold("jump in", FWDF(face) | MVC2_IN_UP, 4); snprintf(s_status, sizeof s_status, "jump in"); return; }
+            ln_act(dist, LA_WAIT);
             plan_hold("wait", BACKF(face), 6 + (int)(rnd() % 10));
             snprintf(s_status, sizeof s_status, "wait at its reach");
             return;
         }
+        ln_act(dist, LA_WALK);
         plan_hold("walk in", FWDF(face), frames);
         snprintf(s_status, sizeof s_status, "walk in");
         return;
     }
+    ln_act(dist, LA_WAIT);
     plan_hold("wait", BACKF(face) | (chance(50) ? MVC2_IN_DOWN : 0), 4 + (int)(rnd() % 10));
     snprintf(s_status, sizeof s_status, "wait (guarding)");
 }
@@ -332,7 +352,7 @@ static int bot_step(int may_play, int force_side, int write, uint32_t *out)
     int m, i, ms, os;
 
     if (!s_on || !may_play || !mvc2_match_on()) {
-        if (s_side >= 0 && !mvc2_match_on()) { s_side = -1; s_nhist = 0; s_plan.name = NULL; }
+        if (s_side >= 0 && !mvc2_match_on()) { { s_side = -1; s_nhist = 0; s_plan.name = NULL; ln_flush(); } }
         return 0;
     }
     if (s_side < 0) {                                   /* a new match: the CPU's side, else the wanted side, else 2 */
@@ -341,7 +361,7 @@ static int bot_step(int may_play, int force_side, int write, uint32_t *out)
             for (i = 0; i < 2; i++) if (GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)point_slot(i))[F_CPU]) s_side = i;
         s_rng = 0x9E3779B9u ^ (uint32_t)s_side * 7919u ^ s_seed * 2654435761u;
         s_nhist = 0; s_combo = 0; s_assist_cool = 300; s_tag_cool = 600; s_tag_from = -1; memset(&s_plan, 0, sizeof s_plan);
-        s_opp_idle = 0; s_opp_busy = 0; s_opp_move = NULL;
+        s_opp_idle = 0; s_opp_busy = 0; s_opp_move = NULL; s_nlw = 0;
         {
             Mvc2Fighter a, b;
             int ok = mvc2_fighter_read(point_slot(s_side), &a) && mvc2_fighter_read(point_slot(1 - s_side), &b);
@@ -356,6 +376,14 @@ static int bot_step(int may_play, int force_side, int write, uint32_t *out)
     s_hist[s_nhist++ % HIST] = opp;
     s_frame++;
     watch_opponent(&opp);
+    if (s_ln_on) {
+        Mvc2Fighter q;
+        int sd;
+        for (sd = 0; sd < 2; sd++)
+            for (s_tot[sd] = 0, m = 0; m < 3; m++)
+                if (mvc2_fighter_read(MVC2_FIGHTER_SLOT(sd ? 1 - s_side : s_side, m), &q) && q.health > 0) s_tot[sd] += q.health;
+        ln_settle(0);
+    }
     if (s_assist_cool > 0) s_assist_cool--;
     if (s_tag_cool > 0) s_tag_cool--;
 
@@ -505,6 +533,11 @@ void mvc2_bot_team_hook(void)
         if (fight && !last_fight)                     /* a fight starts (the CPU's level matters in Arcade) */
             fprintf(stderr, "[BOT] a fight starts, difficulty %d of 8, speed %s\n", GP(0x006555E0u + 0x4Fu)[0] + 1,
                     GP(FIGHT_SPEED)[0] == 1 ? "Turbo" : GP(FIGHT_SPEED)[0] ? "Turbo 2" : "Normal");
+        if (fight != last_fight) {                    /* TEST: MVC2_FIGHT_HZ=<n>: the fights uncapped, to compare stages */
+            extern void xbox_set_vblank_hz(unsigned hz);
+            const char *hz = getenv("MVC2_FIGHT_HZ");
+            if (hz && atoi(hz) > 0) { xbox_set_vblank_hz(fight ? (unsigned)atoi(hz) : 60u); fprintf(stderr, "[STAGE] %d fight %s\n", s_stage, fight ? "starts" : "ends"); }
+        }
         last_fight = fight;
     }
     if (mode == MODE_LOADING) { s_team_loading = 1; return; }
@@ -617,6 +650,11 @@ static void assist_load(void)
     const char *v = getenv("MVC2_BOT_MEMORY");
     if (s_as_loaded) return;
     s_as_loaded = 1;
+    if (s_ln_on)                                                       /* the brain has them */
+        for (c = 0; c < 64; c++) for (t = 0; t < 3; t++) {
+            float k = s_ln.as[c][t].n > 1000 ? 1000 / s_ln.as[c][t].n : 1;
+            s_as_games[c][t] = (uint16_t)(s_ln.as[c][t].n * k); s_as_wins[c][t] = (uint16_t)(s_ln.as[c][t].s * k);
+        }
     if (v && *v) snprintf(s_as_path, sizeof s_as_path, "%s", v);
     else {
         char *e;
@@ -624,7 +662,7 @@ static void assist_load(void)
         e = strrchr(s_as_path, '\\');
         snprintf(e ? e + 1 : s_as_path, sizeof s_as_path - (size_t)(e ? e + 1 - s_as_path : 0), "bot_assists.txt");
     }
-    if ((f = fopen(s_as_path, "r")) == NULL) return;
+    if (s_ln_on || (f = fopen(s_as_path, "r")) == NULL) return;
     {
         char line[96];
         while (fgets(line, sizeof line, f))                            /* "# ..." lines are notes */
@@ -638,6 +676,7 @@ static void assist_load(void)
 static void assist_save(void)
 {
     char tmp[MAX_PATH + 8]; FILE *f; int c, t;
+    if (s_ln_on) return;
     snprintf(tmp, sizeof tmp, "%s.new", s_as_path);
     if ((f = fopen(tmp, "w")) == NULL) return;
     fprintf(f, "# character (hex) assist type (0 alpha, 1 beta, 2 gamma) fights wins\n");
@@ -778,7 +817,9 @@ static void assist_learn(int sd)
         if (c < 0 || c >= 64 || t < 0 || t > 2 || s_as_games[c][t] >= 60000) continue;
         s_as_games[c][t]++;
         if (won) s_as_wins[c][t]++;
+        if (ln_counts()) { s_ln_added = 1; s_ln.as[c][t].n++; s_lnew.as[c][t].n++; if (won) { s_ln.as[c][t].s++; s_lnew.as[c][t].s++; } }
     }
+    ln_flush();                                                        /* a game may be ended before the menus come back */
     assist_save();
     fprintf(stderr, "[BOT] fight %s: assists %s %d, %s %d, %s %d recorded\n", won ? "won" : "lost",
             mvc2_char_name(s_as_char[0]), s_as_typ[0], mvc2_char_name(s_as_char[1]), s_as_typ[1], mvc2_char_name(s_as_char[2]), s_as_typ[2]);
@@ -978,6 +1019,8 @@ void mvc2_bot_init(void)
     if ((v = getenv("MVC2_BOT_SIDE")) != NULL) s_side_want = atoi(v) ? 1 : 0;
     if ((v = getenv("MVC2_BOT_LOG")) != NULL) s_log = fopen(v, "w");
     if ((v = getenv("MVC2_BOT_SEED")) != NULL) s_seed = (uint32_t)strtoul(v, NULL, 10);
+    else if (getenv("MVC2_BOT_KEY")) s_seed = GetTickCount();   /* a server's bot: not the same choices every match */
+    ln_load();
     if ((v = getenv("MVC2_BOT_TEAM")) != NULL) team_parse(v);
     if ((v = getenv("MVC2_GAME_DIFFICULTY")) != NULL) {
         s_difficulty = !strcmp(v, "max") ? 7 : atoi(v);

@@ -22,6 +22,7 @@ typedef struct {
     _Atomic uint32_t stretch, upscale, border;                  /* its picture settings; the border's id in the layers, or 0 */
     _Atomic uint32_t menu;                                      /* its F1 menu is open */
     _Atomic uint32_t controls;                                  /* its menu's on-screen controls: 1 off, 2 on; 0 not told yet */
+    _Atomic uint32_t edit, turn;                                /* the player arranges them (the room ends it); the screen's rotation: 1 sideways only, 2 any; 0 not told yet */
     _Atomic uint32_t latest, reading, frames;                   /* frame slots: the newest, the one being read */
     struct { uint32_t w, h; } f[3];
     _Atomic uint32_t lseq; uint32_t nl; ShLayer l[SH_LAYERS];   /* odd while written */

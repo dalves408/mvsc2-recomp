@@ -172,8 +172,12 @@ BOOL PostMessageA(HWND h, UINT m, WPARAM w, LPARAM l)
     return ok;
 }
 void PostQuitMessage(int code) { (void)code; s_quit = 1; }
-/* window.c's loop hands the messages out, so a thread that runs its own loop only has to stay until the end. */
-BOOL GetMessageA(MSG *m, HWND h, UINT a, UINT b) { (void)h; (void)a; (void)b; memset(m, 0, sizeof *m); while (!s_quit) Sleep(20); return FALSE; }
+/* window.c's loop hands the messages out, so a thread that runs its own loop only has to stay until the end. Without a
+ * display (RECOMP_HEADLESS: the room's own bots) there is no such loop: this one does it. */
+static int s_headless;
+void port_ui_headless(void) { s_headless = 1; }
+int port_ui_tick(void);
+BOOL GetMessageA(MSG *m, HWND h, UINT a, UINT b) { (void)h; (void)a; (void)b; memset(m, 0, sizeof *m); while (!s_quit) { if (s_headless) port_ui_tick(); Sleep(s_headless ? 10 : 20); } return FALSE; }
 static void vis(Wnd *w, int on)
 {
     if (on) { if (!(w->style & WS_VISIBLE)) w->dirty = 1; w->style |= WS_VISIBLE; } else w->style &= ~WS_VISIBLE;

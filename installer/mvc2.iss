@@ -396,8 +396,8 @@ begin
   begin
     if not DirWritable(RemoveBackslashUnlessRoot(WizardDirValue)) then
     begin
-      MsgBox('Setup cannot write to this folder. The game keeps its saves and settings inside its own folder, so ' +
-             'choose one you can write to, such as C:\Games\Marvel vs. Capcom 2 (not Program Files).', mbError, MB_OK);
+      SuppressibleMsgBox('Setup cannot write to this folder. The game keeps its saves and settings inside its own folder, so ' +
+             'choose one you can write to, such as C:\Games\Marvel vs. Capcom 2 (not Program Files).', mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -420,7 +420,7 @@ begin
     if (Trim(SrcEdit.Text) = '') or
        not (FileExists(Trim(SrcEdit.Text)) or DirExists(Trim(SrcEdit.Text))) then
     begin
-      MsgBox('Select an existing disc image or folder.', mbError, MB_OK);
+      SuppressibleMsgBox('Select an existing disc image or folder.', mbError, MB_OK, IDOK);
       Result := False;
     end;
 end;
@@ -461,8 +461,8 @@ begin
       else
         Msg := 'The game files could not be copied.';
       end;
-      MsgBox(Msg + #13#10#13#10 + 'Marvel vs. Capcom 2 was installed but cannot start yet. ' +
-        'Run Setup again and select a correct disc image or folder.', mbError, MB_OK);
+      SuppressibleMsgBox(Msg + #13#10#13#10 + 'Marvel vs. Capcom 2 was installed but cannot start yet. ' +
+        'Run Setup again and select a correct disc image or folder.', mbError, MB_OK, IDOK);
     end;
   end;
   if (CurStep = ssPostInstall) and GameFilesPresent(ExpandConstant('{app}')) then InstallTexturePack;

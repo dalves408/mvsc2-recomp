@@ -34,6 +34,7 @@ public class GameService extends Service {
             System.loadLibrary("SDL3");
             System.loadLibrary("main");
             Native.sound(GameService.this);
+            Report.sIn = getApplicationContext();
             SDL.setupJNI();
             SDL.initialize();
             new Thread(null, new Runnable() { public void run() {

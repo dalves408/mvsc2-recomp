@@ -1,7 +1,7 @@
 #!/bin/bash
 # The Android app without Gradle, on Linux or WSL: libmain.so (port/CMakeLists.txt with the NDK), SDL3's Java and ours.
 #   SDL_SRC  SDL3's source (its Java)          SDL_LIB  libSDL3.so for arm64-v8a, of the same version
-#   BUILD    the CMake build folder            OUT      where the APK goes      VER  the version, as 1.2.0
+#   BUILD    the CMake build folder            OUT      where the APK goes      VER  the version, as 1.1.2
 #   KEYSTORE / KEYSTORE_PASS / KEY_ALIAS   the signing key (else a debug key made in OUT)
 #   SYNC_ID  the Windows release's sync ID (build_installer.py prints it): an app with another one is refused
 #   DEBUGGABLE=1   a test build: `am start --esa env ...` works, and adb run-as
@@ -37,5 +37,6 @@ if [ -z "$KEYSTORE" ]; then
     [ -f "$KEYSTORE" ] || keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android -alias mvc2debug \
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MvC2 Recomp debug" > /dev/null 2>&1
 fi
-$BT/apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KEYSTORE_PASS" --ks-key-alias "$KEY_ALIAS" --out "$OUT/mvc2-recomp-$VER.apk" "$OUT/aligned.apk"
+export KEYSTORE_PASS      # read by name, so it is in no command line
+$BT/apksigner sign --ks "$KEYSTORE" --ks-pass env:KEYSTORE_PASS --ks-key-alias "$KEY_ALIAS" --out "$OUT/mvc2-recomp-$VER.apk" "$OUT/aligned.apk"
 ls -la "$OUT/mvc2-recomp-$VER.apk"; echo "Sync ID $SYNC"

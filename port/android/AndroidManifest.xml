@@ -18,6 +18,10 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <queries>           <!-- the apps a problem report can go to (Report.java) -->
+        <intent><action android:name="android.intent.action.SEND" /><data android:mimeType="application/zip" /></intent>
+    </queries>
+
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
@@ -32,7 +36,7 @@
             android:exported="true"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleInstance"
-            android:screenOrientation="fullUser"
+            android:screenOrientation="userLandscape"
             android:preferMinimalPostProcessing="true"
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
@@ -48,5 +52,10 @@
         <service android:name=".GameService2" android:exported="false" android:process=":game2" />
         <provider android:name=".GameStart" android:authorities="org.mvc2.recomp.start1" android:exported="false" android:process=":game1" />
         <provider android:name=".GameStart$Two" android:authorities="org.mvc2.recomp.start2" android:exported="false" android:process=":game2" />
+        <provider android:name=".Files" android:authorities="org.mvc2.recomp.files" android:exported="true" android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">        <!-- the music and borders folders, for Android's Files app -->
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
+        </provider>
+        <provider android:name=".Report" android:authorities="org.mvc2.recomp.report" android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>

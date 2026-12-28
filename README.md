@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="resources/readme/banner.jpg" alt="MvC2 Recomp: Marvel vs. Capcom 2, native on Windows, with rollback online" width="100%">
+<img src="resources/readme/banner.jpg" alt="MvC2 Recomp: Marvel vs. Capcom 2, native, with rollback online" width="100%">
 
-**Marvel vs. Capcom 2 (Original Xbox, NTSC-U), recompiled to a native Windows x64 program.** Not an emulator: the game's own code runs directly on your CPU.
+**Marvel vs. Capcom 2 (Original Xbox, NTSC-U), recompiled to a native program for Windows, Linux and Android.** Not an emulator: the game's own code runs directly on your CPU.
 
 [![Release](https://img.shields.io/github/v/release/dalves408/mvsc2-recomp?label=Download&color=E21C24&logo=github)](https://github.com/dalves408/mvsc2-recomp/releases/latest) [![Downloads](https://img.shields.io/github/downloads/dalves408/mvsc2-recomp/total?color=2747C7)](https://github.com/dalves408/mvsc2-recomp/releases) [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU) [![License: MIT](https://img.shields.io/badge/License-MIT-FFD91A)](LICENSE)
 
@@ -11,7 +11,7 @@
 </div>
 
 > [!TIP]
-> **The public server is live.** Update to 1.1.0, press **F1**, open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+> **The public server is live.** Update to 1.1.2, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
 
 <table>
 <tr>
@@ -31,6 +31,8 @@
 2. **Run it and choose your disc image** (`.iso` or `.xiso`) or a folder with the game's files. Tick the hi-res texture pack if you want it, and the Windows Firewall task for online play.
 3. **Play.** Press **F1**, or **Back + Start** on a controller, for the settings.
 
+**On Linux** (x86-64, with Vulkan): download `MvC2-Recomp-<version>-x86_64.AppImage`, make it executable and start it. **On Android** (10 or later, 64-bit ARM): download `MvC2-Recomp-<version>-Android.apk`, open it and allow the install. Both ask for your disc image on the first start and copy the game files from it.
+
 <details>
 <summary><b>All downloads, updating, moving and removing the game</b></summary>
 
@@ -39,6 +41,8 @@ Everything is on the [Releases](https://github.com/dalves408/mvsc2-recomp/releas
 - **`MvC2-Setup-<version>.exe`** installs the game (to `C:\Games\Marvel vs. Capcom 2` by default) and copies the game files from your own disc image (`.iso` or `.xiso`) or folder. Pointed at a folder that already has the game, it updates or repairs the program files and keeps your game files, saves and settings. Its optional **hi-res texture pack** task downloads the pack (634 MB) and installs it. Its **Windows Firewall** task opens the firewall for online play.
 - **`MvC2-HiRes-Textures-<n>-Setup.exe`**, on the `textures-<n>` release, adds the hi-res texture pack to an installed game.
 - **`MvC2-v<version>-Windows-x64.zip`** is the portable game for RecompLauncher, Decomp Buddy, or unzipping yourself. RecompLauncher sets the game up from your disc itself; otherwise the game does it on its first start (see Decomp Buddy).
+- **`MvC2-Recomp-<version>-x86_64.AppImage`** is the game for Linux. It keeps the game files, saves and settings in a folder `MvC2Recomp` beside it (or in `~/.local/share/MvC2Recomp` when it can't write there). To update, replace the AppImage.
+- **`MvC2-Recomp-<version>-Android.apk`** is the game for Android phones, tablets and handhelds. Install a newer one over it to update. Uninstalling it deletes its game files, saves and settings.
 - **`MvC2-Server-x86_64.AppImage`** and **`MvC2-Server-aarch64.AppImage`** are only the room server, for Linux PCs and the 64-bit Raspberry Pi. You need one only to host a room there (see Hosting a room).
 
 The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it, and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
@@ -118,7 +122,8 @@ Press **F1** in the game for the picture, the sound, the controls and online pla
 <summary><b>The full feature list</b></summary>
 
 - Online play with rollback netcode: rooms with a line, spectators and chat, a public room, your own room server, or a direct match with a friend (see Playing online).
-- Direct3D 11 rendering, with three render scales: Original, Medium and High.
+- Direct3D 11 rendering on Windows and Vulkan on Linux and Android, with three render scales: Original, Medium and High (and Screen on Linux and Android, which matches the display).
+- On Android, on-screen controls you can move, resize, add and remove: **Edit touch controls** in the GAME tab. They can also be turned off.
 - An upscaler (Lanczos resampling and contrast-adaptive sharpening) for when the picture is shown larger than it is drawn.
 - Sprite filters for the characters: xBR, OmniScale or ScaleFX, with optional smoothing and sharpening. Stages are left alone.
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
@@ -183,6 +188,8 @@ For two players without a room: in the **DIRECT** tab, one hosts and the other j
 
 Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** from the Start menu (`mvc2_server.exe`): it runs in the notification area, and its menu opens the web page with the room's settings, players and chat tools. For players outside your network, forward port **7400, TCP and UDP**, to that PC. Never forward 7401, the web page's port. The releases also have the server for Linux as an AppImage (x86-64, and ARM for a Raspberry Pi), and as a Docker image, `ghcr.io/dalves408/mvc2-lobby`.
 
+The web page also shows how much of the PC and network the server uses and each player's ping, can add bots to the room, sets which stages matches are played on, and tells you when a newer server is out.
+
 <img src="resources/readme/server-page.jpg" alt="The web page of a room server: the match on, and everyone in the room" width="100%">
 
 ### What others can see
@@ -242,6 +249,7 @@ Songs can be any sample rate, mono or stereo. At start the game converts them to
 Each run writes a log to `data\logs` in the game's folder (the last 20 runs are kept, 60 MB at most; online, every match is a run of its own). If the game freezes for 10 seconds or crashes, the log also records where each part of the game was at that moment, which is usually enough to find the cause. Logging runs in the background and doesn't affect the game's speed. Your Windows user name is blanked out in the log.
 
 - **RecompLauncher:** its report button sends the newest log for you.
+- **Android:** choose **Report a problem** in the menu's GAME tab. It gathers the logs, with names and addresses taken out, into one file to share or attach to the issue.
 - **Otherwise:** click **Report a problem** in the settings program (`config.exe`). It opens the logs folder with the newest log selected, and a new [GitHub issue](https://github.com/dalves408/mvsc2-recomp/issues) already filled in with the game version and your PC details. Say what happened, drag the log onto the page and submit it. GitHub needs a free account.
 
 Report soon after the problem: after about 20 more matches or starts, the log will be gone.
@@ -251,6 +259,7 @@ In an online room, the server's log also gets one line when your game crashes, f
 ## Known issues
 
 - **Not fully tested:** a full Arcade run, two players on one PC, saves across sessions, memory units, and Intel GPUs on the current build.
+- **Linux and Android are new.** Tested on one Linux laptop and four Android devices. Not yet tested: Steam Deck. A phone whose graphics chip can't read BC7 textures keeps the original stages with the hi-res pack.
 - **Online play is new,** and has been tested between a few PCs so far. Please report a match that goes wrong (see Reporting a problem).
 - **Watching on a slow PC:** if the PC is badly overloaded, a spectator's game can close as the next match loads. Join the room again.
 - **Slow PCs:** an i7-2860QM with a GTX 560M runs fights at about 58 FPS at Original. Higher render scales may drop below 60, and the game then runs slower, because its speed is tied to its frame rate.
@@ -297,7 +306,7 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
 python scripts\build_texture_pack.py --source <folder of .dds files> --revision 1
-python scripts\build_installer.py --version 1.1.0
+python scripts\build_installer.py --version 1.1.2
 ```
 
 This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
@@ -317,7 +326,7 @@ cmake -S lobby -B build_lobby -DCMAKE_BUILD_TYPE=Release
 cmake --build build_lobby --config Release
 ```
 
-`python lobby/tests/test_lobby.py <path to mvc2_lobby>` checks it. The AppImage and Docker scripts are in `lobby/packaging`.
+`python lobby/tests/test_lobby.py <path to mvc2_lobby>` checks it. The AppImage and Docker scripts are in `lobby/packaging`. The game's Linux and Android packages are built with `port/linux/build_appimage.sh` and `port/android/build_apk.sh`.
 
 </details>
 

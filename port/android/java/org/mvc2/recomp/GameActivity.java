@@ -51,6 +51,7 @@ public class GameActivity extends SDLActivity {
         boolean ours = getIntent().getBooleanExtra("again", false) && !Intent.ACTION_MAIN.equals(getIntent().getAction());
         boolean debug = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         Native.sound(this);
+        Report.sIn = getApplicationContext();
         Native.setup(base(this), ours || debug ? getIntent().getStringArrayExtra("env") : null);
         if (mSurface != null) mSurface.setDefaultFocusHighlightEnabled(false);      /* no frame around the picture */
         if (android.os.Build.VERSION.SDK_INT >= 30)
@@ -85,6 +86,11 @@ public class GameActivity extends SDLActivity {
             s.getHolder().setFormat(PixelFormat.TRANSLUCENT);
             mRoom = true;
         }
+        s.getHolder().addCallback(new SurfaceHolder.Callback() {        /* window.c: port_window_fresh */
+            @Override public void surfaceCreated(SurfaceHolder h) { if (!mBrokenLibraries) Native.fresh(); }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int t) { }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { }
+        });
         return s;
     }
     /* Each game gets a new one: a surface stays taken when the process that drew on it ends. */
@@ -227,6 +233,39 @@ public class GameActivity extends SDLActivity {
         boolean two = (a.mTurn++ & 1) != 0;
         Intent k = new Intent(a, two ? GameService2.class : GameService.class);
         return new Link().bind(k) || GameStart.start(a, two) && new Link().bind(k);
+    }
+
+    /* The game starts sideways. how: 0 it stays so; 1 it follows the device from the time that is held sideways itself, so a
+     * start with the device upright does not turn it at once; 2 it follows now (chosen in the menu). */
+    private static boolean sAny;
+    private android.view.OrientationEventListener mHeld;
+    static void turn(final int how) {
+        final GameActivity a = sIt;
+        if (a != null) a.runOnUiThread(new Runnable() { public void run() {
+            if (a.mHeld != null) { a.mHeld.disable(); a.mHeld = null; }
+            sAny = how == 2 || how == 1 && sAny;
+            if (how == 1 && !sAny) a.watch();
+            a.setOrientationBis(0, 0, true, "");
+        } });
+    }
+    private void watch() {
+        final boolean wide = getNaturalOrientation() == SDL_ORIENTATION_LANDSCAPE;
+        mHeld = new android.view.OrientationEventListener(this) {
+            @Override public void onOrientationChanged(int deg) {
+                if (deg < 0) return;                        /* flat on a table */
+                int off = deg % 180;                        /* 0: as it was built, 90: on its side */
+                if (wide ? off > 25 && off < 155 : off < 65 || off > 115) return;
+                if (android.provider.Settings.System.getInt(getContentResolver(), android.provider.Settings.System.ACCELEROMETER_ROTATION, 0) == 0) return;
+                sAny = true;
+                disable();
+                setOrientationBis(0, 0, true, "");
+            }
+        };
+        if (mHeld.canDetectOrientation()) mHeld.enable();
+    }
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        setRequestedOrientation(sAny ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE);
     }
 
     static void immersive() {
