@@ -2,13 +2,13 @@
 # The Linux player package: MvC2-Recomp-<VER>-x86_64.AppImage (+ .zsync, .sha256). Run as root in WSL or on Linux.
 # The game is built inside an Ubuntu 22.04 chroot (glibc 2.35: distros from 2022 on, SteamOS 3), from copies of this
 # folder and of the toolkit. No "linux" in the file name and nothing newer than glibc 2.35: the AppImage catalog's rules.
-#   VER  1.2.0          TOOLKIT  xboxrecomp         OUT  where it goes        JAMMY  the chroot (clang-15, cmake, ninja,
+#   VER  1.1.2          TOOLKIT  xboxrecomp         OUT  where it goes        JAMMY  the chroot (clang-15, cmake, ninja,
 #   patchelf, zsync; SDL3 built in it: SDL3_BUILD)      APPIMAGETOOL, APPIMAGE_RUNTIME
 #   SYNC_ID  the Windows release's sync ID (build_installer.py prints it): a package with another one is refused
 # Not inside: the Vulkan loader and drivers, X11, Wayland, PipeWire (SDL3 opens the system's), and the game's files.
 set -e
 SRC=$(cd "$(dirname "$0")/../.." && pwd)
-VER=${VER:?the version, as 1.2.0}; TOOLKIT=${TOOLKIT:?the xboxrecomp folder}; OUT=${OUT:-/root/mvc2out}
+VER=${VER:?the version, as 1.1.2}; TOOLKIT=${TOOLKIT:?the xboxrecomp folder}; OUT=${OUT:-/root/mvc2out}
 J=${JAMMY:-/root/jammy}; SB=${SDL3_BUILD:-/root/b/SDL3-3.4.20/build}; W=$J/root/mvc2
 TOOL=${APPIMAGETOOL:-/root/tools/appimagetool-x86_64.AppImage}; RT=${APPIMAGE_RUNTIME:-/root/tools/runtime-x86_64}
 NAME=MvC2-Recomp-$VER-x86_64.AppImage
@@ -45,6 +45,7 @@ Exec=AppRun
 Icon=mvc2-recomp
 Terminal=false
 Categories=Game;
+StartupWMClass=mvc2_recomp
 R
 convert "$SRC/resources/mvc2.ico" -delete 1--1 -resize 256x256 "$A/mvc2-recomp.png" 2>/dev/null || true
 python3 - "$SRC/resources/mvc2.ico" "$A/mvc2-recomp.png" <<'PY' || true

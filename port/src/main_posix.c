@@ -300,7 +300,7 @@ int mvc2_port_main(int argc, char **argv)
 
     {
         const char *h = getenv("RECOMP_HEADLESS");
-        if (h && *h && *h != '0') { port_renderer_install(); return guest_main(); }
+        if (h && *h && *h != '0') { extern void port_ui_headless(void); port_ui_headless(); port_renderer_install(); return guest_main(); }
     }
     return port_window_main(guest_main);
 }

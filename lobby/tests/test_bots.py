@@ -1,0 +1,200 @@
+"""Tests for the room's bots (lobby_bots.c; docs/LOBBY.md, "Bots"): who may be one, people first, the shared learning,
+the web UI's actions, and (Linux) starting and stopping their games, with a stand-in for the game.
+
+    python lobby/tests/test_bots.py <path to mvc2_lobby(.exe)> [lobby port] [web port]
+"""
+import json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+EXE = sys.argv[1]
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 7487
+WEB = int(sys.argv[3]) if len(sys.argv) > 3 else 7486
+sys.argv = [sys.argv[0], EXE, str(PORT), str(WEB)]
+import test_lobby as L
+import test_web as W
+L.PORT = W.PORT = PORT; W.WEB = WEB
+check, kv, failures = L.check, L.kv, L.failures
+
+
+def bot(b, build=L.BUILD, key=None):
+    c = L.Client(b['name'], hello=False, install=b['id'])
+    c.send('H', 'proto=1\nbuild=%s\nid=%s\nname=x\nport=7000\nbot=%s' % (build, b['id'], key or b['key']))
+    return c
+
+
+def main():
+    data = tempfile.mkdtemp(prefix='mvc2bots_')
+    fake = os.path.join(data, 'fakegame')
+    with open(os.path.join(data, 'lobby.ini'), 'w') as f:
+        f.write('winner_secs=0\nearly_leave_secs=0\nresume_secs=2\nmax_players=4\nport=%d\nweb_port=%d\n' % (PORT, WEB))
+        if os.name != 'nt':
+            f.write('bot_program=%s\n' % fake)
+    if os.name != 'nt':
+        with open(fake, 'w') as f:
+            f.write('#!/bin/sh\necho "$MVC2_LOBBY_ID $MVC2_BOT_KEY $MVC2_LOBBY_PORT $RECOMP_HEADLESS $2" >> %s/started\nexec sleep 1000\n' % data)
+        os.chmod(fake, 0o755)
+    env = dict(os.environ, MVC2_LOBBY_ADMIN_PASSWORD=W.PW, MVC2_LOBBY_WEB_PORT=str(WEB))
+    srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)] + ([] if os.name == 'nt' else ['-cli']), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+    out = []
+    threading.Thread(target=lambda: [out.append(l) for l in srv.stdout], daemon=True).start()
+
+    def cmd(line):
+        srv.stdin.write(line + '\n'); srv.stdin.flush(); time.sleep(0.3)
+    time.sleep(1)
+    try:
+        w = W.Web()
+        check(w.login('operator', W.PW) == 200, 'the operator signs in')
+        state = lambda: w.json('/api/state')[1]
+        blist = lambda: state()['bots']['list']
+
+        print('who may be a bot')
+        for n in ('Robo', 'Tin'):
+            check(w.act(a='bot_add', name=n, away=1, level=7)[0] == 200, 'the operator adds %s' % n)
+        bs = blist()
+        for b in bs:
+            b['key'] = w.json('/api/bots/key?id=' + b['id'])[1]['key']
+        check('key' not in json.dumps(state()['bots']), 'the page\'s state does not hold the keys')
+        x = bot(bs[0], key='0' * 32)
+        check(b'no such bot' in (x.wait('E') or b''), 'a wrong key is refused')
+        x = L.Client('Sly', install=bs[0]['id'])
+        check(b'belongs to one' in (x.wait('E') or b''), 'a bot\'s install ID without its key is refused')
+        r1, r2 = bot(bs[0]), bot(bs[1])
+        check(kv(r1.wait('W') or b'').get('name') == 'Robo', 'a bot joins under the name the operator gave it')
+        a1 = r1.wait('A')
+        check(a1 is not None and a1.startswith(b'level=7\n\n'), 'it gets its level and the brain')
+        r2.wait('W'); r2.wait('A')
+
+        print('people first')
+        r1.send('R'); r2.send('R')
+        check(r1.wait('G', timeout=1.5) is None, 'bots do not play while nobody is here')
+        a = L.Client('Ana'); a.wait('W')
+        g = kv(r1.wait('G', timeout=12) or b'')
+        check(g.get('match'), 'with a person watching, the bots play each other')
+        a.send('R')
+        time.sleep(1.2)
+        r1.send('R'); r2.send('R')                            # a real bot gets back in line by itself
+        g = kv(a.wait('G', timeout=4) or b'')
+        check(g.get('match'), 'their match ends when the person gets ready, who plays at once')
+        time.sleep(.2)
+        m = int(g.get('match', 0))
+        p1, opp = (g.get('side') == '1'), None
+        r1.drain(); r2.drain()
+        st = state()['match']
+        botc = r1 if 'Robo' in (st['p1'], st['p2']) else r2
+        win = 2 if p1 else 1
+        for c in (a, botc):
+            c.send('S', 'match=%d\nstate=running' % m)
+        time.sleep(.2)
+        for c in (a, botc):
+            c.send('M', 'match=%d\nwinner=%d\ndamage1=1' % (m, win))
+        time.sleep(.6)
+        check(sum(b['w'] for b in blist()) == 1, 'the bot\'s win over a person is counted for it')
+        check(not json.dumps(w.json('/api/stats')[1]).count('Ana'), 'but not in the rankings')
+        b = L.Client('Ben'); b.wait('W')
+        for r in (r1, r2):
+            r.send('U')
+        time.sleep(.3)
+        st = state()
+        if st['match']:                                       # end whatever began meanwhile
+            cmd('void')
+        r1.send('R'); r2.send('R'); time.sleep(.2); a.send('R'); b.send('R')
+        end = time.time() + 6; ok = False
+        while time.time() < end and not ok:
+            st = state()['match']
+            ok = bool(st) and {st['p1'], st['p2']} == {'Ana', 'Ben'}
+            if st and not ok and state()['line']:
+                time.sleep(.1)
+        line = [next(p for p in state()['people'] if p['num'] == n)['name'] for n in state()['line']]
+        check(ok or line[:1] in (['Ana'], ['Ben']), 'people stand before the bots in the line (%s; %s)' % (st, line))
+
+        print('a full room')
+        c = L.Client('Cal')
+        check(c.wait('W') is not None, 'a person gets in when a bot can make room')
+        check(sum(p['bot'] for p in state()['people']) == 1, 'one bot left for them')
+
+        print('the learning')
+        rb = r1 if not r1.closed else r2
+        rb.drain()
+        rb.send('A', 'm:0A:0:1:st_LP 4 60\nn:0A:1:attack 3 -20\nrubbish\nm:0A:0:1:st_LK 2 99999\nm:0A:0:1:st_HP nan 3\n!level=99\n')
+        t = (rb.wait('A') or b'').decode()
+        check('m:0A:0:1:st_LP 4 60' in t and 'n:0A:1:attack 3 -20' in t, 'what a bot learned is added and sent back')
+        check('st_LK' not in t and 'st_HP' not in t and '!level' not in t, 'impossible figures and settings from a bot are not taken')
+        rb.send('A', 'm:0A:0:1:st_LP 1 -10\n')
+        check('m:0A:0:1:st_LP 5 50' in (rb.wait('A') or b'').decode(), 'more of the same is added up')
+        a.send('A', 'm:0A:0:1:st_LP 100 100\n'); time.sleep(.3)
+        cur = w.req('/api/bots/brain')[1].decode()
+        check('st_LP 5 50' in cur, 'a person\'s game can\'t teach the bots; the page downloads the brain')
+
+        def put(text, mode='replace', who=w):
+            r = urllib.request.Request(who.base + '/api/bots/brain?mode=' + mode, data=text.encode(), method='POST', headers={'X-MVC2': '1', 'Content-Type': 'text/plain'})
+            try:
+                with who.op.open(r, timeout=20) as f:
+                    return f.status
+            except urllib.error.HTTPError as e:
+                return e.code
+            except OSError:
+                return 0
+        big = ''.join('m:%02X:%d:%d:move_%d 3 %d\n' % (c_, x, d, i, i) for c_ in range(56) for x in range(3) for d in range(5) for i in range(20))
+        check(len(big) > 200000 and put('!guard=10\n' + big) == 200, 'a brain of %d KB is put in its place' % (len(big) // 1024))
+        cur = w.req('/api/bots/brain')[1].decode()
+        check('move_19 3 19' in cur and '!guard=10' in cur and 'st_LP' not in cur, 'it is the one in use')
+        rb.drain(); time.sleep(.2)
+        check(put('hello, this is no brain\n') == 400 and 'move_19' in w.req('/api/bots/brain')[1].decode(), 'a file that is no brain is refused, the old one stays')
+        check(put('m:01:0:0:move_1 1 1\n', 'merge') == 200 and 'm:01:0:0:move_1 4 2' in w.req('/api/bots/brain')[1].decode(), 'a brain can be added to it')
+        out_ = W.Web()
+        check(put(big, who=out_) in (0, 401), 'someone not signed in can\'t send one')
+        cp = w.json('/api/bots/copies')[1]['copies']
+        check(cp, 'copies are kept')
+        time.sleep(1.1)
+        check(w.req('/api/bots/copy', {'name': '../lobby.ini'})[0] == 404, 'only a copy can be gone back to')
+        check(w.req('/api/bots/copy', {'name': cp[-1]})[0] == 200 and 'st_LP 5 50' in w.req('/api/bots/brain')[1].decode(), 'going back to a copy works')
+        time.sleep(1.1)
+        check(w.req('/api/bots/reset', {})[0] == 200 and 'm:' not in w.req('/api/bots/brain')[1].decode(), 'forgetting works')
+
+        print('moderators')
+        w.act(a='acct_add', name='mod', password='mod-pass-12', stats=1)
+        mo = W.Web(); mo.login('mod', 'mod-pass-12')
+        check(mo.act(a='bot_add', name='Z')[0] != 200 and mo.act(a='set', key='bots', value=3)[0] != 200 and mo.req('/api/bots/brain')[0] == 403 and put('m:01:0:0:x 1 1\n', who=mo) in (0, 403), 'a moderator can\'t change the bots')
+        check('bots' not in mo.json('/api/state')[1], 'nor see their list')
+        check(w.act(a='set', key='bot_program', value='/bin/sh')[0] != 200, 'the program to start can\'t be set from the page')
+
+        print('the version of the game')
+        for c_ in (a, b, c, r1, r2):
+            c_.close()
+        time.sleep(3)
+        r1 = bot(bs[0]); r1.wait('W')
+        n = L.Client('New', build='99999999')
+        check(n.wait('W') is not None, 'a person with another version gets into a room with only bots')
+        time.sleep(.3)
+        check(r1.closed, 'the bots of the old version leave')
+        r1 = bot(bs[0]); r1.wait('E')
+        check('another version' in blist()[0]['state'], 'the page says their game is another version')
+        if os.name != 'nt':
+            print('starting them')
+            w.act(a='set', key='bots', value=2)
+            time.sleep(3)
+            lines = open(data + '/started').read().split('\n')[:-1]
+            own = [x_ for x_ in blist() if not x_['away']]
+            check(len(lines) == 2 and len(own) == 2 and lines[0].split()[0] == own[0]['id'] and lines[0].split()[3:] == ['1', '127.0.0.1:%d' % PORT], 'two bots\' games are started (%s)' % len(lines))
+            alive = lambda: int(subprocess.run("ps -eo args | grep -c '^sleep 100[0]$'", shell=True, capture_output=True, text=True).stdout)
+            check(alive() == 2, 'both run')
+            w.act(a='set', key='bots', value=1); time.sleep(2)
+            check(alive() == 1, 'one stops when the number goes down')
+            w.act(a='bot_del', id=own[0]['id']); time.sleep(1.5)
+            started = open(data + '/started').read().split('\n')[:-1]
+            check(alive() == 1 and len(started) == 3 and started[2].split()[0] == own[1]['id'], 'removing it stops it; the other one takes its place')
+        cmd('quit')
+        srv.wait(10)
+        if os.name != 'nt':
+            check(alive() == 0, 'none outlives the server')
+    finally:
+        if srv.poll() is None:
+            srv.kill()
+        if failures:
+            print(''.join(out[-25:]))
+        shutil.rmtree(data, ignore_errors=True)
+    print('%d failed' % len(failures) if failures else 'all passed')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

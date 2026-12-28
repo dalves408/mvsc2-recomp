@@ -223,6 +223,8 @@ def main():
     for rc in ('mvc2.rc', 'config.rc'):
         set_rc_version(ROOT / 'resources' / rc, args.version)
     set_rc_version(ROOT / 'lobby' / 'server.rc', args.version)   # mvc2_server.exe, mvc2_server_cli.exe
+    vh = ROOT / 'lobby' / 'lobby_version.h'                      # what the server compares with GitHub's release
+    vh.write_text(re.sub(r'(LOBBY_VERSION ")[^"]*', rf'\g<1>{args.version}', vh.read_text(encoding='utf-8')), encoding='utf-8')
     if not args.skip_build:
         # The public room server the game lists first comes from private/public_server.txt (CMakeLists.txt), which
         # git ignores; a release without it has none, so say so (never the address itself).

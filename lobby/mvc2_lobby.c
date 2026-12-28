@@ -239,7 +239,9 @@ static void json_str(Buf *b, const char *s)
 
 #include "lobby_crypto.c"
 static void web_log_add(const char *when, const char *by, const char *msg);
-static uint64_t g_bytes_out;          /* sent to clients, for the web UI's load figures */
+/* the games' traffic, for the web UI's load figures: to and from the games (what is relayed counts in both), and the
+ * part of it relayed between two players */
+static uint64_t g_bytes_out, g_bytes_in, g_bytes_relay;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* settings, bans, the action log */
@@ -278,6 +280,10 @@ typedef struct {
     int resume_secs;      /* a dropped game (restarting for a match, or a network hiccup) keeps its place this long */
     char stages[64];      /* the stages matches are played on: empty, any stage at random; one stage number (0-16),
                            * always that one; several ("1,4,7"), one of them at random each match */
+    /* the room's own bots (lobby_bots.c) */
+    int bots, bot_level, bots_ranked;
+    char bots_when[16], bot_program[400];
+    int update_check;     /* 1: looks on GitHub once a day for a newer version (lobby_update.c) */
 } Settings;
 static Settings S;
 /* The game's stage numbers (mvc2_bot.c, mvc2_stage_set): 0-16. Its own stage menu has 0-7 and 11 without unlocks;
@@ -315,6 +321,9 @@ static void settings_defaults(void)
     S.chat_mute_mins = 2;
     S.chat_no_links = 1;
     S.chat_filter = 1;
+    S.bot_level = 6;
+    S.update_check = 1;
+    snprintf(S.bots_when, sizeof S.bots_when, "people");
 }
 
 static void settings_save(void)
@@ -344,6 +353,11 @@ static void settings_save(void)
                "# chat_filter=1 hides the words of chat_words.txt (beside this file)\n");
     fprintf(f, "chat_burst=%d\nchat_window=%d\nchat_repeat_secs=%d\nchat_max_len=%d\nchat_strikes=%d\nchat_mute_mins=%d\nchat_no_links=%d\nchat_filter=%d\n",
             S.chat_burst, S.chat_window, S.chat_repeat_secs, S.chat_max_len, S.chat_strikes, S.chat_mute_mins, S.chat_no_links, S.chat_filter);
+    fprintf(f, "# the room's own bots: how many, when (people: while someone is here, always, alone: while fewer than two people are),\n"
+               "# a new one's level (1-10), whether their matches count in the rankings, and the game that plays them (a Linux build\n"
+               "# with its game files; empty: mvc2_recomp beside this server)\n");
+    fprintf(f, "# update_check=1 looks on GitHub once a day for a newer version of the server; it is only put in from the web UI\nupdate_check=%d\n", S.update_check);
+    fprintf(f, "bots=%d\nbots_when=%s\nbot_level=%d\nbots_ranked=%d\nbot_program=%s\n", S.bots, S.bots_when, S.bot_level, S.bots_ranked, S.bot_program);
     fclose(f);
     remove(p);
     rename(tmp, p);
@@ -366,6 +380,15 @@ static int setting_set(const char *k, const char *v)
     else if (!strcmp(k, "chat_mute_mins")) S.chat_mute_mins = clampi(atoi(v), 0, 1440);
     else if (!strcmp(k, "chat_filter")) S.chat_filter = atoi(v) ? 1 : 0;
     else if (!strcmp(k, "chat_no_links")) S.chat_no_links = atoi(v) ? 1 : 0;
+    else if (!strcmp(k, "update_check")) S.update_check = atoi(v) != 0;
+    else if (!strcmp(k, "bots")) S.bots = clampi(atoi(v), 0, ROOM_LIMIT - 1);
+    else if (!strcmp(k, "bot_level")) S.bot_level = clampi(atoi(v), 1, 10);
+    else if (!strcmp(k, "bots_ranked")) S.bots_ranked = atoi(v) != 0;
+    else if (!strcmp(k, "bots_when")) {
+        if (strcmp(v, "people") && strcmp(v, "always") && strcmp(v, "alone")) return 0;
+        snprintf(S.bots_when, sizeof S.bots_when, "%s", v);
+    }
+    else if (!strcmp(k, "bot_program")) snprintf(S.bot_program, sizeof S.bot_program, "%s", v);
     else if (!strcmp(k, "select_secs")) S.select_secs = clampi(atoi(v), 10, 120);
     else if (!strcmp(k, "start_secs")) S.start_secs = clampi(atoi(v), 30, 600);
     else if (!strcmp(k, "match_mins")) S.match_mins = clampi(atoi(v), 5, 120);
@@ -553,6 +576,7 @@ typedef struct {
     int away;                /* its connection dropped: kept for RESUME_MS (no socket) */
     uint64_t t_away;
     char buttons[10];        /* its Button Config (9 hex digits); empty: the game's defaults */
+    int bot;                 /* one of the room's bots (lobby_bots.c) */
     char bname[NAME_LEN + 1];  /* the name it is kept under: the one asked for (without a clash number) */
 } Client;
 
@@ -573,6 +597,7 @@ typedef struct {
     int state;
     int num[2];               /* side 0 = player 1 (hosts), side 1 = player 2 */
     char name[2][NAME_LEN + 1], install[2][40];
+    int bot[2];               /* one of the room's bots */
     int running[2];           /* the player's game reported it is in the match */
     int reported[2], winner[2];
     char *report[2];
@@ -589,6 +614,14 @@ typedef struct {
     char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
 static Match g_m;
+
+/* how the server is used (lobby_usage.c) */
+static void usage_join(const Client *c);
+static void usage_leave(const Client *c);
+static void usage_ping(const Client *c, int ms);
+static void usage_match_ping(int ms);
+static void usage_match_start(void);
+static void usage_match_end(int winner_side, const char *result);
 
 /* from: the sender's number, 0 for the room itself; admin: an operator's message (the web UI's Chat, the console's say),
  * shown as "Admin" in its own colour. */
@@ -686,6 +719,17 @@ static void server_say(const char *fmt, ...)
     chat_post(0, "Server", t);
 }
 
+/* lobby_bots.c */
+static int is_bot(int num);
+static int bots_may_start(void);
+static void bots_match_over(int winner_side, const char *result);
+static int bots_make_room(void);
+static const char *bot_check(Client *c, const char *key, char *name, size_t n);
+static void bot_brain_send(Client *c);
+static void bots_other_build(void);
+static void bot_wrong_build(const Client *c);
+static void on_learned(Client *c, char *text);
+
 static int line_pos(int num)
 {
     int i;
@@ -703,7 +747,12 @@ static void line_remove(int num)
 static void line_add(int num)
 {
     if (line_pos(num) >= 0 || g_nline >= MAX_CONN) return;
-    g_line[g_nline++] = num;
+    {   /* people stand before the bots */
+        int i = g_nline;
+        if (!is_bot(num)) while (i > 0 && is_bot(g_line[i - 1])) { g_line[i] = g_line[i - 1]; i--; }
+        g_line[i] = num;
+        g_nline++;
+    }
     g_dirty = 1;
 }
 static int line_pop(void)
@@ -748,6 +797,7 @@ static void send_room(void)
         if (c->away) fl[f++] = 'A';
         if (c->slow_pc) fl[f++] = 'S';
         if (c->weak) fl[f++] = 'N';
+        if (c->bot) fl[f++] = 'B';
         fl[f] = 0;
         snprintf(t, sizeof t, "p=%d\t%s\t%d\t%d\t%s\n", c->num, c->name, c->ping_ms, c->streak, fl);
         buf_add(&b, t, strlen(t));
@@ -777,6 +827,8 @@ static void match_end(int winner_side, const char *result)
 {
     char t[256];
     int k;
+    usage_match_end(winner_side, result);
+    bots_match_over(winner_side, result);
     g_fin_id = g_m.id;
     g_fin_host = g_m.num[0];
     g_fin_until = now_ms() + 30000;
@@ -796,7 +848,7 @@ static void match_end(int winner_side, const char *result)
     g_champ = 0;
     if (winner_side >= 0) {
         Client *w = by_num(g_m.num[winner_side]), *l = by_num(g_m.num[!winner_side]);
-        stats_record_match(winner_side, result);
+        if (S.bots_ranked || (!g_m.bot[0] && !g_m.bot[1])) stats_record_match(winner_side, result);
         server_say("%s beats %s%s", g_m.name[winner_side], g_m.name[!winner_side], strcmp(result, "ok") ? " (the other player left)" : "");
         if (l) l->streak = 0;
         if (w) {
@@ -807,12 +859,12 @@ static void match_end(int winner_side, const char *result)
                 line_add(w->num);
             } else {
                 g_champ = w->num;
-                g_champ_until = now_ms() + (uint64_t)S.winner_secs * 1000u;
+                g_champ_until = w->bot ? 0 : now_ms() + (uint64_t)S.winner_secs * 1000u;
                 g_champ_side = winner_side;
             }
         }
     } else {
-        if (strcmp(result, "void-left-early")) server_say("Match %u does not count (%s)", g_m.id, result);
+        if (strcmp(result, "void-left-early") && strcmp(result, "void-bots")) server_say("Match %u does not count (%s)", g_m.id, result);
     }
     for (k = 0; k < 2; k++) { free(g_m.report[k]); g_m.report[k] = NULL; }
     for (k = 0; k < 2; k++) { Client *c = by_num(g_m.num[k]); if (c) c->slow_pc = 0; }   /* measured in a match only */
@@ -878,7 +930,7 @@ static void match_try_start(void)
     char t[512];
     if (g_m.state != MS_NONE || S.paused) return;
     if (g_champ && !by_num(g_champ)) g_champ = 0;
-    if (g_nline < (g_champ ? 1 : 2)) return;
+    if (g_nline < (g_champ ? 1 : 2) || !bots_may_start() || g_nline < (g_champ ? 1 : 2)) return;
     if (g_champ && now_ms() < g_champ_until) return;   /* the winner is deciding: leave ('U') or play on now ('R') */
     memset(&g_m, 0, sizeof g_m);
     if (g_champ) {                                   /* the winner keeps its side; the next in line takes the other */
@@ -895,6 +947,7 @@ static void match_try_start(void)
         if (!pc[k]) { memset(&g_m, 0, sizeof g_m); return; }   /* left the room; can't happen: leaving takes them out of the line */
         snprintf(g_m.name[k], sizeof g_m.name[k], "%s", pc[k]->name);
         snprintf(g_m.install[k], sizeof g_m.install[k], "%s", pc[k]->install);
+        g_m.bot[k] = pc[k]->bot;
         snprintf(g_m.buttons[k], sizeof g_m.buttons[k], "%s", pc[k]->buttons[0] ? pc[k]->buttons : BUTTONS_DEFAULT);
     }
     g_m.id = ++S.match_seq;
@@ -902,6 +955,7 @@ static void match_try_start(void)
     settings_save();
     g_m.state = MS_STARTING;
     g_m.t_start = now_ms();
+    usage_match_start();
     for (k = 0; k < 2; k++) {
         if (k == 0)
             snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
@@ -939,7 +993,8 @@ static void room_leave(Client *c, const char *why)
         if (g_m.state != MS_RUNNING || t < g_m.t_fight + (uint64_t)S.early_leave_secs * 1000u) match_left_early(side);
         else match_end(!side, "forfeit");
     }
-    if (why) server_say("%s left (%s)", c->name, why);
+    if (why && !c->bot) server_say("%s left (%s)", c->name, why);
+    usage_leave(c);
     c->num = 0;
     g_dirty = 1;
 }
@@ -1274,6 +1329,11 @@ static void on_hello(Client *c, const char *text)
     clean_text(name, sizeof name);
     if (!name[0]) { refuse(c, "no name"); return; }
     if (name_reserved(name)) { refuse(c, "that name is kept for the room's own messages: pick another (F1, ONLINE, Your name)"); return; }
+    {
+        const char *no;
+        if (!kv_get(text, "bot", tok, sizeof tok)) tok[0] = 0;
+        if ((no = bot_check(c, tok, name, sizeof name)) != NULL) { refuse(c, no); return; }
+    }
     if (kv_get(text, "port", v, sizeof v)) c->netport = clampi(atoi(v), 1, 65535); else c->netport = 7000;
     if (!kv_get(text, "build", v, sizeof v) || !v[0]) { refuse(c, "no game build"); return; }
     if ((ban = ban_find(c->install, c->ip)) != NULL) {
@@ -1284,10 +1344,13 @@ static void on_hello(Client *c, const char *text)
     }
     /* A room with nobody connected takes the first build: places held for players whose game is restarting do not count,
        so everyone updating at once gets back in (their old build's places then lapse). */
-    for (n = 0, i = 0; i < MAX_CONN; i++) if (g_c[i].used && g_c[i].num && !g_c[i].closing && !g_c[i].away) n++;
-    if (!S.build[0] && n == 0) snprintf(g_room_build, sizeof g_room_build, "%.79s", v);
+    for (n = 0, i = 0; i < MAX_CONN; i++) if (g_c[i].used && g_c[i].num && !g_c[i].closing && !g_c[i].away && (c->bot || !g_c[i].bot)) n++;
+    if (!S.build[0] && n == 0 && strcmp(g_room_build, v)) {
+        snprintf(g_room_build, sizeof g_room_build, "%.79s", v);
+        bots_other_build();                        /* people decide, not the bots that were here */
+    }
     if (S.build[0]) snprintf(g_room_build, sizeof g_room_build, "%s", S.build);
-    if (strcmp(v, g_room_build)) { refuse(c, "your game is a different build from the room's (everyone needs the same version)"); return; }
+    if (strcmp(v, g_room_build)) { if (c->bot) bot_wrong_build(c); refuse(c, "your game is a different build from the room's (everyone needs the same version)"); return; }
     if (kv_get(text, "resume", tok, sizeof tok) && tok[0]) {   /* its game restarted (a match) or reconnected: its place back */
         for (i = 0; i < MAX_CONN; i++) {
             Client *o = &g_c[i];
@@ -1297,6 +1360,7 @@ static void on_hello(Client *c, const char *text)
             memcpy(c->name, o->name, sizeof c->name);          /* two slots of g_c: never the same one */
             memcpy(c->token, o->token, sizeof c->token);
             c->streak = o->streak;
+            c->bot = o->bot;
             c->muted = o->muted;
             memcpy(c->chat_t, o->chat_t, sizeof c->chat_t);
             memcpy(c->chat_last, o->chat_last, sizeof c->chat_last);
@@ -1304,6 +1368,7 @@ static void on_hello(Client *c, const char *text)
             c->strikes = o->strikes; c->strike_t = o->strike_t; c->mute_until = o->mute_until;
             memset(o, 0, sizeof *o);
             send_welcome(c, 0);
+            if (c->bot) bot_brain_send(c);
             buttons_hello(c, text, name);
             logf_("%s is back (%s)", c->name, c->ip);
             g_dirty = 1;
@@ -1318,7 +1383,7 @@ static void on_hello(Client *c, const char *text)
         }
     n = room_count();
     maxp = S.test_unlimited ? MAX_CONN : S.max_players;
-    if (n >= maxp) { refuse(c, "the room is full"); return; }
+    if (n >= maxp && (c->bot || !bots_make_room())) { refuse(c, "the room is full"); return; }
     /* a name already in use gets a number */
     snprintf(c->name, sizeof c->name, "%s", name);
     for (n = 2; ; n++) {
@@ -1336,7 +1401,9 @@ static void on_hello(Client *c, const char *text)
     send_welcome(c, 1);
     buttons_hello(c, text, name);
     logf_("%s joined as %d from %s (install %s)", c->name, c->num, c->ip, c->install);
-    server_say("%s joined", c->name);
+    if (!c->bot) server_say("%s joined", c->name);
+    else bot_brain_send(c);
+    usage_join(c);
     g_dirty = 1;
 }
 
@@ -1615,7 +1682,7 @@ static void on_status(Client *c, const char *text)
         g_dirty = 1;
         logf_("%s's PC is %s", c->name, c->slow_pc ? "too slow for 60 frames a second" : "fast enough again");
     }
-    if (kv_get(text, "ping", v, sizeof v)) { g_m.p2p_ping = atoi(v); g_dirty = 1; }
+    if (kv_get(text, "ping", v, sizeof v)) { g_m.p2p_ping = atoi(v); usage_match_ping(g_m.p2p_ping); g_dirty = 1; }
 }
 
 static void on_result(Client *c, const char *text)
@@ -1757,6 +1824,7 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
         if (n == 8 && c->ping_wait && !memcmp(d, c->ping_tok, 8)) {
             c->ping_ms = (int)(now_ms() - c->t_ping); c->ping_wait = 0;
             ping_note(c, c->ping_ms);
+            usage_ping(c, c->ping_ms);
         }
         return;
     }
@@ -1778,6 +1846,7 @@ static void on_message(Client *c, uint8_t type, const uint8_t *d, size_t n)
     else if (type == 'T') { if (c->num) on_buttons(c, text); }
     else if (type == 'M') on_result(c, text);
     else if (type == 'B') on_problem(c, text);
+    else if (type == 'A') on_learned(c, text);
     free(text);
 }
 
@@ -2118,6 +2187,7 @@ static void udp_drain(void)
         int n = (int)recvfrom(g_us, (char *)b, sizeof b, 0, (struct sockaddr *)&from, &fl);
         int side;
         if (n < 0) break;
+        g_bytes_in += (uint64_t)n;
         if (n == 8 && !memcmp(b, "MVQ1", 4)) {          /* a game looking for rooms on its networks (the F1 menu) */
             char t[200];
             int len;
@@ -2133,7 +2203,11 @@ static void udp_drain(void)
         if (g_fin_known && n >= 8 && now_ms() < g_fin_until &&
             (udp_same(&g_fin_udp[0], &from) || udp_same(&g_fin_udp[1], &from))) {      /* the match just over: its finish */
             side = udp_same(&g_fin_udp[0], &from) ? 0 : 1;
-            if (relay_allowed(side, n)) sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_fin_udp[!side], sizeof g_fin_udp[!side]);
+            if (relay_allowed(side, n)) {
+                sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_fin_udp[!side], sizeof g_fin_udp[!side]);
+                g_bytes_out += (uint64_t)n;
+                g_bytes_relay += (uint64_t)n;
+            }
             continue;
         }
         if (g_m.state == MS_NONE) continue;
@@ -2187,6 +2261,8 @@ static void udp_drain(void)
             continue;
         }
         g_m.relayed[side] += (uint64_t)n;
+        g_bytes_out += (uint64_t)n;
+        g_bytes_relay += (uint64_t)n;
         sendto(g_us, (const char *)b, n, 0, (struct sockaddr *)&g_m.udp[!side], sizeof g_m.udp[!side]);
     }
 }
@@ -2228,7 +2304,7 @@ static void on_readable(Client *c)
     uint8_t tmp[16384];
     for (;;) {
         int r = (int)recv(c->s, (char *)tmp, sizeof tmp, 0);
-        if (r > 0) { buf_add(&c->in, tmp, (size_t)r); c->t_rx = now_ms(); continue; }
+        if (r > 0) { buf_add(&c->in, tmp, (size_t)r); g_bytes_in += (uint64_t)r; c->t_rx = now_ms(); continue; }
         if (r == 0 || !ERR_AGAIN(sock_err())) { client_drop(c, "disconnected"); return; }
         break;
     }
@@ -2277,7 +2353,7 @@ static void tick(void)
         if (now - c->t_rx > IDLE_MS) { client_drop(c, "timed out"); continue; }
         if (c->num && now - c->t_ping >= PING_MS) {
             int k;
-            if (c->ping_wait) ping_note(c, 2000);              /* the last one is not back yet */
+            if (c->ping_wait) { ping_note(c, 2000); usage_ping(c, -1); }   /* the last one is not back yet */
             for (k = 0; k < 8; k++) c->ping_tok[k] = (uint8_t)rand();
             c->t_ping = now;
             c->ping_wait = 1;
@@ -2302,8 +2378,17 @@ typedef struct WebConn WebConn;
 static void history_state_json(Buf *b, const Account *a);
 static const char *history_action(const Account *a, const char *act, const char *body, WebConn *w);
 static void history_get(WebConn *w, const Account *a, const char *what);
+static void usage_state_json(Buf *b, int num);
+static void usage_get(WebConn *w, const char *what, const char *query);
+static void bots_state_json(Buf *b);
+static void upd_state_json(Buf *b);
+static const char *upd_action(const Account *a, const char *act);
+static const char *bots_action(const Account *a, const char *act, const char *body);
+static void bots_web(WebConn *w, const Account *a, const char *method, const char *what, const char *query, char *body);
 #include "lobby_web.c"
 #include "lobby_stats.c"
+#include "lobby_usage.c"
+#include "lobby_bots.c"
 
 #ifdef _WIN32
 static BOOL WINAPI on_ctrl(DWORD t) { (void)t; g_quit = 1; return TRUE; }
@@ -2357,6 +2442,9 @@ static int g_svc_argc;
 static char **g_svc_argv;
 static int server_main(int argc, char **argv);
 
+static volatile int g_upd_restart;     /* lobby_update.c */
+static void upd_again(char **argv);
+
 static void svc_set(DWORD state, DWORD code)
 {
     g_svc_st.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
@@ -2380,6 +2468,7 @@ static void WINAPI svc_main(DWORD n, LPSTR *a)
     if (!(g_svc = RegisterServiceCtrlHandlerExA(SVC_NAME, svc_ctrl, NULL))) return;
     svc_set(SERVICE_RUNNING, 0);
     r = server_main(g_svc_argc, g_svc_argv);
+    if (g_upd_restart) upd_again(NULL);
     svc_set(SERVICE_STOPPED, (DWORD)r);
 }
 
@@ -2406,6 +2495,7 @@ static int run_hidden(const char *line)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (int)code;
 }
+#include "lobby_update.c"
 
 /* Windows Firewall rules for the server, on every kind of network (Hamachi, Radmin and ZeroTier are often "Public"):
  * the game port, TCP and UDP, from anywhere (players, the search, netplay's help); the rest of the server (the web UI)
@@ -2531,6 +2621,7 @@ int main(int argc, char **argv)
 {
     int i, port = 0;
     const char *data = NULL;
+    if (argc >= 2 && !strcmp(argv[1], "--version")) { printf("mvc2_lobby %s\n", LOBBY_VERSION); return 0; }
 #ifdef MVC2_TRAY
     if (tray_wants_icon(argc, argv)) return tray_main(argc, argv);
     tray_console(argc, argv);
@@ -2550,15 +2641,19 @@ int main(int argc, char **argv)
             return 0;
         }
     }
-    return server_main(argc, argv);
+    i = server_main(argc, argv);
+    if (g_upd_restart) upd_again(argv);
+    return i;
 }
 #else
 static int server_main(int argc, char **argv);
+#include "lobby_update.c"
 #include "lobby_tray_linux.c"
 int main(int argc, char **argv)
 {
     int rc;
     int i;
+    if (argc >= 2 && !strcmp(argv[1], "--version")) { printf("mvc2_lobby %s\n", LOBBY_VERSION); return 0; }
     {   /* the LCD HAT's hub (lcd_hub_main.c): this program installed as lcd-hub, or --lcd-hub */
         const char *b = strrchr(argv[0], '/');
         if (!strcmp(b ? b + 1 : argv[0], "lcd-hub") || (argc >= 2 && !strcmp(argv[1], "--lcd-hub"))) return lcd_hub_main(argc, argv);
@@ -2570,11 +2665,14 @@ int main(int argc, char **argv)
     }
     rc = server_main(argc, argv);
     lx_end(rc);
+    if (g_upd_restart) upd_again(argv);
     if (lx_lcd_restart) {                               /* the LCD's "Restart the server": this program again */
         execv("/proc/self/exe", argv);
         perror("restart");
     }
-    return rc;
+    /* The console's thread waits in a read of stdin and has its lock, which exit() would wait for: out without it. */
+    fflush(stdout); fflush(stderr);
+    _exit(rc);
 }
 #endif
 
@@ -2678,9 +2776,11 @@ static int server_main(int argc, char **argv)
     g_us = udp_on(S.port);
     if (g_us == SOCK_BAD) logf_("can't use UDP port %d: players' games connect only directly", S.port);
     snprintf(g_inst, sizeof g_inst, "%llx", (unsigned long long)(now_ms() * 2654435761ull ^ (uint64_t)time(NULL) << 20 ^ (uint64_t)(uintptr_t)&S));
-    logf_("MvC2 lobby \"%s\" on port %d, data in %s, room size %d (type help for commands)", S.name, S.port, g_data, S.max_players);
+    logf_("MvC2 lobby " LOBBY_VERSION " \"%s\" on port %d, data in %s, room size %d (type help for commands)", S.name, S.port, g_data, S.max_players);
     web_init();
     stats_init();
+    usage_init();
+    bots_init();
     vpn_report(S.port);
     {
 #ifdef _WIN32
@@ -2751,6 +2851,9 @@ static int server_main(int argc, char **argv)
         }
         tick();
         web_tick();
+        usage_tick();
+        bots_tick();
+        upd_tick();
 #ifdef MVC2_TRAY
         tray_server_tick();
 #elif !defined(_WIN32)
@@ -2758,6 +2861,8 @@ static int server_main(int argc, char **argv)
 #endif
     }
     logf_("shutting down");
+    bots_stop();
+    usage_stop();
     for (i = 0; i < MAX_CONN; i++) if (g_c[i].used && !g_c[i].away) { send_text(&g_c[i], 'O', "the server is closing"); on_writable(&g_c[i]); client_close(&g_c[i], 0); }
     settings_save();
     sock_close(ls);

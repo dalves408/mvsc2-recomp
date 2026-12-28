@@ -35,7 +35,8 @@
  *
  * Settings (settings.ini [lobby]): server, name, id (made once: this install's identity; stats follow it).
  * Tests: MVC2_LOBBY_ID, MVC2_LOBBY_NAME, MVC2_LOBBY_PORT (the UDP port this game hosts on) override them, and
- * MVC2_LOBBY_AUTOREADY=1 gets in line by itself whenever it can.
+ * MVC2_LOBBY_AUTOREADY=1 gets in line by itself whenever it can. MVC2_BOT_KEY=<key> (the server's web UI, Bots): this game
+ * is one of the server's bots, and gets its name, its level and its brain from there (bot_from_server).
  */
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -83,6 +84,7 @@ static volatile DWORD s_main_tick;         /* when the game's thread last ran a 
 static char s_id[40], s_name[40];
 static int  s_port = 7000;
 static int  s_autoready;
+static char s_bot_key[40];                 /* one of the server's bots (MVC2_BOT_KEY) */
 static char s_save_dir_env[MAX_PATH];      /* RECOMP_SAVE_DIR as this game started (a session points it elsewhere) */
 static char s_room_unlock = 1;
 
@@ -265,6 +267,7 @@ static void watchdog(void)
 static DWORD WINAPI room_thread(LPVOID unused)
 {
     int backoff = 500;
+    DWORD again = 0;                       /* a server's bot was refused: try again after this long */
     (void)unused;
     while (!s_stop) {
         SOCKET s = connect_to(s_server);
@@ -292,12 +295,13 @@ static DWORD WINAPI room_thread(LPVOID unused)
             extern void mvc2_buttons_hello(char *out, size_t n);   /* your Button Config (mvc2_buttons.c) */
             char btn[64];
             mvc2_buttons_hello(btn, sizeof btn);
-            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
-                     s_token[0] ? "\nresume=" : "", s_token, btn);
+            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
+                     s_token[0] ? "\nresume=" : "", s_token, btn, s_bot_key[0] ? "\nbot=" : "", s_bot_key);
         }
         send_text('H', hello);
         logf_("connected to %s", s_server);
-        while (!s_stop) {
+        again = 0;
+        while (!s_stop && !again) {
             fd_set rf, wf;
             struct timeval tv = { 0, 20000 };
             int r;
@@ -331,7 +335,10 @@ static DWORD WINAPI room_thread(LPVOID unused)
                         send_msg('P', in + 5, len - 1);
                     }           /* the ping, answered here: no frame delay */
                     else queue_in((char)in[4], in + 5, len - 1);
-                    if (in[4] == 'E' || in[4] == 'K') s_stop = 1;              /* refused or kicked: no reconnecting */
+                    if (in[4] == 'E' || in[4] == 'K') {                        /* refused or kicked: no reconnecting */
+                        if (s_bot_key[0]) again = 60000;                       /* the server's bot: later (a full room, another version) */
+                        else s_stop = 1;
+                    }
                     memmove(in, in + 4 + len, in_n - 4 - len);
                     in_n -= 4 + len;
                 }
@@ -353,7 +360,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
         LeaveCriticalSection(&s_lock);
         closesocket(s);
         free(in);
-        if (!s_stop) { logf_("lost the room's connection; reconnecting"); queue_in('#', (const uint8_t *)"", 0); Sleep(500); }
+        if (!s_stop) { logf_("lost the room's connection; reconnecting"); queue_in('#', (const uint8_t *)"", 0); Sleep(again ? again : 500); }
     }
     return 0;
 }
@@ -1028,6 +1035,52 @@ void mvc2_room_buttons_changed(const char *hex, long long t)
     send_text('T', m);
 }
 
+/* A server's bot: "level=<1-10>\n\n<brain>", when it joins, after each of its matches and when the operator changes something.
+ * Each match is a newly started game, which reads them (mvc2_bot.c), so they count from the next match on. */
+static void bot_file(char *out, size_t n, const char *name)     /* MVC2_BOT_DIR: several bots of one copy of the game */
+{
+    extern const char *mvc2_data_dir(void);
+    const char *d = getenv("MVC2_BOT_DIR");
+    snprintf(out, n, "%s\\%s", d && *d ? d : mvc2_data_dir(), name);
+}
+static void bot_from_server(const char *d, size_t n)
+{
+    char path[MAX_PATH], tmp[MAX_PATH + 8], v[16];
+    const char *b = strstr(d, "\n\n");
+    FILE *f;
+    if (!s_bot_key[0] || !b) return;
+    b += 2;
+    if (kv_get(d, "level", v, sizeof v)) _putenv_s("MVC2_BOT_LEVEL", v);
+    bot_file(path, sizeof path, "bot_brain.txt");
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    if ((f = fopen(tmp, "wb")) == NULL) return;
+    fwrite(b, 1, n - (size_t)(b - d), f);
+    fclose(f);
+    MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
+    logf_("the server's brain for its bots: %u KB, level %s", (unsigned)((n - (size_t)(b - d)) / 1024), v);
+}
+/* What the last fight taught (bot_learned.txt, from the game): to the server. */
+static void bot_to_server(void)
+{
+    char path[MAX_PATH], tmp[MAX_PATH + 8], *b;
+    size_t n;
+    FILE *f;
+    if (!s_bot_key[0] || !s_connected || s_view.you <= 0) return;
+    bot_file(path, sizeof path, "bot_learned.txt");
+    snprintf(tmp, sizeof tmp, "%s.out", path);
+    if (!MoveFileExA(path, tmp, MOVEFILE_REPLACE_EXISTING)) return;
+    if ((f = fopen(tmp, "rb")) != NULL) {
+        if ((b = (char *)malloc(250000)) != NULL) {
+            n = fread(b, 1, 250000, f);
+            while (n && b[n - 1] != '\n') n--;                 /* whole lines */
+            if (n) send_msg('A', b, n);
+            free(b);
+        }
+        fclose(f);
+    }
+    DeleteFileA(tmp);
+}
+
 static void on_message(Msg *m)
 {
     const char *t = (const char *)m->d;
@@ -1042,6 +1095,7 @@ static void on_message(Msg *m)
         logf_("in the room \"%s\" as %s (%d)", s_view.room, s_view.you_name, s_view.you);
         break;
     case 'L': on_room(t); break;
+    case 'A': bot_from_server(t, m->n); break;
     case 'B': on_board((const char *)m->d, m->n); break;
     case 'T': {                                             /* your Button Config, newer on the server (another PC) */
         extern void mvc2_buttons_from_server(const char *hex, long long t);
@@ -1316,6 +1370,15 @@ void mvc2_room_init(void)
     if (!s_name[0]) snprintf(s_name, sizeof s_name, "Player %.4s", s_id);
     s_port = (v = getenv("MVC2_LOBBY_PORT")) != NULL ? atoi(v) : (int)GetPrivateProfileIntA("netplay", "port", 7000, ini);
     s_autoready = getenv("MVC2_LOBBY_AUTOREADY") && atoi(getenv("MVC2_LOBBY_AUTOREADY"));
+    if ((v = getenv("MVC2_BOT_KEY")) != NULL && v[0]) {
+        char p[MAX_PATH];
+        snprintf(s_bot_key, sizeof s_bot_key, "%s", v);
+        s_autoready = 1;
+        _putenv_s("MVC2_BOT", "1");
+        _putenv_s("MVC2_BOT_NET", "1");
+        bot_file(p, sizeof p, "bot_brain.txt"); _putenv_s("MVC2_BOT_BRAIN", p);
+        bot_file(p, sizeof p, "bot_learned.txt"); _putenv_s("MVC2_BOT_LEARNED", p);
+    }
     if (s_watch_arg) _putenv_s("MVC2_NET_WATCH", "1");
     if (s_unlock >= 0) mvc2_unlocks_force(s_unlock);    /* the room's rule, the same for everyone in the match */
     { extern void mvc2_stage_set(int st); if (s_stage_arg >= 0) mvc2_stage_set(s_stage_arg); }   /* the match's stage, the same */
@@ -1964,7 +2027,7 @@ static void lobby_tick(void)
     int t;
     static DWORD looked;
     lobby_drain();
-    if (GetTickCount() - looked > 2000) { looked = GetTickCount(); problem_send(0); }
+    if (GetTickCount() - looked > 2000) { looked = GetTickCount(); problem_send(0); bot_to_server(); }
     if (s_ready && s_cover && !deciding(&s_view)) s_cover = 0;    /* the game comes up, but not over the winner's choice */
     {   /* The winner's screen gives way to the board, with its stats, as soon as it has done its work: the winner has
          * answered, or their time is up; the others go with them, once they have seen it WIN_LEAST. */

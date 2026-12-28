@@ -84,6 +84,11 @@ extern void mvc2_rumble_strong_set(int on);
 #ifdef __ANDROID__
 extern int port_touch_setting(void);
 extern void port_touch_set(int on);
+extern void port_android_report(void), port_android_folder(const char *top);
+extern int port_turn_setting(void);
+extern void port_turn_set(int any);
+extern void port_touch_edit(void), port_touch_edit_done(void);
+extern int port_touch_editing(void);
 #endif
 extern int mvc2_border_count(void), mvc2_border_current(void);
 extern const char *mvc2_border_name(int i);
@@ -302,9 +307,15 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
                                                                          * swap (mvc2_prompt.c), the defaults */
        IT_DELAY,
        IT_TOUCH,                                                  /* GAME, Android: the controls on the touch screen */
+       IT_LAYOUT, IT_TURN,                                        /* GAME, Android: arrange those; the screen's rotation */
+       IT_REPORT,                                                 /* GAME, Android: the logs in one file, to send */
+       IT_MUSICDIR, IT_BORDERDIR,                                 /* GAME and VIDEO, Android: those folders in the Files app */
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
+#ifdef __ANDROID__
+static int s_folder;                     /* Android: a folder was opened from this menu (folder_tick) */
+#endif
 #define LAYOUT_ROWS 15                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
@@ -316,6 +327,9 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "HP + HK", "Partner A + B", "Taunt", "Command", "Swap buttons", "DEFAULT SETTINGS",
     "Input delay",
     "On-screen controls",
+    "Edit touch controls", "Screen rotation",
+    "Report a problem",
+    "Open music folder", "Open border folder",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
@@ -383,13 +397,21 @@ static int tab_rows(int *out)
     if (s_tab == TAB_GAME) {
         static const int r[] = { IT_SEC_SOUND, IT_MUSIC, IT_SFX, IT_SEC_GAME,
 #ifdef __ANDROID__
-                                 IT_TOUCH,
+                                 IT_TOUCH, IT_TURN,
 #endif
-                                 IT_RUMBLE, IT_UNLOCK };
+                                 IT_RUMBLE, IT_UNLOCK,
+#ifdef __ANDROID__
+                                 IT_LAYOUT, IT_REPORT, IT_MUSICDIR,
+#endif
+                               };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_VIDEO) {
         static const int r[] = { IT_SEC_SCREEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC,
-                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES, IT_AUTO };
+                                 IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES, IT_AUTO,
+#ifdef __ANDROID__
+                                 IT_BORDERDIR,
+#endif
+                               };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
     } else if (s_tab == TAB_CONTROLS) for (i = IT_ACT0; i <= IT_BDEF; i++) out[n++] = i;
     else if (s_tab == TAB_ROOM) {
@@ -431,7 +453,7 @@ extern int  mvc2_fw_state(void);
 extern int  mvc2_fw_busy(void);
 extern void mvc2_fw_check(void);
 extern void mvc2_fw_open(void);
-static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF; }
+static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF || i == IT_REPORT || i == IT_LAYOUT || i == IT_MUSICDIR || i == IT_BORDERDIR; }
 
 /* A text line's text and its size. */
 static char *text_of(int i, size_t *cap)
@@ -476,7 +498,7 @@ static int set_count(int i)
     case IT_RES: return RES_N;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: case IT_TURN: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
@@ -505,6 +527,7 @@ static int set_get(int i)
     case IT_SWAP: return mvc2_face_swap();
 #ifdef __ANDROID__
     case IT_TOUCH: return port_touch_setting();
+    case IT_TURN: return port_turn_setting();
 #endif
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
@@ -545,6 +568,7 @@ static const char *set_text(int i)
     case IT_STRETCH: return SET_STRETCH[v];
     case IT_MUSIC: case IT_SFX: return "";      /* the bar shows it (draw_settings) */
     case IT_UP: case IT_FS: case IT_VSYNC: case IT_RUMBLE: case IT_TOUCH: return SET_OFFON[v];
+    case IT_TURN: return v ? "Auto" : "Landscape";
     case IT_AUTO: return !v ? "Off" : s_auto_on && s_auto_level ? "On (turned down now)" : "On";
     case IT_HIRES:
         if (pack_ok()) return SET_OFFON[v];
@@ -663,6 +687,7 @@ static void set_put(int i, int v)
     case IT_SWAP: mvc2_face_swap_set(v); break;
 #ifdef __ANDROID__
     case IT_TOUCH: port_touch_set(v); break;
+    case IT_TURN: port_turn_set(v); break;
 #endif
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
@@ -973,6 +998,25 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "The stick and buttons on the touch screen. Off: for playing with a controller. Touch the screen and the "
                  "MENU button comes up, then fades away.");
         return;
+    case IT_LAYOUT:
+        snprintf(msg, n, "%s%s to arrange the stick and buttons on the touch screen: move them anywhere, change their size, remove "
+                 "or add any of them. Landscape and portrait each keep their own.", who, ok);
+        return;
+    case IT_MUSICDIR:
+        snprintf(msg, n, "%s%s to open the music folder in Android's Files app: put your own songs there (ogg, mp3, wav), named as its "
+                 "README says. They play from the game's next start.", who, ok);
+        return;
+    case IT_BORDERDIR:
+        snprintf(msg, n, "%s%s to open the borders folder in Android's Files app: put your own pictures there (png, jpg), then pick one "
+                 "at Border.", who, ok);
+        return;
+    case IT_TURN:
+        snprintf(msg, n, "Auto: the game starts sideways, then turns with the device. Landscape: it always stays sideways.");
+        return;
+    case IT_REPORT:
+        snprintf(msg, n, "%s%s to put the game's last logs in one file and pick where to send it. Player names, room addresses and "
+                 "your settings' private parts are left out. Nothing is sent until you choose.", who, ok);
+        return;
     case IT_SWAP:
         snprintf(msg, n, "For a controller whose buttons are the other way round: A and B (the bottom and right buttons) trade "
                  "places, and/or X and Y (left and top), everywhere: in the game, this menu and the room's chat. The button "
@@ -1111,7 +1155,7 @@ static void draw_settings(void)
                 if (bi % 2 == 1) SetRect(&row, x1 - half, top, x1, bot);             /* the second of a pair */
                 else if (bi + 1 < nbtn) SetRect(&row, x0, top, x0 + half, bot);       /* the first of a pair */
                 else SetRect(&row, x0 + (x1 - x0 - half) / 2, top, x0 + (x1 - x0 - half) / 2 + half, bot);   /* alone */
-                snprintf(lab, sizeof lab, "%s", it == IT_BDEF ? SET_LABEL[it] : set_text(it));
+                snprintf(lab, sizeof lab, "%s", it == IT_BDEF || it == IT_REPORT || it == IT_LAYOUT || it == IT_MUSICDIR || it == IT_BORDERDIR ? SET_LABEL[it] : set_text(it));
                 CharUpperA(lab);
                 ui_button(c.mdc, &f, &row, lab, 0, it == s_sel, it == s_hover && it != s_sel && !row_disabled(it));
                 if (row_disabled(it)) {             /* nothing to do yet: dimmed */
@@ -1125,7 +1169,7 @@ static void draw_settings(void)
                 }
                 h->r = row; h->it = it;
                 SetRectEmpty(&h->l); SetRectEmpty(&h->rr);
-                if (bi % 2 == 1 || bi + 1 == nbtn) { y += rp; lines++; }
+                if (bi % 2 == 1 || bi + 1 == nbtn) { y += rp + (s_tab == TAB_GAME ? rp / 4 : 0); lines++; }
                 continue;
             }
             if (is_srv_row(it)) {                   /* a server found: its whole name, players at the right */
@@ -1368,6 +1412,9 @@ static void open_overlay(int settings)
         s_nmode = role[0] ? !_stricmp(role, "join") : s_naddr_txt[0] != 0;
         s_find_seen = mvc2_find_state();
     }
+#ifdef __ANDROID__
+    s_folder = 0;
+#endif
     if (settings) mvc2_border_rescan();           /* pictures added to the borders folder since */
     s_paused = !mvc2_net_session();                 /* netplay: the other PC goes on, so this one does too */
     if (s_paused) {
@@ -1608,6 +1655,20 @@ static void settings_change(int i, int dir)
         draw();
         return;
     }
+#ifdef __ANDROID__
+    if (i == IT_MUSICDIR || i == IT_BORDERDIR) {
+        if (dir == 0) { port_android_folder(i == IT_MUSICDIR ? "music" : "borders"); s_folder = 1; }
+        return;
+    }
+    if (i == IT_LAYOUT) {
+        if (dir == 0) port_touch_edit();
+        return;
+    }
+    if (i == IT_REPORT) {
+        if (dir == 0) port_android_report();
+        return;
+    }
+#endif
     if (i == IT_BDEF) {                             /* the game's defaults */
         uint8_t d[9], c[9];
         mvc2_buttons_parse("012367450", d);
@@ -1832,6 +1893,17 @@ static void pad_key(unsigned vk)
     s_from_pad = 0;
 }
 
+#ifdef __ANDROID__
+/* Back from the Files app with the menu still open: the pictures put there, once a second. */
+static void folder_tick(void)
+{
+    static DWORD at;
+    if (!s_folder || GetTickCount() - at < 1000) return;
+    at = GetTickCount();
+    { int n = mvc2_border_count(); mvc2_border_rescan(); if (mvc2_border_count() != n) draw(); }
+}
+#endif
+
 static void pad_overlay_poll(void)
 {
     static WORD prev;
@@ -1842,6 +1914,13 @@ static void pad_overlay_poll(void)
 
     if (xbox_InputHostState(0, &st) != ERROR_SUCCESS) { prev = 0; s_pad_valid = 1; return; }
     b = st.Gamepad.wButtons;
+#ifdef __ANDROID__
+    if (port_touch_editing()) {                     /* the menu is hidden behind the controls' editor: B ends that */
+        if (s_pad_valid && (b & XINPUT_GAMEPAD_B)) port_touch_edit_done();
+        s_pad_valid = 0;
+        return;
+    }
+#endif
     if (st.Gamepad.sThumbLX < -16000) b |= XINPUT_GAMEPAD_DPAD_LEFT;
     if (st.Gamepad.sThumbLX > 16000)  b |= XINPUT_GAMEPAD_DPAD_RIGHT;
     if (st.Gamepad.sThumbLY > 16000)  b |= XINPUT_GAMEPAD_DPAD_UP;
@@ -2119,6 +2198,9 @@ static void tick(void)
         POINT o = { 0, 0 };
         static int drawn_style = -1;
         pad_overlay_poll();
+#ifdef __ANDROID__
+        folder_tick();
+#endif
         if (s_active && mvc2_prompt_style() * 8 + mvc2_prompt_pad_style() != drawn_style) {   /* another device: redraw */
             drawn_style = mvc2_prompt_style() * 8 + mvc2_prompt_pad_style();
             draw();
@@ -2181,6 +2263,7 @@ static void tick(void)
 
 /* The game is paused while a menu is up, so no new frame then is not a freeze (mvc2_diag.c). */
 int mvc2_overlay_active(void) { return s_active && s_paused; }
+int mvc2_overlay_shown(void) { return s_active; }          /* also online, where the game goes on behind it */
 
 /* Every video setting in effect and the window it is shown in, for the log's [VIDEO] lines (mvc2_diag.c): at the first
  * frame, when the settings menu closes, when the window changes, and in every freeze or crash report. */

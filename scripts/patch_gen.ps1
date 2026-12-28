@@ -17,6 +17,21 @@ function Sub1($c, $re, $rep, $what) {
   if ($m.Count -ne 1) { throw "anchor '$what' matched $($m.Count) times, expected 1" }
   return [regex]::Replace($c, $re, $rep)
 }
+# The music library's lock (src/recomp_manual.c, mvc2_adx_lock): the library's three threads kept apart, which the console's
+# one CPU did by priority. The whole of these runs under it: the tick, the library's two lock callbacks (sub_001FFF10 and
+# sub_001FFF50: sub_00204F00/F20 and four more functions call them, so they are where every way in passes) and a ring's own.
+# sub_00200EF0/F10 only take and give it when their own count (0x593C3C) is at 0, so they take it before they look.
+foreach ($w in @(
+    @('sub_001FF8C0', 'mvc2_adx_lock(); ', ' mvc2_adx_unlock();'),
+    @('sub_00200EF0', 'mvc2_adx_lock(); ', ''), @('sub_00200F10', '', ' mvc2_adx_unlock();'),
+    @('sub_001FFF10', 'mvc2_adx_lock(); ', ''), @('sub_001FFF50', '', ' mvc2_adx_unlock();'),
+    @('sub_00208140', 'mvc2_adx_lock(); ', ''), @('sub_00208160', '', ' mvc2_adx_unlock();'))) {
+  $n = $w[0]; $pre = $w[1]; $post = $w[2]
+  Edit-Sub $n "${n}_mvc2_orig" {
+    param($c)
+    return (Sub1 $c "(?s)void $n\(void\)(\r?\n\{.*?\r?\n\}\r?\n)" ("static void ${n}_mvc2_orig(void)" + '$1' + "/* mvc2: the music library's lock */`nvoid $n(void)`n{`n    extern void mvc2_adx_lock(void), mvc2_adx_unlock(void);`n    (void)mvc2_adx_lock; (void)mvc2_adx_unlock;`n    ${pre}${n}_mvc2_orig();${post}`n}`n") "$n whole")
+  }
+}
 # KickOff hook (src/recomp_manual.c, recomp_kick_fast): direct calls bypass recomp_lookup_manual, so sub_002893C0 asks the override itself.
 # Was a silent regex in regen.ps1 with {4} header lines; the generator emits 3, so the hook was NOT applied after a regen.
 Edit-Sub 'sub_002893C0' 'recomp_kick_fast' {

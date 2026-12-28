@@ -177,7 +177,7 @@ void port_window_text_input(int on, int x, int y, int w, int h) { (void)x; (void
 
 /* ---- pictures from memory: each kept on the card until it changes ---- */
 typedef struct { uint32_t id, version, w, h, used; SDL_GPUTexture *t; } Tex;
-static Tex s_tex[64];
+static Tex s_tex[96];
 static uint32_t s_now;
 static SDL_GPUTexture *tex_of(SDL_GPUCopyPass *cp, uint32_t id, uint32_t version, uint32_t w, uint32_t h, const uint32_t *px)
 {
@@ -210,12 +210,12 @@ static SDL_GPUTexture *tex_of(SDL_GPUCopyPass *cp, uint32_t id, uint32_t version
 
 /* ---- one screen: the list of what is drawn, bottom first ---- */
 typedef struct { SDL_GPUTexture *t; uint32_t w, h; SDL_FRect d; int opaque, smooth, hole; float alpha; SDL_Rect clip; } Item;
-static Item s_it[48];
+static Item s_it[80];
 static int s_nit;
 static void item(SDL_GPUTexture *t, uint32_t w, uint32_t h, float x, float y, float dw, float dh, int opaque, int smooth, const SDL_Rect *clip)
 {
     Item *i;
-    if (!t || s_nit >= 48 || clip->w <= 0 || clip->h <= 0) return;
+    if (!t || s_nit >= 80 || clip->w <= 0 || clip->h <= 0) return;
     i = &s_it[s_nit++];
     i->t = t; i->w = w; i->h = h; i->d.x = x; i->d.y = y; i->d.w = dw; i->d.h = dh; i->opaque = opaque; i->smooth = smooth; i->hole = 0; i->alpha = 1.0f; i->clip = *clip;
 }
@@ -256,7 +256,7 @@ static void game_items(SDL_GPUCopyPass *cp, Share *s, const SDL_Rect *a, uint32_
     if (k < 3 && s->f[k].w && s->f[k].w <= SH_FW && s->f[k].h <= SH_FH)
         item_frame(tex_of(cp, ID_GAME, s->frames + gen * 100000000u, s->f[k].w, s->f[k].h, SH_FRAME(s, k)), s->f[k].w, s->f[k].h, &all, (int)s->stretch, (int)s->upscale);
     s->reading = 3;
-    for (i = 0; i < n; i++) if (l[i].id != ID_BORDER && l[i].w > 0 && l[i].h > 0 && l[i].w <= SH_LW && l[i].h <= SH_LH)
+    for (i = 0; i < n; i++) if (l[i].id != ID_BORDER && !s->edit && l[i].w > 0 && l[i].h > 0 && l[i].w <= SH_LW && l[i].h <= SH_LH)
         item(tex_of(cp, l[i].id | 0x80000000u ^ gen << 16, l[i].version, (uint32_t)l[i].w, (uint32_t)l[i].h, SH_LAYER(s, i, l[i].buf)), (uint32_t)l[i].w, (uint32_t)l[i].h,
              (float)(a->x + l[i].x), (float)(a->y + l[i].y), (float)l[i].w, (float)l[i].h, l[i].opaque, 1, &all);
 }
@@ -278,6 +278,7 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
     g = port_ui_child(&gx, &gy, &gw, &gh);
     if (g && g != last) { last = g; gen++; }
     n = port_ui_layers(pl, 32);
+    if (port_touch_editing() && !port_ui_root()) n = 0;      /* the controls are being arranged: no menu over the game */
     for (i = 0; i < n; i++) {
         item(tex_of(cp, pl[i].id, pl[i].version, (uint32_t)pl[i].w, (uint32_t)pl[i].h, pl[i].px), (uint32_t)pl[i].w, (uint32_t)pl[i].h,
              (float)(pl[i].x + (s_sh ? a.x : 0)), (float)(pl[i].y + (s_sh ? a.y : 0)), (float)pl[i].w, (float)pl[i].h, pl[i].opaque, 1, s_sh ? &a : &all);
@@ -299,8 +300,8 @@ static void compose(SDL_GPUCopyPass *cp, uint32_t W, uint32_t H)
         if (port_ui_root()) { static SDL_Rect had; if (g) { had.x = gx; had.y = gy; had.w = gw; had.h = gh; } if (had.w > 0) r = had; }
         i = port_touch_controls() ? port_touch_strip((int)W, (int)H) : 0;
         if (i) { r.x = 0; r.y = (int)H - i; r.w = (int)W; r.h = i; }     /* held upright: under everything */
-        n = port_touch_pics(p, r.x, r.y, r.w, r.h, i != 0);
-        for (i = 0; i < n; i++) { int k = s_nit; item(tex_of(cp, 0xE0000000u + (uint32_t)p[i].id, p[i].version, (uint32_t)p[i].w, (uint32_t)p[i].h, p[i].px), (uint32_t)p[i].w, (uint32_t)p[i].h, (float)p[i].x, (float)p[i].y, (float)p[i].w, (float)p[i].h, 0, 1, &all); if (s_nit > k) s_it[k].alpha = p[i].a; }
+        n = port_touch_pics(p, r.x, r.y, r.w, r.h, i != 0, (int)W, (int)H);
+        for (i = 0; i < n; i++) { int k = s_nit; item(tex_of(cp, 0xE0000000u + (uint32_t)p[i].id, p[i].version, (uint32_t)p[i].w, (uint32_t)p[i].h, p[i].px), (uint32_t)p[i].w, (uint32_t)p[i].h, (float)p[i].x, (float)p[i].y, (float)(p[i].dw ? p[i].dw : p[i].w), (float)(p[i].dh ? p[i].dh : p[i].h), 0, 1, &all); if (s_nit > k) s_it[k].alpha = p[i].a; }
     }
 }
 static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W, uint32_t H)
@@ -322,6 +323,13 @@ static void draw_items(SDL_GPUCommandBuffer *cb, SDL_GPUTexture *to, uint32_t W,
     SDL_EndGPURenderPass(rp);
 }
 static pthread_mutex_t s_pm = PTHREAD_MUTEX_INITIALIZER;       /* one thread shows a picture at a time */
+#ifdef __ANDROID__
+/* Android gave the window a new surface (back from another app): the pictures have to go there. SDL moves over only when the
+ * driver calls the old one lost, and some take pictures for it for good: a black screen with the game running. So always. */
+static _Atomic int s_fresh; static int s_none;                 /* a new surface; pictures in a row that found no way to the screen */
+void port_window_fresh(void) { s_fresh = 1; port_window_wake(); }
+static int screen_there(void) { return SDL_GetPointerProperty(SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL) != NULL; }
+#endif
 static void present_locked(void)
 {
     SDL_GPUCommandBuffer *cb;
@@ -329,10 +337,19 @@ static void present_locked(void)
     SDL_GPUCopyPass *cp;
     Uint32 W = 0, H = 0;
 #ifdef __ANDROID__      /* back in front, but not on the screen yet: SDL would fail to make its surface and then destroy the old one twice */
-    if (!s_sh && !SDL_GetPointerProperty(SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL)) return;
+    if (!s_sh && (s_fresh || !screen_there())) return;
 #endif
     if (!(cb = SDL_AcquireGPUCommandBuffer(g_port_gpu))) return;
-    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cb, s_win, &sc, &W, &H) || !sc) { SDL_SubmitGPUCommandBuffer(cb); return; }   /* minimised */
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cb, s_win, &sc, &W, &H) || !sc) {   /* minimised */
+        SDL_SubmitGPUCommandBuffer(cb);
+#ifdef __ANDROID__
+        s_none++;
+#endif
+        return;
+    }
+#ifdef __ANDROID__
+    s_none = 0;
+#endif
     s_pic_w = (int)W; s_pic_h = (int)H;
     cp = SDL_BeginGPUCopyPass(cb);
     compose(cp, W, H);
@@ -643,6 +660,7 @@ static void on_event(const SDL_Event *e)                     /* a window's own e
 #endif
         if (is_text(ch, e->key.mod)) t[0] = (char)ch;
         if (e->key.key == SDLK_AC_BACK) vk = VK_F1;
+        if (!s_sh && port_touch_editing()) { if (down && (vk == VK_F1 || vk == VK_ESCAPE || vk == VK_RETURN)) port_touch_edit_done(); return; }
         if (vk) took = port_ui_key((unsigned)vk, l, down, down ? t : NULL);
         break; }
 #ifdef __ANDROID__
@@ -686,6 +704,7 @@ static void on_finger(const SDL_Event *e)
     r = s_kb > 0 && t > 0 ? 0 : port_touch_finger(e->tfinger.fingerID, x, y, t);
     if (r == 2) press_key(VK_F1);
     if (r == 3) press_key(VK_F2);
+    if (r && t < 0 && held && mouse == e->tfinger.fingerID) { held = 0; port_ui_mouse(x, y, 1, 0, 0); }     /* its touch opened the controls' editor */
     if (r) return;
     if (t > 0 && !held) { held = 1; mouse = e->tfinger.fingerID; port_ui_mouse(x, y, 0, 0, 0); port_ui_mouse(x, y, 1, 1, 0); }
     else if (held && mouse == e->tfinger.fingerID) { if (t < 0) { held = 0; port_ui_mouse(x, y, 1, 0, 0); } else port_ui_mouse(x, y, 0, 0, 0); }
@@ -698,6 +717,41 @@ static void *pads_thread(void *u)
     for (;;) { Share *s = port_share_room(); if (s) sdl3pad_publish(&s->pads); SDL_DelayNS(s ? 2000000 : 50000000); }
     return NULL;
 }
+
+/* Android: the way the player holds it (the start is sideways: GameActivity.turn), or sideways only (the menu's "Screen rotation").
+ * The app with the window turns it. */
+static _Atomic int s_turn = -1;
+static void turn_ini(char *o, size_t n) { extern const char *mvc2_data_dir(void); snprintf(o, n, "%s\\settings.ini", mvc2_data_dir()); }
+int port_turn_setting(void) { if (s_turn < 0) { char p[MAX_PATH]; turn_ini(p, sizeof p); s_turn = GetPrivateProfileIntA("video", "rotation", 1, p) != 0; } return s_turn; }
+void port_turn_set(int any) { char p[MAX_PATH]; s_turn = any != 0; turn_ini(p, sizeof p); WritePrivateProfileStringA("video", "rotation", any ? "1" : "0", p); port_window_wake(); }
+#ifdef __ANDROID__
+static void turn_tick(void)
+{
+    extern void port_android_turn(int how);
+    static int now = -1; Share *s = port_share_room(); uint32_t v = s ? s->turn : 0;
+    if (v) s_turn = (int)v - 1;
+    if (port_turn_setting() != now) { port_android_turn(!s_turn ? 0 : now < 0 ? 1 : 2); now = s_turn; }
+}
+#endif
+
+#ifdef __ANDROID__
+static void fresh_tick(void)                                 /* on the window's thread */
+{
+    static Uint64 at; static int first = 1;
+    if (s_bg || !screen_there()) return;
+    if (!s_fresh && s_none < 60) return;
+    if (SDL_GetTicks() - at < 500 && at) return;
+    if (first && s_fresh) { first = 0; if (!s_shown) { s_fresh = 0; return; } }        /* the start's own surface */
+    at = SDL_GetTicks();
+    pthread_mutex_lock(&s_pm);
+    fprintf(stderr, "[WIN] %s: the picture moves to the screen's surface\n", s_fresh ? "a new surface" : "no pictures for a while");
+    SDL_ReleaseWindowFromGPUDevice(g_port_gpu, s_win);
+    if (SDL_ClaimWindowForGPUDevice(g_port_gpu, s_win)) { s_fresh = 0; apply_present(1); } else fprintf(stderr, "[WIN] %s\n", SDL_GetError());
+    s_none = 0;
+    pthread_mutex_unlock(&s_pm);
+    port_window_wake();
+}
+#endif
 
 /* A game in a room's window (share.h): no window; its size, keys and mouse come from the room. */
 static int child_main(int (*guest)(void))
@@ -746,7 +800,8 @@ static int child_main(int (*guest)(void))
 #ifdef __ANDROID__
         layer_tick();
 #endif
-        { extern int mvc2_overlay_active(void); uint32_t m = mvc2_overlay_active() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } m = (uint32_t)port_touch_setting() + 1; if (s_sh->controls != m) { s_sh->controls = m; layers = 1; } }
+        { extern int mvc2_overlay_shown(void); uint32_t m = mvc2_overlay_shown() != 0; if (s_sh->menu != m) { s_sh->menu = m; layers = 1; } m = (uint32_t)port_touch_setting() + 1; if (s_sh->controls != m) { s_sh->controls = m; layers = 1; } }
+        { static uint32_t ed; uint32_t m = s_sh->edit; if (ed != m) { ed = m; layers = 1; } s_sh->turn = (uint32_t)port_turn_setting() + 1; }
         share_out(layers);
         if (SDL_GetTicks() - t0 >= 1000) {
             Uint64 t = SDL_GetTicks(); unsigned f = s_flips; char note[120] = "";
@@ -816,6 +871,10 @@ int port_window_main(int (*guest)(void))
 #endif
     while (run) {
         if (port_touch_tick()) redraw = 1;
+#ifdef __ANDROID__
+        turn_tick();
+        fresh_tick();
+#endif
         if (next_event(&e, 10)) do {
             if (e.type == s_ev_wake) { s_wake = 0; redraw = 1; continue; }
             if (e.type == s_ev_done) { run = 0; break; }

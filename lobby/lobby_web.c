@@ -18,6 +18,7 @@
 
 #define WEB_MAX        48
 #define WEB_REQ_MAX    (64 * 1024)
+#define BRAIN_BYTES    (3u << 20)          /* the bots' brain file (lobby_bots.c) */
 #define PBKDF2_ITERS   60000
 #define SESSION_DAYS   30
 
@@ -359,6 +360,7 @@ static void web_log_add(const char *when, const char *by, const char *msg)
     if (g_log_n < 200) g_log_n++;
 }
 
+static int is_op(const Account *a) { return a->role == ROLE_OP; }
 static void state_json(Buf *b, const Account *a)
 {
     int i, k, first;
@@ -406,6 +408,7 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "num", c->num, 0);
         jkv_str(b, "name", c->name, 1);
         jkv_int(b, "ping", c->ping_ms, 1);
+        usage_state_json(b, c->num);
         jkv_int(b, "streak", c->streak, 1);
         jkv_int(b, "playing", in_match(c->num), 1);
         jkv_int(b, "waiting", g_champ == c->num, 1);
@@ -413,6 +416,7 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "away", c->away, 1);
         jkv_int(b, "slow_pc", c->slow_pc, 1);
         jkv_int(b, "weak", c->weak, 1);
+        jkv_int(b, "bot", c->bot, 1);
         jkv_int(b, "line", line_pos(c->num) + 1, 1);
         jkv_str(b, "ip", c->ip, 1);
         jkv_str(b, "install", c->install, 1);
@@ -495,6 +499,7 @@ static void state_json(Buf *b, const Account *a)
         }
         buf_add(b, "]", 1);
     }
+    if (is_op(a)) { bots_state_json(b); upd_state_json(b); }
     buf_add(b, ",\"log\":[", 8);
     for (k = 0; k < g_log_n; k++) {
         if (k) buf_add(b, ",", 1);
@@ -506,7 +511,6 @@ static void state_json(Buf *b, const Account *a)
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* actions from the page */
 
-static int is_op(const Account *a) { return a->role == ROLE_OP; }
 static int can_stats(const Account *a) { return a->role == ROLE_OP || a->stats; }
 
 /* Does what the form asks; returns NULL, or what went wrong. */
@@ -538,7 +542,8 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
     if (!strcmp(act, "set")) {
         static const char *allowed[] = { "name", "max_players", "streak_cap", "select_secs", "start_secs", "match_mins", "motd",
                                          "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "early_leave_secs", "winner_secs", "pause_secs", "auto_versus", "stages",
-                                         "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links", "chat_filter" };
+                                         "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links", "chat_filter",
+                                         "bots", "bots_when", "bot_level", "bots_ranked", "update_check" };
         size_t i;
         if (!is_op(a)) return "only the operator can change settings";
         form_get(body, "key", v2, sizeof v2);
@@ -547,6 +552,8 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
             if (!strcmp(allowed[i], v2)) return act_set(v2, v3, a->name) ? NULL : "that value is not allowed";
         return "unknown setting";
     }
+    if (!strncmp(act, "upd_", 4)) return is_op(a) ? upd_action(a, act) : "only the operator can update the server";
+    if (!strncmp(act, "bot_", 4)) return is_op(a) ? bots_action(a, act, body) : "only the operator can change the bots";
     if (!strcmp(act, "acct_add")) {
         Account *n;
         if (!is_op(a)) return "only the operator can add moderators";
@@ -755,11 +762,11 @@ static void web_tray_cmd(const char *c)
 static void web_request(WebConn *w, const char *head, const char *body)
 {
     char method[8], path[256], cookie[512], hdr[64], tok[65];
-    const char *c;
+    const char *c, *query = "";
     Session *ses;
     const Account *a = NULL;
     if (sscanf(head, "%7s %255s", method, path) != 2) { web_err(w, 400, "bad request"); return; }
-    { char *q = strchr(path, '?'); if (q) *q = 0; }
+    { char *q = strchr(path, '?'); if (q) { *q = 0; query = q + 1; } }
     header_get(head, "Cookie", cookie, sizeof cookie);
     tok[0] = 0;
     if ((c = strstr(cookie, "mvc2s=")) != NULL) { snprintf(tok, sizeof tok, "%.64s", c + 6); }
@@ -834,6 +841,11 @@ static void web_request(WebConn *w, const char *head, const char *body)
         w->t_alive = 0;
         return;
     }
+    if (!strncmp(path, "/api/bots/", 10)) {
+        if (!is_op(a)) { web_err(w, 403, "only the operator can change the bots"); return; }
+        bots_web(w, a, method, path + 10, query, (char *)body);
+        return;
+    }
     if (!strcmp(path, "/api/words")) {                    /* the chat's word list (chat_words.txt): the operator's */
         if (!is_op(a)) { web_err(w, 403, "only the operator can change the word list"); return; }
         if (!strcmp(method, "POST")) {
@@ -859,6 +871,7 @@ static void web_request(WebConn *w, const char *head, const char *body)
         }
         return;
     }
+    if (!strcmp(method, "GET") && (!strcmp(path, "/api/usage") || !strcmp(path, "/api/usage/ping"))) { usage_get(w, path + 10, query); return; }
     if (!strncmp(path, "/api/history/", 13) && !strcmp(method, "GET")) { history_get(w, a, path + 13); return; }
     if (!strcmp(method, "POST") && !strcmp(path, "/api/action")) {
         const char *err = web_action(a, body, w);
@@ -902,12 +915,30 @@ static void web_accept(void)
     }
 }
 
+/* The most a request may be: a brain for the bots, sent by the signed-in operator, is larger than anything else. */
+static size_t web_req_max(const WebConn *w)
+{
+    static const char big[] = "POST /api/bots/brain";
+    char head[4096], cookie[512];
+    const char *c;
+    size_t n = w->in.n < sizeof head - 1 ? w->in.n : sizeof head - 1;
+    Session *s;
+    Account *a;
+    if (n < sizeof big || memcmp(w->in.p, big, sizeof big - 1)) return WEB_REQ_MAX;
+    memcpy(head, w->in.p, n);
+    head[n] = 0;
+    header_get(head, "Cookie", cookie, sizeof cookie);
+    if ((c = strstr(cookie, "mvc2s=")) == NULL) return WEB_REQ_MAX;
+    { char tok[65]; snprintf(tok, sizeof tok, "%.64s", c + 6); s = session_find(tok); }
+    return s && (a = acct_find(s->acct)) != NULL && is_op(a) ? BRAIN_BYTES + 8192 : WEB_REQ_MAX;
+}
+
 static void web_readable(WebConn *w)
 {
     char tmp[8192];
     for (;;) {
         int r = (int)recv(w->s, tmp, sizeof tmp, 0);
-        if (r > 0) { buf_add(&w->in, tmp, (size_t)r); if (w->in.n > WEB_REQ_MAX) { web_close(w); return; } continue; }
+        if (r > 0) { buf_add(&w->in, tmp, (size_t)r); if (w->in.n > WEB_REQ_MAX && w->in.n > web_req_max(w)) { web_close(w); return; } continue; }
         if (r == 0 || !ERR_AGAIN(sock_err())) { web_close(w); return; }
         break;
     }
@@ -926,7 +957,7 @@ static void web_readable(WebConn *w)
         head[hl] = 0;
         header_get(head, "Content-Length", cl, sizeof cl);
         blen = (size_t)atol(cl);
-        if (blen > WEB_REQ_MAX) { free(head); web_close(w); return; }
+        if (blen > WEB_REQ_MAX && blen > web_req_max(w)) { free(head); web_close(w); return; }
         if (w->in.n < hl + blen) { free(head); return; }
         {
             char *body = (char *)malloc(blen + 1);

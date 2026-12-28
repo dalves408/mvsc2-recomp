@@ -52,6 +52,14 @@ table { width:100%; border-collapse:collapse; font-size:14px; }
 th,td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
 th { color:var(--dim); font-weight:600; font-size:12px; }
 .scroll { overflow-x:auto; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; margin-bottom:14px; }
+.tile { background:var(--panel); border-radius:var(--r); padding:11px 13px; } .tile b { display:block; font-size:22px; font-weight:600; } .tile span { color:var(--dim); font-size:12px; }
+.ugrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr)); gap:14px; margin-bottom:14px; } .ugrid .card { margin:0; min-width:0; }
+.tall { max-height:380px; overflow:auto; color-scheme:dark; } td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; } th.sort { cursor:pointer; user-select:none; } tr[data-ping] { cursor:pointer; } tr[data-ping]:hover td, th.sort:hover { color:var(--text); background:var(--panel2); }
+.chart svg { display:block; width:100%; height:170px; } .chart text { fill:var(--dim); font-size:11px; } .chart .grid { stroke:var(--line); } .chart .cross { stroke:var(--dim); }
+.key { display:flex; gap:14px; flex-wrap:wrap; color:var(--dim); font-size:12px; margin-bottom:6px; } .key i { display:inline-block; width:12px; height:3px; border-radius:2px; vertical-align:middle; margin-right:5px; }
+#tip { position:fixed; pointer-events:none; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; font-size:12px; white-space:pre; z-index:40; }
+.rng button.on { background:var(--acc); border-color:var(--acc); color:#fff; } .good { color:var(--good); } .mid { color:var(--warn); } .badc { color:var(--bad); }
 .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:0 16px; }
 .log { font:12px/1.5 ui-monospace,Consolas,monospace; color:var(--dim); white-space:pre-wrap; max-height:65vh; overflow:auto; }
 #sheet { position:fixed; inset:0; background:rgba(0,0,0,.5); display:flex; align-items:flex-end; justify-content:center; z-index:20; }
@@ -80,13 +88,14 @@ th { color:var(--dim); font-weight:600; font-size:12px; }
 </div>
 
 <div id="app" class="hidden">
-  <header><h1 id="roomName">Room</h1><span id="liveChip" class="chip">connecting</span><span id="countChip" class="chip"></span>
+  <header><h1 id="roomName">Room</h1><span id="liveChip" class="chip">connecting</span><span id="updChip" class="chip hidden" style="color:var(--warn);cursor:pointer"></span><span id="countChip" class="chip"></span>
     <button class="small" id="meBtn"></button></header>
   <nav id="tabs"></nav>
   <main id="main"></main>
 </div>
 <div id="sheet" class="hidden"><div class="box" id="sheetBox"></div></div>
 <div id="toast" class="hidden"></div>
+<div id="tip" class="hidden"></div>
 
 <script>
 'use strict';
@@ -139,7 +148,7 @@ async function start() {
     S = JSON.parse(ev.data); $('liveChip').textContent = 'live'; $('liveChip').classList.add('live');
     // Redraw when something real changed; the counters (time here, match time, load) only every 5 s, so buttons
     // are not replaced under a finger.
-    const key = JSON.stringify(S, (k, v) => (k === 'secs' || k === 'load' || k === 'last' || k === 'frames') ? undefined : v);
+    const key = JSON.stringify(S, (k, v) => (k === 'secs' || k === 'load' || k === 'last' || k === 'when' || k === 'frames' || k === 'waited' || k.startsWith('ping_')) ? undefined : v);
     if (key !== lastKey || Date.now() - lastDraw > 5000) { lastKey = key; render(); }
   };
   es.addEventListener('signedout', () => { toast('Signed out'); showLogin(); });
@@ -147,10 +156,10 @@ async function start() {
 }
 
 function tabs() {
-  const t = [['room','Room'],['line','Line'],['chat','Chat'],['stats','Stats'],['bans','Bans']];
+  const t = [['room','Room'],['line','Line'],['chat','Chat'],['stats','Stats'],['usage','Usage'],['bans','Bans']];
   if (isOp() || canStats()) t.push(['history','History']);
   t.push(['log','Log']);
-  if (isOp()) t.push(['team','Team'], ['settings','Settings']);
+  if (isOp()) t.push(['bots','Bots'], ['team','Team'], ['settings','Settings']);
   return t;
 }
 
@@ -166,6 +175,8 @@ function render() {
       $('pwGo').onclick = () => { act({ a:'acct_pw', name:S.me.name, password:$('npw').value }, 'Password changed'); closeSheet(); };
       $('outGo').onclick = async () => { closeSheet(); try { await post('/api/logout', {}); } catch (e) {} showLogin(); };
     });
+  $('updChip').classList.toggle('hidden', !(S.update && S.update.newer)); if (S.update) $('updChip').textContent = 'update ' + S.update.latest;
+  $('updChip').onclick = () => { tab = 'settings'; formDirty = false; render(); };
   const tl = tabs();
   if (!tl.find(x => x[0] === tab)) tab = 'room';
   $('tabs').innerHTML = tl.map(([k, n]) => `<button class="${k === tab ? 'on' : ''}" data-t="${k}">${n}</button>`).join('');
@@ -176,7 +187,7 @@ function render() {
   if (keepScroll) { const c = m.querySelector('.chat'); chatStick = c.scrollTop + c.clientHeight >= c.scrollHeight - 30; }
   const active = document.activeElement && document.activeElement.id;
   const typed = active && $(active) && $(active).value;
-  ({ room:roomTab, line:lineTab, chat:chatTab, stats:statsTab, bans:bansTab, history:historyTab, log:logTab, team:teamTab, settings:settingsTab })[tab](m);
+  ({ room:roomTab, line:lineTab, chat:chatTab, stats:statsTab, usage:usageTab, bans:bansTab, history:historyTab, log:logTab, team:teamTab, bots:botsTab, settings:settingsTab })[tab](m);
   if (active && $(active) && typed !== undefined && $(active).tagName === 'INPUT') { $(active).value = typed; $(active).focus(); }
   if (tab === 'chat') { const c = m.querySelector('.chat'); if (c && chatStick) c.scrollTop = c.scrollHeight; }
 }
@@ -184,9 +195,9 @@ function render() {
 function personRow(p, extra) {
   const tags = (p.playing ? '<span class="tag p">playing</span>' : '') + (p.waiting ? '<span class="tag w">winner</span>' : '') +
     (p.line ? `<span class="tag">line #${p.line}</span>` : '') + (p.muted ? '<span class="tag m">muted</span>' : '') + (p.away ? '<span class="tag">restarting</span>' : '') +
-    (p.slow_pc ? '<span class="tag m">slow PC</span>' : '') + (p.weak ? '<span class="tag m">weak connection</span>' : '');
+    (p.bot ? '<span class="tag">bot</span>' : '') + (p.slow_pc ? '<span class="tag m">slow PC</span>' : '') + (p.weak ? '<span class="tag m">weak connection</span>' : '');
   return `<div class="row"><div class="grow"><span class="name">${esc(p.name)}</span>${tags}
-    <div class="sub">#${p.num} · ${p.ping} ms · streak ${p.streak} · here ${dur(p.secs)}<span class="hide-m"> · ${esc(p.ip)}</span></div></div>
+    <div class="sub">#${p.num} · <span title="average ${p.ping_avg} ms, highest ${p.ping_max} ms, ${(p.ping_lost / 10).toFixed(1)}% lost">${p.ping} ms</span> · streak ${p.streak} · here ${dur(p.secs)}<span class="hide-m"> · ${esc(p.ip)}</span></div></div>
     ${extra || `<button class="small" data-p="${p.num}">Actions</button>`}</div>`;
 }
 function bindPeople(m) { m.querySelectorAll('[data-p]').forEach(b => b.onclick = () => personSheet(+b.dataset.p)); }
@@ -310,6 +321,169 @@ function playerDetail(d, id, scroll) {
   if (scroll) $('pdetail').scrollIntoView({ behavior:'smooth' });
 }
 
+// ---- how the server is used (/api/usage: lobby_usage.c keeps it): the server's own numbers by step, and every visit and match, added up here
+const RANGES = [[1,'1 hour'],[24,'24 hours'],[168,'7 days'],[720,'30 days'],[2160,'90 days'],[0,'All']];
+const COL = ['#338ced','#e76624','#00a888'];
+let uHours = 24, U = null, uAt = 0, uSort = ['last', -1], uPing = null, uBusy = false;
+const pcls = ms => ms < 0 ? '' : ms <= 80 ? 'good' : ms <= 150 ? 'mid' : 'badc';
+const msText = ms => ms >= 0 ? ms + ' ms' : '–';
+const mb = kb => kb >= 1048576 ? (kb / 1048576).toFixed(2) + ' GB' : kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : Math.round(kb) + ' KB';
+const nf = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1).replace(/\.0$/, '') : v.toFixed(2).replace(/\.?0+$/, '');
+const tShort = (t, step) => { const d = new Date(t * 1000); return step >= 3600 ? d.toLocaleDateString(undefined, { month:'short', day:'numeric' }) : d.toLocaleTimeString(undefined, { hour:'numeric', minute:'2-digit' }); };
+const tLong = t => new Date(t * 1000).toLocaleString(undefined, { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' });
+function tip(ev, text) { const e = $('tip'); if (!text) { e.classList.add('hidden'); return; } e.textContent = text; e.classList.remove('hidden');
+  e.style.left = Math.min(ev.clientX + 14, innerWidth - e.offsetWidth - 6) + 'px'; e.style.top = Math.max(4, ev.clientY - e.offsetHeight - 10) + 'px'; }
+function nice(v) { if (!(v > 0)) return 1; const e = Math.pow(10, Math.floor(Math.log10(v))); for (const k of [1, 2, 2.5, 5, 10]) if (v <= k * e) return k * e; return 10 * e; }
+
+/* A chart: x: {from, step, n}; series: [{name, v: [a value or null per step]}]; bars for one series that counts things. */
+function chart(el, x, series, unit, bars) {
+  if (!el) return;
+  const W = Math.max(280, el.clientWidth || 420), H = 170, L = 38, R = 8, T = 8, B = 20, w = W - L - R, h = H - T - B;
+  let hi = nice(Math.max(0, ...series.flatMap(s => s.v.filter(v => v !== null)))); if (bars && hi < 2) hi = 2;
+  const X = i => L + (x.n < 2 ? w / 2 : w * i / (x.n - 1)), Y = v => T + h - h * v / hi;
+  let g = '';
+  for (const f of [0, .5, 1]) g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(hi * f)}" y2="${Y(hi * f)}"/><text x="${L - 5}" y="${Y(hi * f) + 4}" text-anchor="end">${nf(hi * f)}</text>`;
+  const every = Math.max(1, Math.ceil(x.n / Math.max(2, Math.floor(w / 95))));
+  const bw = w / x.n;
+  for (let i = 0; i < x.n; i += every) { const cx = bars ? L + bw * (i + .5) : X(i); if (cx < W - R - 22) g += `<text x="${cx}" y="${H - 5}" text-anchor="${i || bars ? 'middle' : 'start'}">${esc(x.label ? x.label(i, true) : tShort(x.from + i * x.step, x.step))}</text>`; }
+  if (bars) series[0].v.forEach((v, i) => { if (!v) return; const bx = L + bw * i + 1, b2 = Math.max(1, Math.min(24, bw - 2)), x0 = bx + (bw - 2 - b2) / 2, y = Y(v), q = Math.min(4, b2 / 2, T + h - y);
+    g += `<path fill="${COL[0]}" d="M${x0},${T + h}V${y + q}Q${x0},${y} ${x0 + q},${y}H${x0 + b2 - q}Q${x0 + b2},${y} ${x0 + b2},${y + q}V${T + h}Z"/>`; });
+  else series.forEach((s, k) => {
+    let d = '', on = false;
+    s.v.forEach((v, i) => { if (v === null) { on = false; return; }
+      const lone = !on && (i + 1 >= s.v.length || s.v[i + 1] === null);
+      if (lone) g += `<circle cx="${X(i)}" cy="${Y(v)}" r="2.5" fill="${COL[k]}"/>`; else d += (on ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v).toFixed(1); on = true; });
+    g += `<path fill="none" stroke="${COL[k]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="${d}"/>`; });
+  el.innerHTML = (series.length > 1 ? `<div class="key">${series.map((s, k) => `<span><i style="background:${COL[k]}"></i>${esc(s.name)}</span>`).join('')}</div>` : '') +
+    `<svg viewBox="0 0 ${W} ${H}" role="img">${g}<line class="cross" x1="0" x2="0" y1="${T}" y2="${T + h}" visibility="hidden"/></svg>`;
+  const svg = el.querySelector('svg'), cross = el.querySelector('.cross');
+  svg.onpointermove = ev => { const b = svg.getBoundingClientRect(), px = (ev.clientX - b.left) * W / b.width;
+    const i = Math.max(0, Math.min(x.n - 1, bars ? Math.floor((px - L) / bw) : Math.round((px - L) / w * (x.n - 1))));
+    const cx = bars ? L + bw * (i + .5) : X(i); cross.setAttribute('x1', cx); cross.setAttribute('x2', cx); cross.setAttribute('visibility', 'visible');
+    tip(ev, (x.label ? x.label(i) : tLong(x.from + i * x.step)) + '\n' + series.map(s => (series.length > 1 ? s.name + ': ' : '') + (s.v[i] === null ? 'nothing measured' : nf(s.v[i]) + ' ' + unit)).join('\n')); };
+  svg.onpointerleave = () => { tip(); cross.setAttribute('visibility', 'hidden'); };
+}
+
+function usageAdd(d) {              // the events added up: each person, each match, each visit
+  const P = {}, M = [], V = [], open = {};
+  const who = i => P[i] || (P[i] = { i, id:d.who[i][0], name:d.who[i][1], ping:d.who[i][2], pmax:d.who[i][3], lost:d.who[i][4], visits:0, secs:0, matches:0, wins:0, wait:0, waits:0, gave:0, first:Infinity, last:0 });
+  const seen = (p, t) => { p.first = Math.min(p.first, t); p.last = Math.max(p.last, t); };
+  let end = 0;
+  for (const e of d.events) {
+    const [c, t, a, b] = e;
+    if (c === 'S') { for (const i in open) { const p = who(i); p.secs += Math.max(0, end - open[i]); seen(p, end); delete open[i]; } continue; }
+    if (c === 'J') { const p = who(a); p.visits++; seen(p, t); open[a] = t; V.push({ t, name:p.name, what:'joined' }); end = t; }
+    if (c === 'L') { const p = who(a); if (open[a] === undefined) p.visits++; delete open[a]; p.secs += e[4]; seen(p, t); seen(p, t - e[4]);
+      if (e[9] > 0 && !e[5]) p.gave++;
+      V.push({ t, name:p.name, what:'left', secs:e[4], matches:e[5], gave:e[9] > 0 && !e[5] ? e[9] : 0, ping:e[7] }); end = t; }
+    if (c === 'M') { const m = { t, p:[who(a), who(b)], secs:e[4], win:e[5], ping:e[6], relay:e[7], watch:e[8], wait:[e[9], e[10]], sp:[e[11], e[12]], result:e[13] };
+      M.push(m); end = t + e[4];
+      m.p.forEach((p, k) => { seen(p, end); if (/^void/.test(m.result)) return; p.matches++; if (m.win === k + 1) p.wins++; p.wait += m.wait[k]; p.waits++; }); }
+  }
+  for (const i in d.who) who(i);
+  for (const x of S.people) { const p = Object.values(P).find(p => p.id === x.install); if (!p) continue; p.on = x; p.last = d.now; if (open[p.i] !== undefined || !p.visits) { p.secs += x.secs; if (!p.visits) p.visits = 1; } if (p.first === Infinity) p.first = d.now - x.secs; }
+  return { P:Object.values(P).filter(p => p.last), M, V };
+}
+async function loadUsage() {
+  if (uBusy) return; uBusy = true; uAt = Date.now();
+  const h = uHours;
+  try {
+    const r = await fetch('/api/usage?h=' + h, { credentials:'same-origin' });
+    if (r.status === 401) { showLogin(); return; }
+    if (!r.ok) throw new Error('error ' + r.status);
+    const d = await r.json(); if (h === uHours) { U = d; if (tab === 'usage' && $('ug')) { drawUsage(); if (uPing) loadPing(false); } }
+  } catch (e) { toast(e.message); } finally { uBusy = false; if (h !== uHours) loadUsage(); }
+}
+function usageTab(m) {
+  if (!$('ug')) {
+    m.innerHTML = `<div id="ug"><div class="btns rng" style="margin-bottom:14px">${RANGES.map(r => `<button class="small" data-h="${r[0]}">${r[1]}</button>`).join('')}</div>
+      <div class="tiles" id="uTiles"></div>
+      <div id="uPingCard"></div>
+      <div class="ugrid">
+        <div class="card"><h2>People on the server</h2><div class="chart" id="cPeople"></div></div>
+        <div class="card"><h2 id="hMatches">Matches</h2><div class="chart" id="cMatches"></div></div></div>
+      <div class="card"><h2>Players</h2><div class="sub" style="margin-bottom:6px">Tap a player for a graph of their ping.</div><div class="scroll tall"><table id="uPlayers"></table></div></div>
+      <div class="ugrid">
+        <div class="card"><h2>Processor (% of one core)</h2><div class="chart" id="cCpu"></div></div>
+        <div class="card"><h2>Memory (MB)</h2><div class="chart" id="cMem"></div></div>
+        <div class="card"><h2>Game traffic (KB/s)</h2><div class="chart" id="cNet"></div></div>
+        <div class="card"><h2>Different players</h2><div class="chart" id="cDiff"></div></div></div>
+      <div class="card"><h2>Matches</h2><div class="scroll tall"><table id="uMatches"></table></div></div>
+      <div class="card"><h2>Joins and leaves</h2><div class="scroll tall"><table id="uVisits"></table></div></div>
+      <div class="sub" id="uNote"></div></div>`;
+    m.querySelectorAll('[data-h]').forEach(b => b.onclick = () => { uHours = +b.dataset.h; loadUsage(); rng(); });
+    rng(); if (U) drawUsage();
+    loadUsage();
+  } else if (Date.now() - uAt > 30000) loadUsage();
+}
+function rng() { document.querySelectorAll('[data-h]').forEach(b => b.classList.toggle('on', +b.dataset.h === uHours)); }
+addEventListener('resize', () => { if (tab === 'usage' && $('ug') && U) { clearTimeout(rng.t); rng.t = setTimeout(() => { drawUsage(); if (uPing) loadPing(false); }, 200); } });
+
+function drawUsage() {
+  const d = U, A = usageAdd(d), n = Math.floor((d.now - d.from) / d.step) + 1, x = { from:d.from, step:d.step, n };
+  const col = k => { const v = new Array(n).fill(null); for (const r of d.load) { const i = (r[0] - d.from) / d.step; if (i >= 0 && i < n) v[i] = r[k]; } return v; };
+  const real = A.M.filter(m => !/^void/.test(m.result)), sum = (a, f) => a.reduce((t, v) => t + f(v), 0);
+  const waits = real.flatMap(m => m.wait), pinged = A.P.filter(p => p.ping >= 0), relayed = real.filter(m => m.relay > 0).length;
+  const peak = d.load.reduce((b, r) => r[2] > b[0] ? [r[2], r[0]] : b, [S.people.length, d.now]), mp = real.filter(m => m.ping >= 0);
+  const tiles = [[S.people.length + ' / ' + S.room.max_players, 'here now'], [peak[0], 'most at once (' + tLong(peak[1]) + ')'], [A.P.length, 'different players'], [sum(A.P, p => p.visits), 'visits'],
+    [real.length, 'matches'], [dur(sum(real, m => m.secs)), 'time in matches'], [dur(sum(A.P, p => p.secs)), 'player time on the server'],
+    [waits.length ? dur(Math.round(sum(waits, v => v) / waits.length)) : '–', 'average wait in the line'], [sum(A.P, p => p.gave), 'left before their first match'],
+    [pinged.length ? Math.round(sum(pinged, p => p.ping) / pinged.length) + ' ms' : '–', 'average ping to the server'], [mp.length ? Math.round(sum(mp, m => m.ping) / mp.length) + ' ms' : '–', 'average ping between players'],
+    [real.length ? Math.round(100 * relayed / real.length) + '%' : '–', 'matches relayed by the server'], [mb(d.out_kb), 'sent'], [mb(d.in_kb), 'received'],
+    [d.cpu.toFixed(1) + '%', 'processor now (of one core)'], [(d.rss_kb / 1024).toFixed(1) + ' MB', 'memory now'], [dur(d.now - d.started), 'since the server started']];
+  $('uTiles').innerHTML = tiles.map(t => `<div class="tile"><b>${esc(t[0])}</b><span>${esc(t[1])}</span></div>`).join('');
+  chart($('cPeople'), x, [{ name:'on the server', v:col(1) }, { name:'most', v:col(2) }, { name:'watching a match', v:col(3) }], 'people');
+  chart($('cCpu'), x, [{ name:'average', v:col(4) }, { name:'highest', v:col(5) }], '%');
+  chart($('cMem'), x, [{ name:'memory', v:col(6) }], 'MB');
+  chart($('cNet'), x, [{ name:'sent', v:col(8) }, { name:'received', v:col(7) }, { name:'relayed between players', v:col(9) }], 'KB/s');
+  // counts by local day, or by hour (5 minutes) for a short range
+  const unit = d.now - d.from > 3 * 86400 ? 'day' : d.now - d.from > 7200 ? 'hour' : '5 minutes';
+  const key = t => { const q = new Date(t * 1000); if (unit === 'day') q.setHours(0, 0, 0, 0); else if (unit === 'hour') q.setMinutes(0, 0, 0); else q.setMinutes(Math.floor(q.getMinutes() / 5) * 5, 0, 0); return q.getTime() / 1000; };
+  let ks = []; for (let t = key(d.from); t <= d.now; ) { ks.push(t); const q = new Date(t * 1000); if (unit === 'day') q.setDate(q.getDate() + 1); else q.setTime(q.getTime() + (unit === 'hour' ? 3600e3 : 300e3)); t = q.getTime() / 1000; }
+  ks = ks.slice(-366);
+  const at = new Map(ks.map((t, i) => [t, i])), cm = ks.map(() => 0), cp = ks.map(() => new Set()), here = (i, a, b) => { ks.forEach((t, k) => { if (t <= b && (ks[k + 1] || Infinity) > a) cp[k].add(i); }); };
+  for (const m of real) { const i = at.get(key(m.t)); if (i !== undefined) cm[i]++; }
+  for (const e of d.events) { if (e[0] === 'L') here(e[2], e[1] - e[4], e[1]); if (e[0] === 'J') here(e[2], e[1], e[1]); if (e[0] === 'M') { here(e[2], e[1], e[1]); here(e[3], e[1], e[1]); } }
+  for (const p of A.P) if (p.on) here(p.i, d.now - p.on.secs, d.now);
+  const bx = { from:ks[0], step:0, n:ks.length, label:(i, s) => unit === 'day' ? new Date(ks[i] * 1000).toLocaleDateString(undefined, s ? { month:'short', day:'numeric' } : { weekday:'long', month:'short', day:'numeric' }) : s ? tShort(ks[i], 60) : tLong(ks[i]) };
+  $('hMatches').textContent = 'Matches per ' + unit;
+  $('cDiff').previousElementSibling.textContent = 'Different players per ' + unit;
+  chart($('cMatches'), bx, [{ name:'matches', v:cm }], 'matches', true);
+  chart($('cDiff'), bx, [{ name:'players', v:cp.map(s => s.size) }], 'players', true);
+
+  const heads = [['name','Player'],['visits','Visits'],['secs','Time here'],['matches','Matches'],['wins','Wins'],['wait','Avg wait'],['gave','Left waiting'],['now','Ping now'],['ping','Avg ping'],['pmax','Highest'],['lost','Lost'],['first','First seen'],['last','Last seen']];
+  const val = (p, k) => k === 'name' ? p.name.toLowerCase() : k === 'wait' ? (p.waits ? p.wait / p.waits : -1) : k === 'now' ? (p.on ? p.on.ping : -1) : p[k];
+  const rows = A.P.slice().sort((a, b) => { const u = val(a, uSort[0]), v = val(b, uSort[0]); return (u < v ? -1 : u > v ? 1 : 0) * uSort[1]; });
+  $('uPlayers').innerHTML = `<tr>${heads.map(h => `<th class="sort${h[0] === 'name' ? '' : ' num'}" data-k2="${h[0]}">${h[1]}${uSort[0] === h[0] ? (uSort[1] < 0 ? ' ↓' : ' ↑') : ''}</th>`).join('')}</tr>` +
+    (rows.map(p => `<tr data-ping="${esc(p.id)}"><td>${esc(p.name)}${p.on ? '<span class="tag p">here</span>' : ''}</td><td class="num">${p.visits}</td><td class="num">${dur(p.secs)}</td><td class="num">${p.matches}</td><td class="num">${p.wins}</td>
+      <td class="num">${p.waits ? dur(Math.round(p.wait / p.waits)) : '–'}</td><td class="num">${p.gave || ''}</td><td class="num ${p.on ? pcls(p.on.ping) : ''}">${p.on ? msText(p.on.ping) : ''}</td><td class="num ${pcls(p.ping)}">${msText(p.ping)}</td>
+      <td class="num ${pcls(p.pmax)}">${msText(p.pmax)}</td><td class="num">${p.ping >= 0 ? (p.lost / 10).toFixed(1) + '%' : '–'}</td><td class="num">${tLong(p.first)}</td><td class="num">${p.on ? 'now' : tLong(p.last)}</td></tr>`).join('') || '<tr><td colspan="13" class="sub">Nobody in this time.</td></tr>');
+  $('uPlayers').querySelectorAll('[data-k2]').forEach(h => h.onclick = () => { const k = h.dataset.k2; uSort = [k, uSort[0] === k ? -uSort[1] : k === 'name' ? 1 : -1]; drawUsage(); });
+  $('uPlayers').querySelectorAll('[data-ping]').forEach(q => q.onclick = () => { uPing = q.dataset.ping; loadPing(true); });
+  const W = { ok:'', forfeit:' (the other left)' };
+  $('uMatches').innerHTML = '<tr><th>Started</th><th>Player 1</th><th>Player 2</th><th>Winner</th><th class="num">Length</th><th class="num">Ping between</th><th class="num">Pings to the server</th><th class="num">Relayed</th><th class="num">Watching</th></tr>' +
+    (A.M.slice(-300).reverse().map(m => `<tr><td>${tLong(m.t)}</td><td>${esc(m.p[0].name)}</td><td>${esc(m.p[1].name)}</td><td>${m.win ? esc(m.p[m.win - 1].name) + esc(W[m.result] ?? ' (' + m.result + ')') : `<span class="sub">did not count (${esc(m.result.replace(/^void-/, '').replace(/-/g, ' '))})</span>`}</td>
+      <td class="num">${dur(m.secs)}</td><td class="num ${pcls(m.ping)}">${msText(m.ping)}</td><td class="num">${m.sp.map(msText).join(' / ')}</td><td class="num">${m.relay ? mb(m.relay) : 'no'}</td><td class="num">${m.watch}</td></tr>`).join('') || '<tr><td colspan="9" class="sub">No matches in this time.</td></tr>');
+  $('uVisits').innerHTML = '<tr><th>When</th><th>Player</th><th></th><th class="num">Stayed</th><th class="num">Matches</th><th class="num">Avg ping</th><th></th></tr>' +
+    (A.V.slice(-300).reverse().map(v => `<tr><td>${tLong(v.t)}</td><td>${esc(v.name)}</td><td>${v.what}</td>${v.what === 'left' ? `<td class="num">${dur(v.secs)}</td><td class="num">${v.matches}</td><td class="num ${pcls(v.ping)}">${msText(v.ping)}</td><td class="sub">${v.gave ? 'after waiting ' + dur(v.gave) + ' for a first match' : ''}</td>` : '<td></td><td></td><td></td><td></td>'}</tr>`).join('') || '<tr><td colspan="7" class="sub">Nobody in this time.</td></tr>');
+  $('uNote').textContent = 'The server asks every game for its ping every 2 seconds; an answer that takes longer than that counts as lost. Kept in usage.txt in the server\'s data folder.' + (d.cut ? ' This time range has more visits or matches than the page shows: the totals leave out the oldest.' : '');
+}
+async function loadPing(scroll) {
+  const id = uPing;
+  try {
+    const r = await fetch('/api/usage/ping?h=' + uHours + '&id=' + encodeURIComponent(id), { credentials:'same-origin' });
+    if (!r.ok) throw new Error('error ' + r.status);
+    const d = await r.json(), el = $('uPingCard'); if (!el || id !== uPing) return;
+    const n = Math.floor((d.now - d.from) / d.step) + 1, avg = new Array(n).fill(null), top = avg.slice(), lost = avg.slice();
+    for (const q of d.ping) { const i = (q[0] - d.from) / d.step; if (i < 0 || i >= n) continue; if (q[1] >= 0) { avg[i] = q[1]; top[i] = q[2]; } lost[i] = 100 * q[4] / q[3]; }
+    el.innerHTML = `<div class="card"><div class="row" style="padding:0 0 8px"><h2 class="grow" style="margin:0">${esc(d.name)}: ping</h2><button class="small" id="upX">Close</button></div>
+      ${d.ping.length ? '<div class="sub">Ping to the server (ms)</div><div class="chart" id="cPing"></div><div class="sub" style="margin-top:8px">Pings lost (%)</div><div class="chart" id="cLost"></div>' : '<div class="sub">No ping measured in this time.</div>'}</div>`;
+    $('upX').onclick = () => { uPing = null; el.innerHTML = ''; };
+    if (d.ping.length) { const x = { from:d.from, step:d.step, n }; chart($('cPing'), x, [{ name:'average', v:avg }, { name:'highest', v:top }], 'ms'); chart($('cLost'), x, [{ name:'lost', v:lost }], '%'); }
+    if (scroll) el.scrollIntoView({ behavior:'smooth', block:'center' });
+  } catch (e) { if (scroll) toast(e.message); }
+}
+
 function historyTab(m) {
   const sel = histView || S.room.history;
   m.innerHTML = `<div class="card"><h2>History files</h2>${S.histories.map(h => `<div class="row"><div class="grow"><span class="name">${esc(h.name)}</span>
@@ -380,17 +554,110 @@ function teamTab(m) {
   $('addMod').onsubmit = e => { e.preventDefault(); act({ a:'acct_add', name:$('mn').value, password:$('mp').value, stats:$('ms').checked ? 1 : 0 }, 'Moderator added').then(() => { formDirty = false; render(); }); };
 }
 
+// ---- the room's bots ----
+const lvls = v => Array.from({ length:10 }, (_, i) => `<option ${i + 1 === v ? 'selected' : ''}>${i + 1}</option>`).join('');
+async function sendBrain(text, mode) {
+  const r = await fetch('/api/bots/brain?mode=' + mode, { method:'POST', headers:{ 'X-MVC2':'1', 'Content-Type':'text/plain' }, body:text, credentials:'same-origin' });
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || 'error ' + r.status);
+}
+function botsTab(m) {
+  const B = S.bots, own = B.list.filter(b => !b.away), away = B.list.filter(b => b.away), br = B.brain;
+  const row = (b, off) => `<tr><td><b>${esc(b.name)}</b></td><td><select data-lv="${b.id}" style="width:72px;min-height:32px;padding:3px 6px">${lvls(b.level)}</select></td>
+    <td>${off ? 'off' : esc(b.state)}</td><td class="num">${b.w} - ${b.l}</td><td class="num">${b.bw} - ${b.bl}</td>
+    <td><button class="small" data-rn="${b.id}">Rename</button> ${b.away ? `<button class="small" data-key="${b.id}">Set up</button> ` : ''}<button class="small danger" data-rm="${b.id}">Remove</button></td></tr>`;
+  const table = (l, on) => l.length ? `<div class="scroll"><table><tr><th>Name</th><th>Level</th><th>Now</th><th class="num">Against people</th><th class="num">Against bots</th><th></th></tr>${l.map((b, i) => row(b, i >= on)).join('')}</table></div>` : '';
+  m.innerHTML = `<div class="card"><h2>Bots in the server</h2>
+    ${B.why ? `<div class="sub mid" style="margin-bottom:8px">${esc(B.why)}</div>` : ''}
+    <div class="grid2">
+      <div><label>How many</label><select id="bCount">${Array.from({ length:Math.min(B.max, S.room.max_players - 1) + 1 }, (_, i) => `<option value="${i}" ${i === B.count ? 'selected' : ''}>${i || 'None'}</option>`).join('')}</select></div>
+      <div><label>When</label><select id="bWhen">${[['people','While someone is here'],['alone','Only while fewer than two people are here'],['always','Always: they practise when the room is empty']].map(o => `<option value="${o[0]}" ${o[0] === B.when ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
+      <div><label>Level of new bots (1-10)</label><select id="bLevel">${lvls(B.level)}</select></div>
+      <div><label>Their matches count in the rankings</label><select id="bRank"><option value="0">No</option><option value="1" ${B.ranked ? 'selected' : ''}>Yes</option></select></div>
+    </div>
+    <div class="sub" style="margin:10px 0">People always go first: bots stand behind them in the line, stop their own match when someone gets ready, and leave when the room is full.</div>
+    ${table(own, B.count)}</div>
+  <div class="card"><h2>Bots on other PCs</h2>
+    <div class="sub" style="margin-bottom:8px">A game on another PC can play here as one of the room's bots. It shares the same learning.</div>
+    ${table(away, away.length)}<div class="btns" style="margin-top:10px"><button id="bAdd">Add one</button></div></div>
+  <div class="card"><h2>What they learned</h2>
+    <div class="sub">${br.records ? `${br.tries.toLocaleString()} moves tried so far, ${br.records.toLocaleString()} records${br.time ? ', last change ' + ago(br.time) : ''}.` : 'Nothing yet.'}
+      All the bots share it, learn from every fight, and use what is new from their next match. No new game version is needed.</div>
+    <div class="btns" style="margin-top:12px"><a href="/api/bots/brain" download="bots_brain.txt"><button type="button">Download</button></a>
+      <button id="brPut">Replace with a file</button><button id="brAdd">Add a file to it</button><button id="brOld">Go back to a copy</button><button class="danger" id="brNew">Forget everything</button></div>
+    <input type="file" id="brFile" class="hidden" accept=".txt,text/plain"></div>`;
+  const set = (id, key, done) => $(id).onchange = () => act({ a:'set', key, value:$(id).value }, done);
+  set('bCount', 'bots', 'Saved'); set('bWhen', 'bots_when', 'Saved'); set('bLevel', 'bot_level', 'Saved'); set('bRank', 'bots_ranked', 'Saved');
+  m.querySelectorAll('[data-lv]').forEach(e => e.onchange = () => act({ a:'bot_set', id:e.dataset.lv, level:e.value }, 'From its next match'));
+  const name = id => B.list.find(b => b.id === id).name;
+  m.querySelectorAll('[data-rn]').forEach(e => e.onclick = () => { const n = prompt('Its name', name(e.dataset.rn)); if (n) act({ a:'bot_set', id:e.dataset.rn, name:n }, 'Renamed'); });
+  m.querySelectorAll('[data-rm]').forEach(e => e.onclick = () => { if (confirm(`Remove ${name(e.dataset.rm)}? What the bots learned stays.`)) act({ a:'bot_del', id:e.dataset.rm }, 'Removed'); });
+  m.querySelectorAll('[data-key]').forEach(e => e.onclick = async () => {
+    const r = await fetch('/api/bots/key?id=' + e.dataset.key, { credentials:'same-origin' }); if (!r.ok) return;
+    const k = await r.json();
+    sheet(`<h3>${esc(k.name)}</h3><div class="sub">On the other PC, start the game with these set, and with this room's address. Keep the key to yourself: whoever has it can play as this bot.</div>
+      <textarea rows="4" readonly style="margin-top:10px;font-family:monospace;font-size:12px">MVC2_LOBBY_ID=${esc(k.id)}\nMVC2_BOT_KEY=${esc(k.key)}\nRECOMP_HEADLESS=1</textarea>
+      <div class="sub" style="margin-top:6px">RECOMP_HEADLESS=1 (no window) is for Linux.</div><div class="btns" style="margin-top:12px"><button id="kOk">Close</button></div>`, () => $('kOk').onclick = closeSheet);
+  });
+  $('bAdd').onclick = () => { const n = prompt('A name for it'); if (n) act({ a:'bot_add', name:n, away:1 }, 'Added'); };
+  let mode = 'replace';
+  $('brPut').onclick = () => { mode = 'replace'; $('brFile').click(); };
+  $('brAdd').onclick = () => { mode = 'merge'; $('brFile').click(); };
+  $('brFile').onchange = async () => {
+    const f = $('brFile').files[0]; $('brFile').value = '';
+    if (!f || (mode === 'replace' && !confirm('Replace what the bots learned with this file? A copy is kept.'))) return;
+    try { await sendBrain(await f.text(), mode); toast('The bots have it from their next match'); } catch (e) { toast(e.message); }
+  };
+  $('brNew').onclick = async () => { if (confirm('Forget everything the bots learned? A copy is kept.')) try { await post('/api/bots/reset', {}); toast('Forgotten'); } catch (e) { toast(e.message); } };
+  $('brOld').onclick = async () => {
+    const r = await fetch('/api/bots/copies', { credentials:'same-origin' }), l = (await r.json()).copies;
+    const nm = n => n.replace(/bots_brain-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)\.txt/, '$1-$2-$3 $4:$5:$6');
+    if (!l.length) { toast('There are no copies yet'); return; }
+    sheet(`<h3>Go back to a copy</h3><label>Copy from</label><select id="cpSel">${l.map(n => `<option value="${n}">${nm(n)}</option>`).join('')}</select>
+      <div class="btns" style="margin-top:12px"><button class="primary" id="cpGo">Use it</button><button id="cpNo">Cancel</button></div>`, () => {
+        $('cpNo').onclick = closeSheet;
+        $('cpGo').onclick = async () => { try { await post('/api/bots/copy', { name:$('cpSel').value }); toast('The copy is in use'); } catch (e) { toast(e.message); } closeSheet(); };
+      });
+  };
+}
+
 // The stages by the game's numbers (0-16, the server's stages setting), named for what each one shows.
 const STAGES = ['Airship deck', 'Desert canyon at sunset', 'Factory', 'Carnival rooftops at night', 'Misty valley with water wheel',
   'Undersea cave', 'Clock tower', 'Snowfield under the aurora', 'Palace stairs', 'Ship engine room', 'Desert village',
   'Training grid', 'Carnival funhouse', 'Pink pillar garden', 'Lava cave', 'Clock tower in the snow', 'River raft'];
+
+// ---- a newer version of the server ----
+function updateCard() {
+  const u = S.update, busy = u.state === 'checking' || u.state === 'loading' || u.state === 'ready';
+  const line = u.state === 'checking' ? 'Looking on GitHub...' : u.state === 'loading' ? `Downloading version ${esc(u.latest)}${u.pct ? ' · ' + u.pct + '%' : ''}` : u.state === 'ready' ? 'Starting the new version...'
+    : u.newer ? `<b>Version ${esc(u.latest)} is out.</b>` : u.latest ? 'This is the newest version.' : 'Not looked for a newer version yet.';
+  const how = !u.newer ? '' : u.kind === 'docker' ? `<div class="sub" style="margin-top:6px">This server runs in a container, which can't replace itself. Pull the new image and make the container again:<br><code>docker pull ghcr.io/dalves408/mvc2-lobby:latest</code><br>On Unraid: Docker, Check for Updates, then Apply.</div>`
+    : u.kind === 'other' ? '<div class="sub" style="margin-top:6px">This server was built by hand, so it is updated by hand too.</div>' : '';
+  return `<div class="card"><h2>Updates</h2><div>This server is version ${esc(u.version)}. ${line}</div>
+    ${u.error ? `<div class="sub badc" style="margin-top:6px">${esc(u.error)}</div>` : ''}${how}
+    ${u.when ? `<div class="sub" style="margin-top:4px">Looked ${ago(u.when)}</div>` : ''}
+    ${u.state === 'loading' && u.pct ? `<div class="bar" style="margin-top:8px"><i style="width:${u.pct}%"></i></div>` : ''}
+    <div class="btns" style="margin-top:12px">${u.newer && (u.kind === 'appimage' || u.kind === 'windows') ? `<button class="primary" id="updGo" ${busy ? 'disabled' : ''}>Update to ${esc(u.latest)}</button>` : ''}
+      <button id="updLook" ${busy ? 'disabled' : ''}>Check now</button>
+      ${u.latest ? `<a href="https://github.com/dalves408/mvsc2-recomp/releases/latest" target="_blank" rel="noopener"><button type="button">What's new</button></a>` : ''}</div>
+    <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="updAuto" style="width:auto;min-height:0" ${u.auto ? 'checked' : ''}>Look for a newer version once a day</label></div>`;
+}
+function updateBind() {
+  $('updLook').onclick = () => act({ a:'upd_check' });
+  $('updAuto').onchange = () => act({ a:'set', key:'update_check', value:$('updAuto').checked ? 1 : 0 }, 'Saved');
+  if ($('updGo')) $('updGo').onclick = () => {
+    const n = S.people.filter(p => !p.bot).length;
+    if (confirm(`Update the server to ${S.update.latest}? It starts again, which takes a few seconds.` + (n ? `\n\n${n} ${n === 1 ? 'person is' : 'people are'} here: their games connect again by themselves` + (S.match ? ', but the match being played ends and does not count.' : '.') : '') +
+      '\n\nPlayers need the same version of the game as each other, so tell them to update too.')) act({ a:'upd_go' }, 'Updating');
+  };
+}
 
 function settingsTab(m) {
   const r = S.room;
   const stPicked = String(r.stages || '').split(',').filter(x => x !== '').map(Number);
   const stMode = !stPicked.length ? 'all' : stPicked.length === 1 ? 'one' : 'list';
   const f = (k, label, type, extra) => `<div><label>${label}</label><input data-k="${k}" type="${type || 'text'}" value="${esc(r[k])}" ${extra || ''}></div>`;
-  m.innerHTML = `<div class="card"><h2>Room</h2><div class="grid2">
+  m.innerHTML = updateCard() + `<div class="card"><h2>Room</h2><div class="grid2">
     ${f('name', 'Room name', 'text', 'maxlength="63"')}${f('max_players', 'Room size (2-16)', 'number', 'min="2" max="16"')}
     ${f('streak_cap', 'Win-streak cap (0 = off)', 'number', 'min="0" max="20"')}${f('select_secs', 'Character select time limit (s)', 'number', 'min="10" max="120"')}
     ${f('start_secs', 'Time for both games to reach the match (s)', 'number', 'min="30" max="600"')}${f('match_mins', 'Longest match (min)', 'number', 'min="5" max="120"')}
@@ -431,6 +698,7 @@ function settingsTab(m) {
     ${f('web_port', 'Web UI port (applies at the next start)', 'number', 'min="1" max="65535"')}${f('port', 'Lobby port (applies at the next start)', 'number', 'min="1" max="65535"')}</div>
     <div class="btns" style="margin-top:14px"><button class="primary" id="saveSet">Save</button></div>
     <div class="sub" style="margin-top:10px">Game build in use: ${esc(r.build || '(set by the first person to join)')}</div></div>`;
+  updateBind();
   const stSync = () => {                 // the chooser into the stages setting: "", "3" or "1,4,7"
     const mode = $('stMode').value;
     $('stOneBox').hidden = mode !== 'one'; $('stListBox').hidden = mode !== 'list';
