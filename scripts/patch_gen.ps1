@@ -247,6 +247,31 @@ Edit-Sub 'sub_001EC470' 'mvc2_net_ticks' {
   param($c)
   return (Sub1 $c '(loc_001EC470: ;\r?\n)' ('$1    { extern int mvc2_net_ticks(uint32_t *); uint32_t t_; if (mvc2_net_ticks(&t_)) { eax = t_; esp += 4; return; } } /* mvc2: the time by frames in netplay */' + "`n") 'net ticks')
 }
+# Arcade rules (src/mvc2_rules.c): the console's own code runs unless the switch is on. The markers carry the function's name,
+# because several functions share a file.
+Edit-Sub 'sub_00138BC0' 'arcade rules: Juggernaut' {
+  param($c)
+  return (Sub1 $c '(?<=edi = edx \+ 0x2B8;\r?\n)    MEM8\(edx \+ 0x219\) = 0;(?=\r?\n)' '    { extern int mvc2_arcade_rules(void); if (!mvc2_arcade_rules()) MEM8(edx + 0x219) = 0; } /* arcade rules: Juggernaut keeps his power-up */' 'juggernaut')
+}
+Edit-Sub 'sub_0009E5D0' 'arcade rules: super freeze' {
+  param($c)
+  $c = Sub1 $c '(loc_0009E5D0: ;\r?\n)' ('$1    { extern int mvc2_arcade_rules(void); if (mvc2_arcade_rules()) { PUSH32(esp, 0x0009E706u); RECOMP_ABI_CALL(0x0009E530u, sub_0009E530); MEM8(0x5F8EC6) = LO8(eax); } } /* arcade rules: super freeze counted first */' + "`n") 'freeze first'
+  return (Sub1 $c '(loc_0009E701: ;\r?\n)' ('$1    { extern int mvc2_arcade_rules(void); if (mvc2_arcade_rules()) { SET_LO8(eax, MEM8(0x5F8EC6)); goto loc_0009E706; } }' + "`n") 'freeze last')
+}
+Edit-Sub 'sub_00058C40' 'arcade rules: stage edge' {
+  param($c)
+  $edge = '(extern_arcade() ? 35.0f : MEMF(0x2CFD48))'.Replace('extern_arcade', 'mvc2_arcade_rules')
+  $part = '(mvc2_arcade_rules() ? 0.0f : MEMF(0x2CDDF0))'
+  $m = [regex]::Match($c, '(?s)void sub_00058C40\(void\).*?\n\}\r?\n')
+  $f = $m.Value
+  if ([regex]::Matches($f, 'MEMF\(0x2CFD48\)').Count -ne 2 -or [regex]::Matches($f, 'MEMF\(0x2CDDF0\)').Count -ne 2) { throw 'stage edge anchors' }
+  $f = $f.Replace('MEMF(0x2CFD48)', $edge).Replace('MEMF(0x2CDDF0)', $part)
+  return $c.Substring(0, $m.Index) + "extern int mvc2_arcade_rules(void); /* arcade rules: stage edge */`n" + $f + $c.Substring($m.Index + $m.Length)
+}
+Edit-Sub 'sub_000566B0' 'arcade rules: Servbot' {
+  param($c)
+  return (Sub1 $c '(loc_0005687C: ;\r?\n)' ('$1    { extern int mvc2_arcade_rules(void); if (mvc2_arcade_rules()) goto loc_00056ABB; } /* arcade rules: Servbot reads his buttons in hit stop */' + "`n") 'servbot')
+}
 # Sound chip registers named by a constant address (0xFE800000-0xFE87FFFF): call the APU instead of faulting into it
 # (toolkit xbox_ApuRead32/xbox_ApuWrite32). The music thread writes a dozen per voice per pass; a fault costs microseconds.
 foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..\src\recomp\gen\recomp_*.c')) {

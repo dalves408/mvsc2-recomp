@@ -21,7 +21,7 @@
  * partition files until then). A game that does not answer within 25 s is ended and the lobby starts the next one
  * itself. While the game shows, a banner over its top names player 1 and player 2 (banner_tick). The connection to the server stays: the room never sees the player leave. The command line the
  * game is started with adds:
- *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 [--lobby-auto 0|1]
+ *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 --rules 0|1 [--lobby-auto 0|1]
  *   [--stage 0-16: the match's stage, the server's stages setting] [--buttons <p1>,<p2>: the two seats' Button Configs,
  *   mvc2_buttons.c]
  *   (a match: the menus walked to Versus' character select), --lobby-after <pid of the game before>, and --host <port>
@@ -77,6 +77,7 @@ extern uint32_t mvc2_net_confirmed(void);
 extern void mvc2_net_watch_feed(uint32_t first, uint32_t count, const uint8_t *d);
 extern void mvc2_net_title(const char *s);
 extern void mvc2_unlocks_force(int on);
+extern void mvc2_rules_force(int on);
 
 #define PROTO     1
 #define MAX_MSG   (4u << 20)
@@ -87,6 +88,7 @@ static char s_token[40];                   /* from the welcome; carried across r
 static uint32_t s_match_arg, s_watch_arg;  /* the match this game was started for, as a player or a spectator */
 static int  s_side_arg;                    /* 1 or 2: this game's side in s_match_arg */
 static int  s_unlock = -1;
+static int  s_rules = -1;                    /* the match's arcade rules, from the server (--rules) */
 static int  s_stage_arg = -1;                /* the match's stage from the server (--stage), -1: the game's own pick */
 static int  s_auto_arg;                    /* --lobby-auto 1: walk the menus to the character select (mvc2_netplay.c) */
 static volatile DWORD s_main_tick;         /* when the game's thread last ran a frame (the watchdog) */
@@ -270,6 +272,7 @@ static void watchdog(void)
     logf_("the game has run no frame for %lu s: starting it again", (GetTickCount() - t) / 1000);
     snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s%s%s", s_server, s_token, s_unlock >= 0 ? " --unlock " : "",
              s_unlock > 0 ? "1" : s_unlock == 0 ? "0" : "");
+    if (s_rules >= 0) strncat(extra, s_rules ? " --rules 1" : " --rules 0", sizeof extra - strlen(extra) - 1);
     restart(extra);
 }
 
@@ -441,7 +444,7 @@ static void build_cmd(const char *extra, wchar_t *exe, wchar_t *cmd)
     int argc = 0, i;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const wchar_t *with_value[] = { L"--join", L"--delay", L"--lobby", L"--lobby-token", L"--lobby-match", L"--lobby-watch",
-                                           L"--lobby-side", L"--unlock", L"--stage", L"--pause", L"--lobby-after", L"--lobby-auto", L"--lobby-child",
+                                           L"--lobby-side", L"--unlock", L"--rules", L"--stage", L"--pause", L"--lobby-after", L"--lobby-auto", L"--lobby-child",
                                            L"--buttons" };
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     _snwprintf(cmd, 4096, L"\"%ls\"", exe);
@@ -1215,6 +1218,7 @@ static void on_message(Msg *m)
         else
             snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
                      peer, s_server, s_token, id, side, unlock, autovs, atoi(stage));
+        strncat(extra, kv_get(t, "rules", v, sizeof v) && atoi(v) ? " --rules 1" : " --rules 0", sizeof extra - strlen(extra) - 1);
         if (kv_get(t, "pause", v, sizeof v))                /* the longest pause (pause_secs) */
             snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --pause %d", atoi(v));
         buttons_arg(t, btn, sizeof btn);
@@ -1234,6 +1238,7 @@ static void on_message(Msg *m)
         if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
         snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s --stage %d", s_server, s_token, id, unlock,
                  atoi(stage));
+        strncat(extra, kv_get(t, "rules", v, sizeof v) && atoi(v) ? " --rules 1" : " --rules 0", sizeof extra - strlen(extra) - 1);
         if (kv_get(t, "pause", v, sizeof v))                /* the longest pause (pause_secs) */
             snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --pause %d", atoi(v));
         buttons_arg(t, btn, sizeof btn);
@@ -1400,6 +1405,7 @@ void mvc2_room_init(void)
         else if (!_stricmp(a, "--lobby-watch")) { s_watch_arg = (uint32_t)strtoul(n, NULL, 10); i++; }
         else if (!_stricmp(a, "--lobby-side")) { s_side_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--unlock")) { s_unlock = atoi(n) != 0; i++; }
+        else if (!_stricmp(a, "--rules")) { s_rules = atoi(n) != 0; i++; }
         else if (!_stricmp(a, "--stage")) { s_stage_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--pause")) { extern void mvc2_net_pause_limit(int secs); mvc2_net_pause_limit(atoi(n)); i++; }
         else if (!_stricmp(a, "--lobby-auto")) { s_auto_arg = atoi(n) != 0; i++; }
@@ -1459,6 +1465,7 @@ void mvc2_room_init(void)
     }
     if (s_watch_arg) _putenv_s("MVC2_NET_WATCH", "1");
     if (s_unlock >= 0) mvc2_unlocks_force(s_unlock);    /* the room's rule, the same for everyone in the match */
+    if (s_rules >= 0) mvc2_rules_force(s_rules);
     { extern void mvc2_stage_set(int st); if (s_stage_arg >= 0) mvc2_stage_set(s_stage_arg); }   /* the match's stage, the same */
     if (s_match_arg && s_auto_arg) {                     /* the room's rule: straight to the character select */
         extern void mvc2_net_auto_versus(int on);

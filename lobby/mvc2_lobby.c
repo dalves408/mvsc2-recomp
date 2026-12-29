@@ -278,6 +278,7 @@ typedef struct {
     char web_access[32];  /* where the web UI may be reached from: local, lan, vpn, lan+vpn ("tailscale" is "vpn") */
     int mod_ban_mins;     /* the longest ban a moderator can give */
     int unlock_all;       /* matches run with everything unlocked (characters, stages) */
+    int arcade_rules;     /* matches play by the arcade's rules (the game's mvc2_rules.c) */
     int auto_versus;      /* the players' games walk the menus to Versus' character select by themselves */
     int winner_secs;      /* after a match the winner may leave the queue: the next match waits this long, or for their word */
     int pause_secs;       /* the longest a player may pause a match; then play goes on by itself */
@@ -363,6 +364,7 @@ static void settings_save(void)
                "# how long the next match waits for the winner to stay or leave the queue (0: not)\nwinner_secs=%d\n"
                "# the longest pause in a match (5-300): then play goes on by itself\npause_secs=%d\n", S.early_leave_secs, S.winner_secs, S.pause_secs);
     fprintf(f, "web_port=%d\nweb_access=%s\nmod_ban_mins=%d\nunlock_all=%d\nresume_secs=%d\nauto_versus=%d\n", S.web_port, S.web_access, S.mod_ban_mins, S.unlock_all, S.resume_secs, S.auto_versus);
+    fprintf(f, "# matches play like the arcade version (0 or 1)\narcade_rules=%d\n", S.arcade_rules);
     fprintf(f, "# the stages (0-16): empty for any stage at random, one number for always that stage, several for one of them at random\n");
     fprintf(f, "stages=%s\n", S.stages);
     fprintf(f, "# chat against spam: at most chat_burst lines in chat_window seconds; the same line again within chat_repeat_secs\n"
@@ -470,6 +472,7 @@ static int setting_set(const char *k, const char *v)
     }
     else if (!strcmp(k, "mod_ban_mins")) S.mod_ban_mins = clampi(atoi(v), 10, 10080);
     else if (!strcmp(k, "unlock_all")) S.unlock_all = atoi(v) != 0;
+    else if (!strcmp(k, "arcade_rules")) S.arcade_rules = atoi(v) != 0;
     else if (!strcmp(k, "auto_versus")) S.auto_versus = atoi(v) != 0;
     else if (!strcmp(k, "resume_secs")) S.resume_secs = clampi(atoi(v), 2, 300);
     else if (!strcmp(k, "winner_secs")) S.winner_secs = clampi(atoi(v), 0, 60);
@@ -687,6 +690,7 @@ typedef struct {
     char ver[2][64];
     NetQ q[2];
     int stage;                /* the stage, 0-16 */
+    int rules;                /* arcade_rules as the match started: a late spectator gets the same */
     char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
 static Match g_m;
@@ -1002,8 +1006,8 @@ static void send_view(Client *c, int catchup)
 {
     char t[512];
     uint32_t f = 0;
-    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
-             g_m.num[1], S.unlock_all, g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
+    snprintf(t, sizeof t, "match=%u\np1=%s\np2=%s\nside1=%d\nside2=%d\nunlock=%d\nrules=%d\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, g_m.name[0], g_m.name[1], g_m.num[0],
+             g_m.num[1], S.unlock_all, g_m.rules, g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
     send_text(c, 'V', t);
     while (catchup && f < g_m.frames) {
         uint32_t cnt = g_m.frames - f > 3600 ? 3600 : g_m.frames - f;
@@ -1054,13 +1058,14 @@ static void match_try_start(void)
     settings_save();
     g_m.state = MS_STARTING;
     g_m.t_start = now_ms();
+    g_m.rules = S.arcade_rules;
     usage_match_start();
     net_far();
     for (k = 0; k < 2; k++) {
         if (k == 0)
-            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
+            snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nrules=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, g_m.rules, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
         else
-            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
+            snprintf(t, sizeof t, "match=%u\nside=2\nrole=join\npeer=%s:%d\nselect=%d\nunlock=%d\nrules=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->ip, pc[0]->netport, S.select_secs, S.unlock_all, g_m.rules, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
         send_text(pc[k], 'G', t);
     }
     for (k = 0; k < MAX_CONN; k++)

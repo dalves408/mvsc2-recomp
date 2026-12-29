@@ -48,7 +48,7 @@ target_compile_options(lzma PRIVATE -O2 -w)
 target_compile_definitions(lzma PRIVATE Z7_NO_METHODS_FILTERS)
 
 set(MVC2_SOURCES
-    ${SRC}/mvc2_keymap.c ${SRC}/mvc2_unlocks.c ${SRC}/mvc2_vibrate.c ${SRC}/mvc2_buttons.c ${SRC}/mvc2_music.c
+    ${SRC}/mvc2_keymap.c ${SRC}/mvc2_unlocks.c ${SRC}/mvc2_rules.c ${SRC}/mvc2_vibrate.c ${SRC}/mvc2_buttons.c ${SRC}/mvc2_music.c
     ${SRC}/mvc2_music_dec.c ${SRC}/mvc2_paths.c ${SRC}/mvc2_netplay.c ${SRC}/mvc2_bot.c ${SRC}/mvc2_bot_moves.c
     ${SRC}/mvc2_fighters.c
     ${SRC}/mvc2_ui.c ${SRC}/mvc2_art.c ${SRC}/mvc2_overlay.c ${SRC}/mvc2_prompt.c ${SRC}/mvc2_icons.c ${SRC}/mvc2_find.c ${SRC}/mvc2_panel.c

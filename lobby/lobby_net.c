@@ -23,7 +23,7 @@ static void net_text(int why, const char *p1, const char *p2, char *out, size_t 
     case NW_SILENT:      snprintf(out, n, "%s's game was running but nothing from %s's seems to reach it: their firewall or network probably blocks incoming UDP", a, b); break;
     case NW_NOT_THROUGH: snprintf(out, n, "the server's answers reached %s's game, but nothing from %s's did", a, b); break;
     case NW_VERSION:     snprintf(out, n, "%s's game refused %s's: a different version of the game", a, b); break;
-    case NW_SETTINGS:    snprintf(out, n, "%s's game refused %s's: different game settings (Unlock everything)", a, b); break;
+    case NW_SETTINGS:    snprintf(out, n, "%s's game refused %s's: different game settings (Unlock everything or Arcade rules)", a, b); break;
     case NW_OTHER_MATCH: snprintf(out, n, "%s's game refused %s's: it was for another match", a, b); break;
     case NW_STOPPED:     snprintf(out, n, "%s's game stopped before the two were connected", a); break;
     case NW_NEITHER:     snprintf(out, n, "neither game reached the server over UDP: still starting, or UDP to this server is blocked"); break;
