@@ -11,7 +11,7 @@
 </div>
 
 > [!TIP]
-> **The public server is live.** Update to 1.1.2, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+> **The public server is live.** Update to 1.1.3, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
 
 <table>
 <tr>
@@ -211,6 +211,9 @@ Until a match starts, you can play the game by yourself in the same window.
 - **Pausing:** the player who pauses can change their buttons. Play goes on after a 3-second count, or by itself when the room's time limit is up (30 seconds, unless the room changed it).
 - **Leaving** a match before the fight, or in its first 30 seconds, counts for nobody. Leaving later is a loss.
 - **Vibration** follows your own setting, whatever the pause menu's Button Config shows.
+- **Input delay** is the frames between pressing a button and the move. **Auto**, in the ONLINE tab, sets it from the ping and keeps adjusting it during the match, and each player has their own. The panel shows the ping between the two players and both delays.
+- **Chat during your own fight:** press any button on the controller to get the controls back. What you typed stays there.
+- **A match that doesn't start:** if the two games can't connect, the chat tells both players the likely reason and what to try. It is usually a firewall or a VPN.
 - **A steady 60 FPS** matters more online, because a slow PC slows both players down. If yours can't keep up, **Online 60 FPS** (VIDEO tab) lowers the picture settings during online matches only. A sign beside a player's name shows a slow PC or a weak connection.
 
 ### Direct match
@@ -223,7 +226,7 @@ Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** 
 
 <img src="resources/readme/server-page.jpg" alt="The web page of a room server: the match on, and everyone in the room" width="100%">
 
-**Usage** shows how busy the room is, what it takes from the PC and the network, and every player's ping. Click a player for a graph of theirs.
+**Usage** shows how busy the room is, what it takes from the PC and the network, and every player's ping. Click a player for a graph of theirs. The list of matches says what made one lag, or why it didn't start; point at a match's ping for each player's loss, delay and speed.
 
 <table>
 <tr>
@@ -232,7 +235,7 @@ Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** 
 </tr>
 </table>
 
-**Bots** adds computer players to the room. People always go first in the line, and the bots learn from every fight. A server on Linux can run them itself, with its own copy of the game and its game files; a server on Windows can use bots that run on a Linux PC.
+**Bots** adds computer players to the room. People always go first in the line, and the bots learn from every fight. A server on Linux can run them itself, with its own copy of the game and its game files; a server on Windows can use bots that run on a Linux PC. You choose when they line up (only while few people are there, at certain hours, or only when someone writes `!bot`), which characters they pick, and whether their level follows each player.
 
 <img src="resources/readme/server-bots.jpg" alt="The Bots page: how many, when they play, their level, and their results" width="100%">
 
@@ -243,7 +246,7 @@ Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** 
 ### What others can see
 
 - When it can, a match connects the two players' PCs directly, so **your opponent's PC learns your IP address**. If a direct connection isn't possible, the room's server passes the match along instead. Spectators only ever connect to the server.
-- A room's server logs who joins, their IP addresses, the results, the chat, and one line when a game crashes, freezes or goes out of sync (see Reporting a problem).
+- A room's server logs who joins, their IP addresses, the results, the chat, each game's version and system (Windows, Linux or Android), how the connection was during a match (ping, loss, input delay and speed), and one line when a game crashes, freezes or goes out of sync (see Reporting a problem).
 
 ## Controls
 
@@ -308,7 +311,7 @@ In an online room, the server's log also gets one line when your game crashes, f
 ## Known issues
 
 - **Not fully tested:** a full Arcade run, two players on one PC, saves across sessions, memory units, and Intel GPUs on the current build.
-- **Linux and Android are new.** Tested on one Linux laptop and four Android devices. Not yet tested: Steam Deck. A phone whose graphics chip can't read BC7 textures keeps the original stages with the hi-res pack.
+- **Linux and Android are new.** Tested on one Linux laptop and five Android devices. Not yet tested: Steam Deck. A phone whose graphics chip can't read BC7 textures keeps the original stages with the hi-res pack.
 - **Online play is new,** and has been tested between a few PCs so far. Please report a match that goes wrong (see Reporting a problem).
 - **Watching on a slow PC:** if the PC is badly overloaded, a spectator's game can close as the next match loads. Join the room again.
 - **Slow PCs:** an i7-2860QM with a GTX 560M runs fights at about 58 FPS at Original. Higher render scales may drop below 60, and the game then runs slower, because its speed is tied to its frame rate.
@@ -355,7 +358,7 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
 python scripts\build_texture_pack.py --source <folder of .dds files> --revision 1
-python scripts\build_installer.py --version 1.1.2
+python scripts\build_installer.py --version 1.1.3
 ```
 
 This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
