@@ -50,6 +50,7 @@
 #include <string.h>
 #include <math.h>
 #include "mvc2_fighters.h"
+#include "mvc2_netquality.h"
 #include "mvc2_room.h"
 #include "mvc2_ui.h"
 #include "../lobby/lobby_version.h"         /* the version, told to the room's server */
@@ -275,6 +276,25 @@ static void watchdog(void)
 /* How this game is getting on with the other player's ('S', net=), for the server's log: said when the two are connected,
  * and while they are not, from 5 s on, whenever something changes. What netplay (mvc2_netplay.c) knows is in the log it
  * writes; only these facts go out, no addresses. Called every so often on the room's or the game's watch thread. */
+static int s_result_sent;                /* below */
+static void quality_report(void)
+{
+    static int n, pad = -1;
+    MvC2NetQuality q;
+    char t[400];
+    int off = mvc2_net_pad_off();
+    if (!s_match_arg || !mvc2_net_session() || s_result_sent) return;
+    if (off != pad) {                                 /* the player's buttons do nothing in the game, and why; or they do again */
+        if (pad >= 0 || off) { snprintf(t, sizeof t, "match=%u\npad=%s", s_match_arg, off == 1 ? "chat" : off == 2 ? "window" : "game"); send_text('S', t); }
+        pad = off;
+    }
+    if (mvc2_net_quality(&q) == n) return;
+    n = q.n;
+    snprintf(t, sizeof t, "match=%u\nping=%d\nptop=%d\nloss=%d\ndelay=%d\nauto=%d\nlate=%d\nltop=%d\nrb=%d\nredone=%d\nheld=%d\nframes=%d\nfps=%d\nslow=%d\nslowrb=%d\nredo=%d",
+             s_match_arg, q.ping, q.ping_top, q.loss, q.delay10, q.is_auto, q.late10, q.late_top, q.rollbacks, q.redone, q.held, q.frames, q.fps10, q.slow, q.slow_redo, q.can_redo);
+    send_text('S', t);
+}
+
 static void net_report(void)
 {
     extern const char *mvc2_data_dir(void);
@@ -285,6 +305,7 @@ static void net_report(void)
     const char *refused = "", *via = NULL;
     int addr = 0;
     FILE *f;
+    quality_report();
     if (!s_match_arg || !mvc2_net_session() || !strncmp(said, "net=connected", 13)) return;
     if (!t0) { t0 = last = GetTickCount(); return; }
     if (GetTickCount() - last < 1000) return;
@@ -589,6 +610,9 @@ static void on_room(const char *t)
         sscanf(v, "%u %d %d %15s", &s_view.match_id, &s_view.match_p[0], &s_view.match_p[1], st);
         s_view.match_running = !strcmp(st, "running");
     }
+    memset(&s_view.net, 0, sizeof s_view.net);
+    if (kv_get(t, "mnet", v, sizeof v))                  /* how the match's connection is: ping, lost in 1000, both delays in tenths */
+        sscanf(v, "%d %d %d %d", &s_view.net.ping, &s_view.net.loss, &s_view.net.delay[0], &s_view.net.delay[1]);
     s_view.choosing = kv_get(t, "choose", v, sizeof v) && atoi(v) > 0;
     s_view.choose_t = s_view.choosing ? GetTickCount() + (DWORD)atoi(v) * 1000u : 0;
     s_view.nline = 0;
@@ -1701,6 +1725,7 @@ static void lobby_from_game(Msg *m)
         if (m->n >= 5) {
             uint32_t old = s_gpad;
             memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4] & 1; s_gfight = m->d[4] >> 1 & 1;
+            if (s_gplay && s_gfight && (s_gpad & ~old & 0xFFFFFFu)) { extern void mvc2_panel_play(void); mvc2_panel_play(); }   /* in your own fight a press is for the game, not for a chat box left open */
             {   /* the game's device in use, for the prompts: when it changes, or at a press in the game (this window's
                  * own keys count too, in between) */
                 static int last = -1;

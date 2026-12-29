@@ -39,7 +39,9 @@
  *   'R' ready      (get in line)           'U' unready (leave the line; a waiting winner gives up the spot)
  *   'C' chat       the text                'P' pong (echoes the server's ping payload)
  *   'S' status     match=<id>, state=running (the player's game is in the match), ping=<ms to the other player>;
- *                  net=waiting|connected: how it is getting on with the other game (after 1.1.2; lobby_net.c)
+ *                  net=waiting|connected: how it is getting on with the other game (after 1.1.2; lobby_net.c);
+ *                  ping=, ptop=, loss=, delay=, ... every 5 s of a fight: how the connection is (NetQ, lobby_net.c);
+ *                  pad=chat|window|game: why the player's buttons do nothing in the game, or that they do again
  *   'M' result     match=<id>, winner=1|2, then the match's stats as key=value lines
  *   'I' inputs     (the host only) u32 match, u32 first frame, u16 frame count, u16 bytes a frame, the frames
  *   'h' state      (every game of a match, once a second) u32 match, u32 frame, u64 hash of its state before that frame
@@ -49,7 +51,8 @@
  *   'T' buttons    buttons=, buttons_t=: the server has a newer Button Config for this name (set on another PC); it is
  *                  the player's from now on. The server keeps the newest per name in buttons.txt
  *   'K' kicked     the reason (then closed)                       'P' ping: 8 bytes, to echo
- *   'L' room       room, max, paused, streakcap, select, match=<id> <p1> <p2> <state> (or 0), people=<count>, line=<numbers>,
+ *   'L' room       room, max, paused, streakcap, select, match=<id> <p1> <p2> <state> (or 0), mnet=<ms between
+ *                  the two> <packets lost in 1000> <each one's input delay, tenths of a frame> (once known), people=<count>, line=<numbers>,
  *                  p=<number>\t<name>\t<ping>\t<streak>\t<flags> per person (flags: P playing, W waiting winner, M muted)
  *   'C' chat       id=<message id>, from=<number, 0 = server>, name, text
  *   'G' go         (to the two players) match, side=1|2, role=host|join, peer=<host address:port> (join),
@@ -647,6 +650,17 @@ static int g_champ_side;         /* 0: player 1 (host), 1: player 2 */
 static int g_dirty;              /* the room changed: send everyone the room again */
 
 enum { MS_NONE, MS_STARTING, MS_RUNNING };
+/* How one game of a match finds the connection, from its reports every 5 s of a fight (after 1.1.2; lobby_net.c). */
+typedef struct {
+    int n;                                   /* reports */
+    int ping, loss, delay, fps, slow;        /* the last one's: ms; in 1000; tenths of a frame; tenths; % of its frames late */
+    int ptop;                                /* the highest ping of the match */
+    long long s_ping, s_loss, s_delay, s_late, s_fps, s_slow, frames, held, rb, redone;
+    int pad_off, pad_secs;                   /* its player's buttons do nothing: 1 the chat has them, 2 another window; for how long in all */
+    uint64_t pad_t;
+} NetQ;
+#define NQ_N 9                               /* the numbers kept of a match's, for each side (net_sums) */
+
 typedef struct {
     uint32_t id;
     int state;
@@ -671,6 +685,7 @@ typedef struct {
     int link, why, net_said;  /* NL_*; NW_* * 2 + side while they are not connected; the players were told */
     int rp[2], rp_addr[2], rp_refused[2];   /* what each game says: 1 waiting, 2 connected; it hears the server; NW_* */
     char ver[2][64];
+    NetQ q[2];
     int stage;                /* the stage, 0-16 */
     char buttons[2][10];      /* each seat's Button Config, fixed at the start (spectators who join later get the same) */
 } Match;
@@ -682,6 +697,10 @@ static void usage_leave(const Client *c);
 static void usage_ping(const Client *c, int ms);
 static void usage_match_ping(int ms);
 static void usage_match_start(void);
+static void net_far(void);                                             /* lobby_net.c, as the next three */
+static void net_quality(int side, const char *text);
+static void net_sums(const NetQ *q, int v[NQ_N]);
+static void net_cause(const int *a, const int *b, const char *p1, const char *p2, char *out, size_t n);
 static void usage_match_end(int winner_side, const char *result);
 static const char *net_version(const Client *c);     /* lobby_net.c */
 static void net_report(int side, const char *text);
@@ -847,6 +866,11 @@ static void send_room(void)
     if (g_m.state != MS_NONE) snprintf(t, sizeof t, "match=%u %d %d %s\n", g_m.id, g_m.num[0], g_m.num[1], g_m.state == MS_RUNNING ? "running" : "starting");
     else snprintf(t, sizeof t, "match=0\n");
     buf_add(&b, t, strlen(t));
+    if (g_m.state != MS_NONE && (g_m.q[0].n || g_m.q[1].n)) {
+        const NetQ *a = &g_m.q[0], *c = &g_m.q[1];
+        snprintf(t, sizeof t, "mnet=%d %d %d %d\n", a->ping > c->ping ? a->ping : c->ping, a->loss > c->loss ? a->loss : c->loss, a->delay, c->delay);
+        buf_add(&b, t, strlen(t));
+    }
     if (g_champ && g_champ_until > now_ms()) {        /* the winner is deciding: the seconds left */
         snprintf(t, sizeof t, "choose=%d\n", (int)((g_champ_until - now_ms() + 999) / 1000));
         buf_add(&b, t, strlen(t));
@@ -1031,6 +1055,7 @@ static void match_try_start(void)
     g_m.state = MS_STARTING;
     g_m.t_start = now_ms();
     usage_match_start();
+    net_far();
     for (k = 0; k < 2; k++) {
         if (k == 0)
             snprintf(t, sizeof t, "match=%u\nside=1\nrole=host\nport=%d\nselect=%d\nunlock=%d\nauto=%d\np1=%s\np2=%s\nstage=%d\npause=%d\nb1=%s\nb2=%s", g_m.id, pc[0]->netport, S.select_secs, S.unlock_all, S.auto_versus, g_m.name[0], g_m.name[1], g_m.stage, S.pause_secs, g_m.buttons[0], g_m.buttons[1]);
@@ -1757,6 +1782,7 @@ static void on_status(Client *c, const char *text)
         if (g_m.running[0] && g_m.running[1]) { g_m.state = MS_RUNNING; g_m.t_fight = now_ms(); g_dirty = 1; }
     }
     net_report(side, text);
+    net_quality(side, text);
     if (kv_get(text, "perf", v, sizeof v) && c->slow_pc != (atoi(v) != 0)) {   /* perf=1: this game cannot hold 60 */
         c->slow_pc = atoi(v) != 0;
         g_dirty = 1;

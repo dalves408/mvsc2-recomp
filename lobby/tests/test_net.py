@@ -85,6 +85,24 @@ def net_matches(cmd, out):
     ls = over(cs, us, m)
     check(any('connected directly' in l for l in ls) and not any('never connected' in l for l in ls), 'and a direct one')
 
+    time.sleep(1.5)
+    five = 'ping=%d\nptop=%d\nloss=%d\ndelay=%d\nauto=1\nlate=12\nltop=5\nrb=20\nredone=50\nheld=%d\nframes=300\nfps=%d\nslow=%d\nslowrb=9\nredo=5'
+    cs, us, m = match(['Near', 'Far'], 'hello', 'hello', 3, [(0, 'state=running'), (1, 'state=running'),
+                      (0, five % (240, 260, 5, 40, 30, 590, 1)), (1, five % (244, 700, 31, 41, 0, 480, 44)),
+                      (0, 'pad=chat'), (1, five % (244, 99999999, 31, 41, 0, 480, 44))])
+    room = cs[0].wait('L', lambda p: b'mnet=' in p, timeout=3)
+    check(room and kv(room).get('mnet') == '244 31 40 41', 'the room is told how the connection is (%r)' % (room and kv(room).get('mnet')))
+    time.sleep(1.2)
+    cs[0].send('S', 'match=%d\npad=game' % m)
+    time.sleep(0.4)
+    ls = over(cs, us, m)
+    check(any("Near: ping 240 ms (most 260), lost 0.5%, input delay 4.0, the other's input 1.2 frames late, 240 rollbacks a minute, waited 9% of the time, 59.0 fps" in l for l in ls),
+          'the end of the match says how it was for each')
+    check(any("what made it lag: Far's PC was too slow for 44% of its frames; the two are far apart (244 ms); the connection was unsteady (up to 9999 ms); 3.1% of the packets were lost" in l for l in ls),
+          'and what made it lag')
+    check(any("Near's buttons do nothing in the game: the chat box is open" in l for l in ls) and any("Near's buttons did nothing in the game for " in l for l in ls),
+          'buttons that do nothing are in the log, with the reason')
+
 
 def usage(folder):
     try:
@@ -93,6 +111,8 @@ def usage(folder):
         us_ = []
     got = {l[3]: l[16:18] for l in us_ if len(l) >= 18}
     check(got.get('Host') == ['0', '6'] and got.get('H5', ['', ''])[0] == '2' and got.get('H6') == ['1', '0'], 'usage.txt keeps the link and the reason (%r)' % got)
+    q = {l[3]: l[18:20] for l in us_ if len(l) >= 20}
+    check(q.get('Near') == ['240,260,5,40,12,240,9,590,1', '244,9999,31,41,12,240,0,480,44'] and q.get('H6') == ['', ''], 'and how the connection was for each (%r)' % q.get('Near'))
 
 
 def main():

@@ -307,20 +307,28 @@ void mvc2_fence_wait(uint32_t dev, uint32_t want)
  * The game waits for the next vertical blank at the end of each frame (sub_00285ED0, patch_gen.ps1). On a slow phone chip
  * most frames take 5 ms and one in ten 17: that one missed its blank by a hair and slept until the next, 60 frames a
  * second down to 50. If a blank passed since the last wait, this frame does not wait, and the quick one after it
- * catches up. Each blank is used once, so there are never more than 60 frames a second. Windows waits as before. */
+ * catches up. Each blank is used once, so there are never more than 60 frames a second.
+ * On Windows only in an online match: there a frame that ran others again (a rollback) and missed its blank cost a whole
+ * frame, and the other player waited for it too. Elsewhere it waits as before. */
 int mvc2_vblank_missed(void)
 {
 #ifdef _WIN32
-    return 0;
+#define PER_THREAD __declspec(thread)
+    extern int mvc2_net_session(void);
 #else
+#define PER_THREAD __thread
+#endif
     extern uint32_t xbox_VblankCount(void);
     extern void sub_00285ED0(void);
-    static __thread uint32_t seen;          /* the count when the last wait ended; the sound thread waits here too */
-    static __thread int in;
+    static PER_THREAD uint32_t seen;          /* the count when the last wait ended; the sound thread waits here too */
+    static PER_THREAD int in;
     static int strict = -1;
     uint32_t c = xbox_VblankCount();
     if (strict < 0) strict = getenv("MVC2_VBLANK_STRICT") != NULL;
     if (strict || in) return 0;             /* the game's own wait */
+#ifdef _WIN32
+    if (!mvc2_net_session()) { seen = c; return 0; }
+#endif
     if (c != seen) { seen = c; return 1; }
     in = 1;
     g_esp -= 4; KM32(g_esp) = 0;
@@ -328,7 +336,6 @@ int mvc2_vblank_missed(void)
     in = 0;
     seen = xbox_VblankCount();
     return 1;
-#endif
 }
 
 /* A voice's end noticed after the game let the sound go (sub_002B6FF1, patch_gen.ps1): nothing to do but say so. */

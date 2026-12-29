@@ -442,6 +442,29 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "link", g_m.link, 1);
         { char t[260]; net_text(g_m.net_said ? g_m.why : 0, g_m.name[0], g_m.name[1], t, sizeof t); jkv_str(b, "why", t, 1); }
         jkv_int(b, "secs", (long long)((now_ms() - g_m.t_start) / 1000u), 1);
+        {   /* how the connection is now, as each game says, and what makes it lag so far */
+            int v[2][NQ_N];
+            char t[260];
+            for (k = 0; k < 2; k++) net_sums(&g_m.q[k], v[k]);
+            net_cause(v[0], v[1], g_m.name[0], g_m.name[1], t, sizeof t);
+            jkv_str(b, "cause", t, 1);
+            buf_add(b, ",\"q\":[", 6);
+            for (k = 0; k < 2; k++) {
+                const NetQ *q = &g_m.q[k];
+                buf_add(b, k ? ",{" : "{", k ? 2 : 1);
+                jkv_int(b, "n", q->n, 0);
+                jkv_int(b, "ping", q->ping, 1);
+                jkv_int(b, "loss", q->loss, 1);
+                jkv_int(b, "delay", q->delay, 1);
+                jkv_int(b, "fps", q->fps, 1);
+                jkv_int(b, "slow", q->slow, 1);
+                jkv_int(b, "rb", v[k][5], 1);
+                jkv_int(b, "held", v[k][6], 1);
+                jkv_int(b, "pad", q->pad_off, 1);
+                buf_add(b, "}", 1);
+            }
+            buf_add(b, "]", 1);
+        }
         buf_add(b, "}", 1);
     }
     buf_add(b, ",\"chat\":[", 9);

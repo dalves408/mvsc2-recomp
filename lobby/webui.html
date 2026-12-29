@@ -232,10 +232,17 @@ function closeSheet() { $('sheet').classList.add('hidden'); }
 $('sheet').onclick = e => { if (e.target.id === 'sheet') closeSheet(); };
 $('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k || e.target.id === 'wdText') formDirty = true; });
 
+const PAD = ['', 'chat open: no buttons', 'another window is in front: buttons do nothing in the game'];
+function matchNet(mt) {             // how the match's connection is, as the two games say (after 1.1.2)
+  const q = mt.q || [];
+  if (!q.some(x => x.n)) return q.some(x => x.pad) ? q.map((x, k) => x.pad ? `<div class="sub" style="text-align:center">${esc(k ? mt.p2 : mt.p1)}: ${PAD[x.pad]}</div>` : '').join('') : '';
+  const row = (x, n) => `<tr><td>${esc(n)}${x.pad ? `<div class="sub" style="white-space:normal">${PAD[x.pad]}</div>` : ''}</td>` + (x.n ? `<td class="num ${pcls(x.ping)}">${x.ping} ms</td><td class="num">${(x.loss / 10).toFixed(1)}%</td><td class="num">${(x.delay / 10).toFixed(0)}</td><td class="num">${x.rb}</td><td class="num">${x.held}%</td><td class="num">${(x.fps / 10).toFixed(0)}</td><td class="num">${x.slow}%</td>` : '<td colspan="7" class="sub">nothing yet</td>') + '</tr>';
+  return `<div class="scroll" style="margin-top:8px"><table><tr><th>Player</th><th class="num">Ping</th><th class="num">Lost</th><th class="num">Delay</th><th class="num" title="rollbacks a minute">Rollbacks</th><th class="num" title="of the time, for the other game">Waiting</th><th class="num">FPS</th><th class="num" title="of its frames">PC late</th></tr>${row(q[0], mt.p1)}${row(q[1], mt.p2)}</table></div>${mt.cause ? `<div class="sub" style="text-align:center;margin-top:4px">${esc(mt.cause)}</div>` : ''}`;
+}
 function roomTab(m) {
   const mt = S.match;
   const now = mt ? `<div class="vs"><span>${esc(mt.p1)}</span><span class="x">vs</span><span>${esc(mt.p2)}</span></div>
-     <div class="sub" style="text-align:center">Match ${mt.id} · ${mt.state} · ${dur(mt.secs)}${mt.ping ? ' · ' + mt.ping + ' ms between them' : ''} · ${mt.frames} frames to spectators</div>${mt.why ? `<div class="sub" style="text-align:center">Not connected yet: ${esc(mt.why)}</div>` : ''}
+     <div class="sub" style="text-align:center">Match ${mt.id} · ${mt.state} · ${dur(mt.secs)}${mt.ping ? ' · ' + mt.ping + ' ms between them' : ''} · ${mt.frames} frames to spectators</div>${mt.why ? `<div class="sub" style="text-align:center">Not connected yet: ${esc(mt.why)}</div>` : ''}${matchNet(mt)}
      <div class="btns" style="justify-content:center;margin-top:10px"><button class="danger small" id="voidBtn">Void match</button></div>`
     : `<div class="sub">No match right now${S.room.paused ? ' (the line is paused)' : S.line.length ? '' : ' — nobody in line'}.</div>`;
   const champ = S.people.find(p => p.waiting);
@@ -377,7 +384,7 @@ function usageAdd(d) {              // the events added up: each person, each ma
     if (c === 'L') { const p = who(a); if (open[a] === undefined) p.visits++; delete open[a]; p.secs += e[4]; seen(p, t); seen(p, t - e[4]);
       if (e[9] > 0 && !e[5]) p.gave++;
       V.push({ t, name:p.name, what:'left', secs:e[4], matches:e[5], gave:e[9] > 0 && !e[5] ? e[9] : 0, ping:e[7] }); end = t; }
-    if (c === 'M') { const m = { t, p:[who(a), who(b)], secs:e[4], win:e[5], ping:e[6], relay:e[7], watch:e[8], wait:[e[9], e[10]], sp:[e[11], e[12]], result:e[13], why:e[14] || '', link:e[15] };
+    if (c === 'M') { const m = { t, p:[who(a), who(b)], secs:e[4], win:e[5], ping:e[6], relay:e[7], watch:e[8], wait:[e[9], e[10]], sp:[e[11], e[12]], result:e[13], why:e[14] || '', link:e[15], cause:e[16] || '', q:[e[17] || [], e[18] || []] };
       M.push(m); end = t + e[4];
       m.p.forEach((p, k) => { seen(p, end); if (/^void/.test(m.result)) return; p.matches++; if (m.win === k + 1) p.wins++; p.wait += m.wait[k]; p.waits++; }); }
   }
@@ -463,8 +470,8 @@ function drawUsage() {
   $('uPlayers').querySelectorAll('[data-ping]').forEach(q => q.onclick = () => { uPing = q.dataset.ping; loadPing(true); });
   const W = { ok:'', forfeit:' (the other left)' };
   $('uMatches').innerHTML = '<tr><th>Started</th><th>Player 1</th><th>Player 2</th><th>Winner</th><th class="num">Length</th><th class="num">Ping between</th><th class="num">Pings to the server</th><th class="num">Relayed</th><th class="num">Watching</th></tr>' +
-    (A.M.slice(-300).reverse().map(m => `<tr><td>${tLong(m.t)}</td><td>${esc(m.p[0].name)}</td><td>${esc(m.p[1].name)}</td><td>${m.win ? esc(m.p[m.win - 1].name) + esc(W[m.result] ?? ' (' + m.result + ')') : `<span class="sub">did not count (${esc(m.result.replace(/^void-/, '').replace(/-/g, ' '))})</span>`}${m.why ? `<div class="sub" style="white-space:normal;min-width:220px;max-width:340px">${esc(m.why)}</div>` : ''}</td>
-      <td class="num">${dur(m.secs)}</td><td class="num ${pcls(m.ping)}">${msText(m.ping)}</td><td class="num">${m.sp.map(msText).join(' / ')}</td><td class="num">${m.relay ? mb(m.relay) : 'no'}</td><td class="num">${m.watch}</td></tr>`).join('') || '<tr><td colspan="9" class="sub">No matches in this time.</td></tr>');
+    (A.M.slice(-300).reverse().map(m => `<tr><td>${tLong(m.t)}</td><td>${esc(m.p[0].name)}</td><td>${esc(m.p[1].name)}</td><td>${m.win ? esc(m.p[m.win - 1].name) + esc(W[m.result] ?? ' (' + m.result + ')') : `<span class="sub">did not count (${esc(m.result.replace(/^void-/, '').replace(/-/g, ' '))})</span>`}${m.why ? `<div class="sub" style="white-space:normal;min-width:220px;max-width:340px">${esc(m.why)}</div>` : ''}${m.cause ? `<div class="sub" style="white-space:normal;min-width:220px;max-width:340px">Lag: ${esc(m.cause)}</div>` : ''}</td>
+      <td class="num">${dur(m.secs)}</td><td class="num ${pcls(m.ping)}" title="${esc(m.q.map((q, k) => q.length ? `${m.p[k].name}: lost ${(q[2] / 10).toFixed(1)}%, delay ${(q[3] / 10).toFixed(1)}, ${q[5]} rollbacks a minute, waited ${q[6]}%, ${(q[7] / 10).toFixed(0)} fps, PC late with ${q[8]}%` : '').filter(x => x).join('\n'))}">${msText(m.ping)}</td><td class="num">${m.sp.map(msText).join(' / ')}</td><td class="num">${m.relay ? mb(m.relay) : 'no'}</td><td class="num">${m.watch}</td></tr>`).join('') || '<tr><td colspan="9" class="sub">No matches in this time.</td></tr>');
   $('uVisits').innerHTML = '<tr><th>When</th><th>Player</th><th></th><th class="num">Stayed</th><th class="num">Matches</th><th class="num">Avg ping</th><th></th></tr>' +
     (A.V.slice(-300).reverse().map(v => `<tr><td>${tLong(v.t)}</td><td>${esc(v.name)}</td><td>${v.what}</td>${v.what === 'left' ? `<td class="num">${dur(v.secs)}</td><td class="num">${v.matches}</td><td class="num ${pcls(v.ping)}">${msText(v.ping)}</td><td class="sub">${v.gave ? 'after waiting ' + dur(v.gave) + ' for a first match' : ''}</td>` : '<td></td><td></td><td></td><td></td>'}</tr>`).join('') || '<tr><td colspan="7" class="sub">Nobody in this time.</td></tr>');
   $('uNote').textContent = 'The server asks every game for its ping every 2 seconds; an answer that takes longer than that counts as lost. Kept in usage.txt in the server\'s data folder.' + (d.cut ? ' This time range has more visits or matches than the page shows: the totals leave out the oldest.' : '');

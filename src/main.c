@@ -408,7 +408,7 @@ static int player_in_front(void)
     DWORD pid = 0;
     if (!g || !f) return 1;
     GetWindowThreadProcessId(f, &pid);
-    return pid == GetCurrentProcessId() || f == GetAncestor(g, GA_ROOT);
+    { extern volatile int mvc2_pad_behind; return !(mvc2_pad_behind = !(pid == GetCurrentProcessId() || f == GetAncestor(g, GA_ROOT))); }
 }
 
 static void player_setup(void)

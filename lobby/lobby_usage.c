@@ -10,8 +10,9 @@
  *                                             they left: seconds here, matches played, seconds in the line in all, their
  *                                             ping (average, highest; -1 unknown), pings lost in 1000, and how long they
  *                                             had been in the line when they left (0: they were not)
- *   M time id1 name1 id2 name2 secs winner result ping relay_kb watching wait1 wait2 ping1 ping2 link why
- *     (link: 0 never connected, 1 directly, 2 relayed; why: lobby_net.c's reason; neither up to 1.1.2)
+ *   M time id1 name1 id2 name2 secs winner result ping relay_kb watching wait1 wait2 ping1 ping2 link why q1 q2
+ *     (link: 0 never connected, 1 directly, 2 relayed; why: lobby_net.c's reason; neither up to 1.1.2;
+ *      q1, q2: how each game found the connection, lobby_net.c's net_sums, commas between; empty from a game up to 1.1.2)
  *                                             a match ended (time = its start): winner 1, 2 or 0; ping between the two
  *                                             games; KB relayed through the server; the most who watched; each player's
  *                                             wait in the line before it and their ping to the server in it
@@ -35,7 +36,7 @@
 #define USAGE_SEND     3000          /* the most visits' events, and matches, sent to the page (the newest) */
 
 typedef struct { char id[40], name[NAME_LEN + 1]; } UWho;
-typedef struct { char type; int t, a, b, v[12]; char result[20]; } UEv;
+typedef struct { char type; int t, a, b, v[12]; char result[20]; short q[2][9]; } UEv;       /* q: NQ_N */
 typedef struct { int t, secs, people, people_max, watching, cpu, cpu_max, rss, in, out, relay; } UMin;
 typedef struct { int t, who; unsigned short avg, max; unsigned char sent, lost; } UPing;
 
@@ -123,7 +124,7 @@ static void uwrite(const char *fmt, ...)
 static void uload(char *line)
 {
     char *f[20], *s = line, *nl;
-    int n = 0, i, t;
+    int n = 0, i, k, t;
     if ((nl = strpbrk(line, "\r\n")) != NULL) *nl = 0;
     while (n < 20) { f[n++] = s; s = strchr(s, '\t'); if (!s) break; *s++ = 0; }
     if (n < 2 || f[0][1]) return;
@@ -151,6 +152,10 @@ static void uload(char *line)
             snprintf(e->result, sizeof e->result, "%s", f[8]);
             for (i = 0; i < 7; i++) e->v[2 + i] = atoi(f[9 + i]);
             for (i = 0; i < 2; i++) e->v[9 + i] = n > 16 + i ? atoi(f[16 + i]) : i ? 0 : -1;    /* link and why: after 1.1.2 */
+            for (k = 0; k < 2; k++) {
+                const char *c = n > 18 + k ? f[18 + k] : "";
+                for (i = 0; i < NQ_N; i++) { e->q[k][i] = (short)atoi(c); c = strchr(c, ','); if (!c) break; c++; }
+            }
         }
     }
 }
@@ -264,7 +269,8 @@ static void usage_match_start(void)
 
 static void usage_match_end(int winner_side, const char *result)
 {
-    int k, wait[2] = { 0, 0 }, ping[2] = { -1, -1 };
+    int k, i, wait[2] = { 0, 0 }, ping[2] = { -1, -1 }, v[NQ_N];
+    char q[2][80] = { "", "" };
     if (g_ug.id != g_m.id || S.test_unlimited || (g_m.bot[0] && g_m.bot[1])) return;
     for (k = 0; k < 2; k++) {
         UNow *p = unow(g_m.num[k]);
@@ -273,10 +279,15 @@ static void usage_match_end(int winner_side, const char *result)
         wait[k] = p->last_wait;
         if (p->gn) ping[k] = (int)(p->gsum / p->gn);
     }
-    uevent("M\t%lld\t%s\t%s\t%s\t%s\t%d\t%d\t%.18s\t%d\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%d", (long long)g_ug.t0, g_m.install[0], g_m.name[0],
+    for (k = 0; k < 2; k++) {
+        if (!g_m.q[k].n) continue;
+        net_sums(&g_m.q[k], v);
+        for (i = 0; i < NQ_N; i++) snprintf(q[k] + strlen(q[k]), sizeof q[k] - strlen(q[k]), i ? ",%d" : "%d", v[i]);
+    }
+    uevent("M\t%lld\t%s\t%s\t%s\t%s\t%d\t%d\t%.18s\t%d\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s", (long long)g_ug.t0, g_m.install[0], g_m.name[0],
            g_m.install[1], g_m.name[1], (int)(time(NULL) - g_ug.t0), winner_side + 1, result, g_ug.pn ? (int)(g_ug.psum / g_ug.pn) : -1,
            (unsigned long long)((g_m.relayed[0] + g_m.relayed[1]) / 1024u), g_ug.watch, wait[0], wait[1], ping[0], ping[1],
-           g_m.link, g_m.why);
+           g_m.link, g_m.why, q[0], q[1]);
     g_ug.id = 0;
 }
 
@@ -527,6 +538,19 @@ static void usage_get(WebConn *w, const char *what, const char *query)
                 net_text(e->v[10] > 0 && e->v[10] < NW_MAX * 2 ? e->v[10] : 0, e->a >= 0 ? ((UWho *)g_uw.p)[e->a].name : "?", e->b >= 0 ? ((UWho *)g_uw.p)[e->b].name : "?", t, sizeof t);
                 buf_add(&b, ",", 1); json_str(&b, t);
                 snprintf(t, sizeof t, ",%d", e->v[9]);
+                buf_add(&b, t, strlen(t));
+                {   /* how the connection was: what made it lag, then each game's numbers ([] from an older one) */
+                    int qv[2][NQ_N], y;
+                    for (k = 0; k < 2; k++) for (y = 0; y < NQ_N; y++) qv[k][y] = e->q[k][y];
+                    net_cause(qv[0], qv[1], e->a >= 0 ? ((UWho *)g_uw.p)[e->a].name : "?", e->b >= 0 ? ((UWho *)g_uw.p)[e->b].name : "?", t, sizeof t);
+                    buf_add(&b, ",", 1); json_str(&b, t);
+                    for (k = 0; k < 2; k++) {
+                        buf_add(&b, ",[", 2);
+                        for (y = 0; qv[k][7] && y < NQ_N; y++) { snprintf(t, sizeof t, y ? ",%d" : "%d", qv[k][y]); buf_add(&b, t, strlen(t)); }
+                        buf_add(&b, "]", 1);
+                    }
+                }
+                t[0] = 0;
             }
             buf_add(&b, t, strlen(t));
             buf_add(&b, "]", 1);

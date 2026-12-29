@@ -712,7 +712,8 @@ static void on_finger(const SDL_Event *e)
 
 #ifndef __ANDROID__
 /* The pads are the game's only while its window is in front (a desktop that never tells of the focus: always). */
-static int in_front(void) { static volatile int had; if (SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS) had = 1; else if (had) return 0; return 1; }
+extern volatile int mvc2_pad_behind;
+static int in_front(void) { static volatile int had; int f = (SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS) != 0; if (f) had = 1; mvc2_pad_behind = !f && had; return f || !had; }
 #endif
 
 /* The room's window hands its pads to the game in it. */
