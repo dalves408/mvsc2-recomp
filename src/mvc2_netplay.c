@@ -672,16 +672,17 @@ typedef struct {
 
 #define LATE_NONE 127
 #define FLAG_UNLOCKS 1u                      /* "Unlock everything" (mvc2_unlocks.c) */
+#define FLAG_RULES   2u                      /* "Arcade rules" (mvc2_rules.c) */
 #define FLAG_MUST    0xFFu                   /* the settings that must be the same, or the host refuses */
 /* Bits 8-15: the match's stage + 1 (0: none), the room's --stage (mvc2_bot.c holds it). The two games settle on one:
  * the host's, or the joiner's when the host has none. A game started without the stage (it happened once, on a room
  * that rejoined while a match was on) then still fights where the other does, instead of a desync from the start. */
 static uint32_t game_flags(void)
 {
-    extern int mvc2_unlocks_active(void);
+    extern int mvc2_unlocks_active(void), mvc2_arcade_rules(void);
     extern int mvc2_stage_get(void);
     int st = mvc2_stage_get();
-    return (mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u) | ((uint32_t)(st >= 0 && st < 255 ? st + 1 : 0) << 8);
+    return (mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u) | (mvc2_arcade_rules() ? FLAG_RULES : 0u) | ((uint32_t)(st >= 0 && st < 255 ? st + 1 : 0) << 8);
 }
 static void stage_take(uint32_t flags, int always)   /* the peer's stage, if it has one (and this game has none) */
 {
@@ -1144,7 +1145,7 @@ static void net_poll(void)
                 static int told;
                 if (!told++) {
                     logf_("peer has other game settings (flags %X here, %X there): refused", game_flags() & FLAG_MUST, k.flags & FLAG_MUST);
-                    note("Netplay: \"Unlock everything\" must be the same on both PCs");
+                    note("Netplay: \"%s\" must be the same on both PCs", (k.flags ^ game_flags()) & FLAG_RULES ? "Arcade rules" : "Unlock everything");
                 }
                 continue;
             }

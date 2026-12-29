@@ -3,7 +3,7 @@
 file(GLOB MVC2_SYNC_SOURCES CONFIGURE_DEPENDS
     ${MVC2_ROOT}/src/recomp/gen/*.c ${MVC2_ROOT}/src/recomp/gen/*.h
     ${MVC2_ROOT}/src/recomp_manual.c ${MVC2_ROOT}/src/mvc2_math.h ${MVC2_ROOT}/src/mvc2_netplay.c
-    ${MVC2_ROOT}/src/mvc2_unlocks.c ${MVC2_ROOT}/src/mvc2_buttons.c
+    ${MVC2_ROOT}/src/mvc2_unlocks.c ${MVC2_ROOT}/src/mvc2_rules.c ${MVC2_ROOT}/src/mvc2_buttons.c
     ${MVC2_ROOT}/third_party/core_math/*.c ${MVC2_ROOT}/third_party/core_math/*.h
     ${XBOXRECOMP_DIR}/src/kernel/*.c ${XBOXRECOMP_DIR}/src/kernel/*.h
     ${XBOXRECOMP_DIR}/src/usb/*.c ${XBOXRECOMP_DIR}/src/usb/*.h)

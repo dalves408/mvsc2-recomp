@@ -281,13 +281,24 @@ The PlayStation touchpad, the Guide or PS button and other extra buttons do noth
 
 The game pauses while a menu is open, except in an online match. In a menu, Up/Down chooses, Left/Right changes, Enter or A confirms, and Esc or B closes. Render scale and hi-res textures apply when the menu closes.
 
-Settings are saved in `data\settings.ini` in the game's folder: the video options and the hi-res texture switch in `[display]`, your keys in `[keys]`, Unlock everything in `[game]`. Saves are in `SaveData` beside it. `RECOMPLAUNCHER_MODE=bigpicture` starts fullscreen without changing the saved setting; `desktop` uses the saved setting.
+Settings are saved in `data\settings.ini` in the game's folder: the video options and the hi-res texture switch in `[display]`, your keys in `[keys]`, Unlock everything and Arcade rules in `[game]`. Saves are in `SaveData` beside it. `RECOMPLAUNCHER_MODE=bigpicture` starts fullscreen without changing the saved setting; `desktop` uses the saved setting.
 
 ## Unlock everything
 
 Normally 24 characters are playable at first, and the other 32, the extra colors, the stages and the gallery artworks are bought with points in the Secret Factor shop. **Unlock everything** makes all of them available at once, including the three-of-the-same-character teams that open up once every character and color is unlocked (not in online matches, where a team is three different characters). Switch it on in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings. It takes effect the next time the game starts; the F1 menu says when a restart is needed.
 
 Your save isn't changed. The game still records only what you've bought yourself, and switching the option off brings back exactly your own unlocks and points.
+
+## Arcade rules
+
+The Xbox version changed a few things in the fight. **Arcade rules** puts them back to the arcade game's, which tournament rules are based on:
+
+- Juggernaut keeps the extra damage of Cyttorak Power-Up after he tags out and back in.
+- When a hyper combo freezes the screen, hits and the clock stay stopped for one frame longer, until the freeze is over.
+- When a launched fighter is sent flying and the camera follows, the attacker left behind can be 16 units nearer the end of the stage.
+- Servbot's buttons count during the pause of a hit while King Kobun's armor is on.
+
+It is off unless you switch it on, in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings, and takes effect the next time the game starts. For a direct online match both players need the same setting. In a room, the server decides (`arcade_rules`, off by default).
 
 ## Custom music
 

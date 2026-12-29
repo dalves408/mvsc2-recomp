@@ -10,7 +10,8 @@
  * Textures tab: the hi-res texture pack's on/off switch ([display] hires_textures, the F1 menu's Hi-res textures),
  * greyed out when the pack is not installed; then a button downloads and installs it (texture_job.c, which runs
  * mvc2_texture_download.exe --install beside this program).
- * Extras tab: Unlock everything ([game] unlock_all; the game applies it when it starts, src/mvc2_unlocks.c) and
+ * Extras tab: Unlock everything ([game] unlock_all) and Arcade rules ([game] arcade_rules), which the game applies when it starts
+ * (src/mvc2_unlocks.c, src/mvc2_rules.c), and
  * Strong rumble ([input] rumble_strong, default on, src/mvc2_vibrate.c).
  * Netplay tab: the host's address, the UDP port and the input delay ([netplay] address, port, delay: auto or frames), and buttons that
  * start the game as host or joined (mvc2_recomp.exe --host <port> / --join <address>:<port>, src/mvc2_netplay.c). The
@@ -128,7 +129,7 @@ static const int B_W[B_COUNT] = { 176, 204, 120, 120 };
 #define BASE_H 652
 
 static int s_tex_on = 1, s_tex_installed;
-static int s_unlock_on;
+static int s_unlock_on, s_rules_on;
 static int s_rumble_on = 1;
 static char s_net_addr[64], s_net_port[8] = "7000";
 static int s_net_delay;                  /* 0 auto (from the ping), else frames + 1 */
@@ -266,6 +267,7 @@ static void load_extras(void)
     char path[MAX_PATH];
     ini_path(path, sizeof path, 0);
     s_unlock_on = GetPrivateProfileIntA("game", "unlock_all", 0, path) != 0;
+    s_rules_on = GetPrivateProfileIntA("game", "arcade_rules", 0, path) != 0;
     s_rumble_on = GetPrivateProfileIntA("input", "rumble_strong", 1, path) != 0;
 }
 
@@ -274,6 +276,7 @@ static int save_extras(void)
     char path[MAX_PATH];
     ini_path(path, sizeof path, 1);
     return WritePrivateProfileStringA("game", "unlock_all", s_unlock_on ? "1" : "0", path)
+        && WritePrivateProfileStringA("game", "arcade_rules", s_rules_on ? "1" : "0", path)
         && WritePrivateProfileStringA("input", "rumble_strong", s_rumble_on ? "1" : "0", path);
 }
 
@@ -448,7 +451,7 @@ static void refresh(void) { if (s_main) InvalidateRect(s_main, NULL, FALSE); }
 static int px(int v) { return (int)(v * s_scale + 0.5f); }
 
 /* ---- the rows of the settings pages --------------------------------------------------------------- */
-enum { X_UNLOCK, X_RUMBLE };
+enum { X_UNLOCK, X_RULES, X_RUMBLE };
 enum { N_ADDR, N_PORT, N_DELAY };
 enum { R_ADDR, R_NAME };
 static const char *const T_DELAY[] = { "Auto (from ping)", "None", "1 frame (17 ms)", "2 frames (33 ms)", "3 frames (50 ms)", "4 frames (67 ms)",
@@ -460,7 +463,7 @@ static int row_count(int page)
     case PAGE_VIDEO: return NVIDEO + 1;           /* the options, then Border */
     case PAGE_CONTROLS: return MVC2_KEYMAP_COUNT;
     case PAGE_TEXTURES: return 1;
-    case PAGE_EXTRAS: return 2;
+    case PAGE_EXTRAS: return 3;
     case PAGE_NETPLAY: return 3;
     case PAGE_ROOM: return 2;
     }
@@ -483,7 +486,7 @@ static const char *row_value(int page, int row)
         if ((row == V_SMOOTH || row == V_SHARPEN) && s_vsel[V_SPRITE_FILTER] == 0) return "Needs a sprite filter";
         return VIDEO[row].text[s_vsel[row]];
     case PAGE_TEXTURES: return s_tex_installed ? T_OFFON[s_tex_on] : "Not installed";
-    case PAGE_EXTRAS: return T_OFFON[row == X_UNLOCK ? s_unlock_on : s_rumble_on];
+    case PAGE_EXTRAS: return T_OFFON[row == X_UNLOCK ? s_unlock_on : row == X_RULES ? s_rules_on : s_rumble_on];
     case PAGE_NETPLAY: return row == N_ADDR ? s_net_addr : row == N_PORT ? s_net_port : T_DELAY[s_net_delay];
     case PAGE_ROOM: return row == R_ADDR ? s_room_addr : s_room_name;
     }
@@ -506,8 +509,8 @@ static void row_step(int page, int row, int dir)
         status("Changed. Click Save to keep it; it applies the next time the game starts.");
         break;
     case PAGE_EXTRAS:
-        if (row == X_UNLOCK) s_unlock_on = !s_unlock_on; else s_rumble_on = !s_rumble_on;
-        status(row == X_UNLOCK ? "Changed. Click Save to keep it; it applies the next time the game starts."
+        if (row == X_UNLOCK) s_unlock_on = !s_unlock_on; else if (row == X_RULES) s_rules_on = !s_rules_on; else s_rumble_on = !s_rumble_on;
+        status(row != X_RUMBLE ? "Changed. Click Save to keep it; it applies the next time the game starts."
                                : "Changed. Click Save to keep it.");
         break;
     case PAGE_NETPLAY:
@@ -530,7 +533,7 @@ static void page_hint(void)
         status(s_tex_installed ? "The hi-res pack is installed. Changes apply the next time the game starts."
                                : "The hi-res texture pack is not installed.");
         break;
-    case PAGE_EXTRAS: status("Unlock everything applies the next time the game starts; Strong rumble at once in the F1 menu."); break;
+    case PAGE_EXTRAS: status("Unlock everything and Arcade rules apply the next time the game starts; Strong rumble at once in the F1 menu."); break;
     case PAGE_NETPLAY: status("Click the address or port and type. Host or Join saves and starts the game."); break;
     case PAGE_ROOM: status("Click the address or name and type. Join the room saves and starts the game."); break;
     }
@@ -614,9 +617,9 @@ static void do_reset(void)
         s_bsel = border_default();
         status("Default video settings restored. Click Save to keep them.");
     } else if (s_page == PAGE_EXTRAS) {
-        s_unlock_on = 0;
+        s_unlock_on = s_rules_on = 0;
         s_rumble_on = 1;
-        status("Unlock everything off, Strong rumble on. Click Save to keep it.");
+        status("Unlock everything and Arcade rules off, Strong rumble on. Click Save to keep it.");
     } else if (s_page == PAGE_NETPLAY) {
         snprintf(s_net_port, sizeof s_net_port, "7000");
         s_net_delay = 0;
@@ -786,20 +789,29 @@ static void draw_extras(HDC dc, const UiFonts *f, int w)
     int x0 = px(44), x1 = w - px(44), y;
     SetRect(&sec, x0, px(124), x1, px(154));
     ui_section(dc, f, &sec, "SECRET FACTOR");
-    SetRect(&box, x0, px(164), x1, px(400));
+    SetRect(&box, x0, px(160), x1, px(400));
     y = box.top + ui_note_box(dc, f, &box,
         "Everything the Secret Factor shop sells, without spending points: all 56 characters, every extra color, all "
         "stages and every gallery artwork. Your save is not changed: switching it off brings back your own progress.")
-        + px(10);
+        + px(6);
     option_row(dc, f, x0, x1, y, px(36), X_UNLOCK, "Unlock everything");
-    y += px(52);
+    y += px(43);
+    SetRect(&sec, x0, y, x1, y + px(30));
+    ui_section(dc, f, &sec, "RULES");
+    SetRect(&box, x0, y + px(36), x1, y + px(300));
+    y = box.top + ui_note_box(dc, f, &box,
+        "Fights play like the arcade version instead of the Xbox one. Both players of a direct match need the same "
+        "choice; in a room, the server decides.")
+        + px(6);
+    option_row(dc, f, x0, x1, y, px(36), X_RULES, "Arcade rules");
+    y += px(43);
     SetRect(&sec, x0, y, x1, y + px(30));
     ui_section(dc, f, &sec, "RUMBLE");
-    SetRect(&box, x0, y + px(40), x1, y + px(300));
+    SetRect(&box, x0, y + px(36), x1, y + px(300));
     y = box.top + ui_note_box(dc, f, &box,
         "The game was made for the original Xbox controller and runs mostly its big motor, which feels faint on "
         "today's controllers. Strong rumble runs both motors. Rumble itself is VIBRATE in the game's Button Config.")
-        + px(10);
+        + px(6);
     option_row(dc, f, x0, x1, y, px(36), X_RUMBLE, "Strong rumble");
 }
 
@@ -853,7 +865,7 @@ static void draw_netplay(HDC dc, const UiFonts *f, int w)
     ui_section(dc, f, &sec, "PLAY ONLINE");
     snprintf(msg, sizeof msg,
              "Two players, one PC each, with rollback netcode. Both need this same version of the game and the same "
-             "Unlock everything setting. The host lets UDP port %s in (a port forward on the router) and tells the other "
+             "Unlock everything and Arcade rules settings. The host lets UDP port %s in (a port forward on the router) and tells the other "
              "player their internet address; on the same network, this PC's address is %s. The one who joins types it "
              "below. A session starts from a fresh save; yours is not changed.",
              net_port() ? s_net_port : "7000", addrs[0] ? addrs : "(not found)");

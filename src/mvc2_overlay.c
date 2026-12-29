@@ -13,7 +13,7 @@
  * apply when the game resumes; the others at once.
  *
  * Five tabs (Tab, Page Up/Down, LB/RB, or a click), each grouped under headings (is_section_row):
- *  - GAME: Sound (music, effects) and Gameplay (strong rumble, unlock everything).
+ *  - GAME: Sound (music, effects) and Gameplay (strong rumble, unlock everything, arcade rules).
  *  - VIDEO: Screen (fullscreen, stretch, border, VSync) and Picture (render scale, upscaling, sprite filters, hi-res).
  *  - CONTROLS: your Button Config, the game's OPTION > BUTTON CONFIG, the other way round: a line per move (Light Punch,
  *    ... Taunt) showing its button. A, Enter or a click waits for the button to give it: press it on controller 1, or
@@ -79,6 +79,8 @@ extern void mvc2_pack_rescan(void);
 static int pack_ok(void) { return mvc2_pack_count() || tj_state() == TJ_DONE; }
 extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
+extern int mvc2_rules_setting(void), mvc2_arcade_rules(void);
+extern void mvc2_rules_set(int on);
 extern int mvc2_rumble_strong_setting(void);
 extern void mvc2_rumble_strong_set(int on);
 #ifdef __ANDROID__
@@ -298,7 +300,7 @@ static int ini_delay(void)
 
 #define SRV_ROWS 4                       /* ONLINE: the servers found, a line each (Left/Right: the next ones) */
 
-enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_AUTO, IT_RUMBLE, IT_UNLOCK, IT_MUSIC, IT_SFX,
+enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC, IT_HIRES, IT_AUTO, IT_RUMBLE, IT_UNLOCK, IT_RULES, IT_MUSIC, IT_SFX,
        IT_NAME, IT_ADDR, IT_SEARCH, IT_SRV0, IT_SRV_LAST = IT_SRV0 + SRV_ROWS - 1, IT_FIND, IT_JOIN, IT_LEAVE,
        /* ROOM (IT_SEARCH: the search's state, when there is no list; IT_SRV0..: the servers found; IT_FIND: the button) */
        IT_FW,                                                     /* ROOM and DIRECT: open Windows Firewall for the game */
@@ -319,7 +321,7 @@ static int s_folder;                     /* Android: a folder was opened from th
 #define LAYOUT_ROWS 15                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Online 60 FPS", "Strong rumble", "Unlock everything", "Music volume", "Effects volume",
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Online 60 FPS", "Strong rumble", "Unlock everything", "Arcade rules", "Music volume", "Effects volume",
     "Your name", "Server address", "Servers found", "", "", "", "", "Search for servers", "Join the server", "Leave the room",
     "Open the firewall",
     "Netplay", "Host's address", "Start",
@@ -399,7 +401,7 @@ static int tab_rows(int *out)
 #ifdef __ANDROID__
                                  IT_TOUCH, IT_TURN,
 #endif
-                                 IT_RUMBLE, IT_UNLOCK,
+                                 IT_RUMBLE, IT_UNLOCK, IT_RULES,
 #ifdef __ANDROID__
                                  IT_LAYOUT, IT_REPORT, IT_MUSICDIR,
 #endif
@@ -498,7 +500,7 @@ static int set_count(int i)
     case IT_RES: return RES_N;
     case IT_SPRITE: return 4;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: case IT_TURN: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_RULES: case IT_TOUCH: case IT_TURN: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
@@ -530,6 +532,7 @@ static int set_get(int i)
     case IT_TURN: return port_turn_setting();
 #endif
     case IT_UNLOCK: return mvc2_unlocks_setting();
+    case IT_RULES: return mvc2_rules_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
     case IT_MUSIC: return (mvc2_music_volume() + 2) / 5;
     case IT_SFX: return (mvc2_sfx_volume() + 2) / 5;
@@ -584,6 +587,7 @@ static const char *set_text(int i)
     case IT_BORDER: return s_stretch ? "Stretch image is on" : mvc2_border_name(v - 1);
     /* Applied when the game starts: say so until it has been restarted. */
     case IT_UNLOCK: return v == mvc2_unlocks_active() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
+    case IT_RULES: return v == mvc2_arcade_rules() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
     case IT_DELAY: {
         static char t[48];
         int d = v - 1;
@@ -690,6 +694,7 @@ static void set_put(int i, int v)
     case IT_TURN: port_turn_set(v); break;
 #endif
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
+    case IT_RULES: mvc2_rules_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
     case IT_MUSIC: mvc2_music_volume_set(v * 5); break;
     case IT_SFX: mvc2_sfx_volume_set(v * 5); break;
@@ -933,6 +938,10 @@ static void settings_hint(char *msg, size_t n)
         return;
     }
     switch (s_sel) {
+    case IT_RULES:
+        snprintf(msg, n, "Fights play like the arcade version. In a direct match both players need the same choice; in a room, "
+                         "the server decides.");
+        return;
     case IT_NAME:
         snprintf(msg, n, kb ? "%sThe name others see in a room. Type it ({k:Backspace} deletes); click it again for the on-screen "
                               "keyboard." : "%sThe name others see in a room. {A}: the on-screen keyboard.", who);
