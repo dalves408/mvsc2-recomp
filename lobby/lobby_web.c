@@ -418,6 +418,8 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "weak", c->weak, 1);
         jkv_int(b, "bot", c->bot, 1);
         jkv_int(b, "line", line_pos(c->num) + 1, 1);
+        jkv_str(b, "ver", c->ver, 1);
+        jkv_str(b, "sys", c->sys, 1);
         jkv_str(b, "ip", c->ip, 1);
         jkv_str(b, "install", c->install, 1);
         jkv_int(b, "secs", (long long)((now_ms() - c->t_conn) / 1000u), 1);
@@ -437,7 +439,32 @@ static void state_json(Buf *b, const Account *a)
         jkv_int(b, "n2", g_m.num[1], 1);
         jkv_int(b, "frames", g_m.frames, 1);
         jkv_int(b, "ping", g_m.p2p_ping, 1);
+        jkv_int(b, "link", g_m.link, 1);
+        { char t[260]; net_text(g_m.net_said ? g_m.why : 0, g_m.name[0], g_m.name[1], t, sizeof t); jkv_str(b, "why", t, 1); }
         jkv_int(b, "secs", (long long)((now_ms() - g_m.t_start) / 1000u), 1);
+        {   /* how the connection is now, as each game says, and what makes it lag so far */
+            int v[2][NQ_N];
+            char t[260];
+            for (k = 0; k < 2; k++) net_sums(&g_m.q[k], v[k]);
+            net_cause(v[0], v[1], g_m.name[0], g_m.name[1], t, sizeof t);
+            jkv_str(b, "cause", t, 1);
+            buf_add(b, ",\"q\":[", 6);
+            for (k = 0; k < 2; k++) {
+                const NetQ *q = &g_m.q[k];
+                buf_add(b, k ? ",{" : "{", k ? 2 : 1);
+                jkv_int(b, "n", q->n, 0);
+                jkv_int(b, "ping", q->ping, 1);
+                jkv_int(b, "loss", q->loss, 1);
+                jkv_int(b, "delay", q->delay, 1);
+                jkv_int(b, "fps", q->fps, 1);
+                jkv_int(b, "slow", q->slow, 1);
+                jkv_int(b, "rb", v[k][5], 1);
+                jkv_int(b, "held", v[k][6], 1);
+                jkv_int(b, "pad", q->pad_off, 1);
+                buf_add(b, "}", 1);
+            }
+            buf_add(b, "]", 1);
+        }
         buf_add(b, "}", 1);
     }
     buf_add(b, ",\"chat\":[", 9);
@@ -543,7 +570,7 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
         static const char *allowed[] = { "name", "max_players", "streak_cap", "select_secs", "start_secs", "match_mins", "motd",
                                          "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "resume_secs", "early_leave_secs", "winner_secs", "pause_secs", "auto_versus", "stages",
                                          "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links", "chat_filter",
-                                         "bots", "bots_when", "bot_level", "bots_ranked", "update_check" };
+                                         "bots", "bots_when", "bot_level", "bots_ranked", "bots_upto", "bots_below", "bots_wait", "bots_from", "bots_to", "bots_row", "bots_rest", "bots_ask", "bots_adapt", "bots_start", "bots_down", "bots_up", "bots_chars", "update_check" };
         size_t i;
         if (!is_op(a)) return "only the operator can change settings";
         form_get(body, "key", v2, sizeof v2);

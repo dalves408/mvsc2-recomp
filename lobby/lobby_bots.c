@@ -9,6 +9,12 @@
  * they also practise against each other in an empty room; alone: only while fewer than two people are here),
  * bots_ranked, and, in lobby.ini only, bot_program: the game to start (a Linux build; it needs its game files).
  *
+ * bots_upto: a bot lines up only while 1 to that many people wait: with 1, only for one who has nobody to play; when a
+ * second one gets in line it steps out, and after its match it gives its place up, the winner's too.
+ * bots_below: only while fewer people than that are here. bots_from, bots_to: the hours. bots_row, bots_rest: a rest after
+ * that many matches in a row. bots_ask: only for who writes !bot. bots_adapt: the level that suits each person. bots_chars.
+ * bots_wait: after a match with a person in it they give people that many seconds to line up first.
+ *
  * People come first: in the line a bot stands behind everyone, a bot that won steps back when two people wait, a match
  * between bots ends when a person gets ready, and a bot leaves when the room is full.
  *
@@ -242,18 +248,19 @@ static void brain_copy(char *made)                         /* made: its name, 32
     for (k = copies(n, 64); k > BRAIN_COPIES; k--) { path_of(p, sizeof p, n[k - 1]); remove(p); }   /* the oldest go */
 }
 
-static void bot_brain_send(Client *c)
+static void bot_send(Client *c, int level)               /* level 0: its own */
 {
     Buf b = { 0 };
-    char t[64];
+    char t[260];
     Bot *o = bot_find(c->install);
     if (!o || !c->used || !c->num || c->away || c->closing) return;
-    snprintf(t, sizeof t, "level=%d\n\n", o->level);
+    snprintf(t, sizeof t, "level=%d\n%s%s%s\n", level ? level : o->level, S.bots_chars[0] ? "chars=" : "", S.bots_chars, S.bots_chars[0] ? "\n" : "");
     buf_add(&b, t, strlen(t));
     brain_text(&b);
     send_msg(c, 'A', b.p, b.n);
     buf_free(&b);
 }
+static void bot_brain_send(Client *c) { bot_send(c, 0); }
 static void bots_brain_send_all(void)
 {
     int i;
@@ -319,6 +326,153 @@ static int people_waiting(void)
 }
 static int match_of_bots(void) { return g_m.state != MS_NONE && g_m.bot[0] && g_m.bot[1]; }
 
+/* People ready to play who have no opponent: those in the line, and the last match's winner. */
+static int people_ready(void) { return people_waiting() + (g_champ && !is_bot(g_champ)); }
+static uint64_t g_bots_over;            /* when the last match with a person in it ended */
+static uint64_t g_bots_one;             /* since when just one person is ready */
+static int g_bots_row;                  /* matches with people since the last rest */
+static uint64_t g_bots_rest_until;
+static int g_bots_asker;                /* who asked for a bot (bots_ask): until they play a person or leave */
+
+static int bots_hours(void)                                /* 1: they play at this hour */
+{
+    time_t t = time(NULL);
+    int h = localtime(&t)->tm_hour, a = S.bots_from, b = S.bots_to;
+    return a == b || (a < b ? h >= a && h < b : h >= a || h < b);
+}
+/* The rules that hold however many people wait. */
+static int bots_allowed(void)
+{
+    if (S.bots_below && people_here() >= S.bots_below) return 0;
+    if (!bots_hours() || (g_bots_rest_until && now_ms() < g_bots_rest_until)) return 0;
+    if (S.bots_ask && !(g_bots_asker && by_num(g_bots_asker) && (line_pos(g_bots_asker) >= 0 || g_champ == g_bots_asker))) return 0;
+    return 1;
+}
+/* Whether a bot may be in the line now. */
+static int bots_may_line(void)
+{
+    uint64_t now = now_ms(), wait = (uint64_t)S.bots_wait * 1000u;
+    int ready = people_ready();
+    if (!bots_allowed()) return 0;
+    if (g_bots_over && now - g_bots_over < wait) return 0;
+    if (!S.bots_upto) return 1;
+    if (g_m.state != MS_NONE) return S.bots_upto > 1 && ready + 1 <= S.bots_upto;   /* the match's winner will be ready too */
+    if (ready < 1 || ready > S.bots_upto) return 0;
+    if (ready > 1 || people_here() < 2) return 1;
+    return g_bots_one && now - g_bots_one >= wait;         /* others are here: time for one of them to line up instead */
+}
+/* The bots that may not be in the line leave it. */
+static void bots_line(void)
+{
+    int i;
+    if (g_bots_asker && !by_num(g_bots_asker)) g_bots_asker = 0;
+    if (g_m.state != MS_NONE || people_ready() != 1) g_bots_one = 0;
+    else if (!g_bots_one) {
+        g_bots_one = now_ms();
+        if (S.bots_ask) {                                 /* one person waits: how to ask, once */
+            int n = g_champ && !is_bot(g_champ) ? g_champ : g_line[0], here = 0;
+            Client *c = by_num(n);
+            for (i = 0; i < MAX_CONN; i++) here += g_c[i].used && g_c[i].num && g_c[i].bot;
+            if (c && !c->bot && !c->bot_told && g_bots_asker != n && here && bots_hours()) {
+                c->bot_told = 1;
+                chat_tell(c, "Nobody to play? Write !bot in the chat to play the bot");
+            }
+        }
+    }
+    if (g_champ && is_bot(g_champ) && (S.bots_upto || (people_ready() && !bots_allowed()))) {
+        by_num(g_champ)->streak = 0;
+        g_champ = 0;
+        g_dirty = 1;
+    }
+    if (bots_may_line()) return;
+    for (i = g_nline - 1; i >= 0; i--) if (is_bot(g_line[i])) line_remove(g_line[i]);
+}
+
+/* !bot in the chat: 1 when it was that (not shown to the others). */
+static int bots_asked(Client *c, const char *t)
+{
+    int i, here = 0;
+    if (!S.bots_ask || c->bot || (strcmp(t, "!bot") && strcmp(t, "!BOT") && strcmp(t, "!Bot"))) return 0;
+    for (i = 0; i < MAX_CONN; i++) here += g_c[i].used && g_c[i].num && g_c[i].bot;
+    if (!here) { chat_tell(c, "No bot is here now"); return 1; }
+    if (!bots_hours()) { chat_tell(c, "The bot does not play at this hour"); return 1; }
+    if (g_bots_rest_until && now_ms() < g_bots_rest_until) { chat_tell(c, "The bot rests for %d more min", (int)((g_bots_rest_until - now_ms() + 59999) / 60000)); return 1; }
+    c->bot_told = 1;
+    if (g_bots_asker != c->num) logf_("%s asks for a bot", c->name);
+    g_bots_asker = c->num;
+    chat_tell(c, "The bot plays you when you are ready and nobody else is waiting");
+    return 1;
+}
+
+/* ---- the level that suits each person (bots_adapt): bots_people.txt, "install level wins" a line,
+ * newest last. A new person starts at bots_start. The bot goes down one level when it has won bots_down matches in a row
+ * against them, over as many visits as it takes; when it loses: bots_up. ---- */
+
+#define SKILL_MAX 1000
+typedef struct { char id[33]; int level, wins; } Skill;      /* wins: the bot's, in a row, at this level */
+static Skill g_skill[SKILL_MAX];
+static int g_nskill;
+
+static void skills_load(void)
+{
+    char p[600], line[100];
+    FILE *f;
+    path_of(p, sizeof p, "bots_people.txt");
+    if (!(f = fopen(p, "r"))) return;
+    while (g_nskill < SKILL_MAX && fgets(line, sizeof line, f))
+        if (g_skill[g_nskill].wins = 0, sscanf(line, "%32[0-9a-f] %d %d", g_skill[g_nskill].id, &g_skill[g_nskill].level, &g_skill[g_nskill].wins) >= 2) {
+            g_skill[g_nskill].level = clampi(g_skill[g_nskill].level, 1, 10);
+            g_nskill++;
+        }
+    fclose(f);
+}
+static int skill_of(const char *install, int *wins)
+{
+    int i;
+    for (i = 0; i < g_nskill; i++) if (!strcmp(g_skill[i].id, install)) { *wins = g_skill[i].wins; return g_skill[i].level; }
+    *wins = 0;
+    return S.bots_start;
+}
+static void skill_result(const char *install, int won)
+{
+    int wins, level = skill_of(install, &wins);
+    char p[600], tmp[620];
+    FILE *f;
+    int i;
+    if (strlen(install) != 32) return;
+    for (i = 0; i < g_nskill; i++) if (!strcmp(g_skill[i].id, install)) break;
+    if (i == SKILL_MAX) i = 0;                            /* full: who played longest ago goes */
+    if (i < g_nskill) { memmove(&g_skill[i], &g_skill[i + 1], (size_t)(g_nskill - i - 1) * sizeof g_skill[0]); g_nskill--; }
+    snprintf(g_skill[g_nskill].id, sizeof g_skill[0].id, "%s", install);
+    if (won) { if (++wins >= S.bots_down) { level--; wins = 0; } }
+    else { wins = 0; if (S.bots_up == 1) level++; else if (S.bots_up == 2 && level < S.bots_start) level = S.bots_start; }
+    g_skill[g_nskill].wins = wins;
+    g_skill[g_nskill++].level = clampi(level, 1, 10);
+    path_of(p, sizeof p, "bots_people.txt");
+    snprintf(tmp, sizeof tmp, "%s.new", p);
+    if (!(f = fopen(tmp, "w"))) return;
+    for (i = 0; i < g_nskill; i++) fprintf(f, "%s %d %d\n", g_skill[i].id, g_skill[i].level, g_skill[i].wins);
+    fclose(f);
+    remove(p);
+    rename(tmp, p);
+}
+/* A match is about to be sent out: the bot's game reads its level when it starts. */
+static void bots_match_starts(void)
+{
+    int k, l, wins;
+    if (!g_m.bot[0] && !g_m.bot[1]) g_bots_asker = 0;     /* two people play */
+    if (!S.bots_adapt || g_m.bot[0] == g_m.bot[1]) return;
+    k = g_m.bot[1] ? 1 : 0;
+    {
+        Client *c = by_num(g_m.num[k]);
+        Bot *b = bot_find(g_m.install[k]);
+        if (!c || !b) return;
+        l = skill_of(g_m.install[!k], &wins);
+        bot_send(c, l);
+        logf_("%s plays %s at level %d", b->name, g_m.name[!k], l);
+    }
+}
+
 /* Before a match starts: 0 while the bots hold back. */
 static int bots_may_start(void)
 {
@@ -339,7 +493,20 @@ static int bots_may_start(void)
 static void bots_match_over(int winner_side, const char *result)
 {
     int k;
-    if (!g_m.bot[0] && !g_m.bot[1]) { g_bot_hold = now_ms() + (uint64_t)(S.winner_secs + 15) * 1000u; return; }
+    if (!g_m.bot[0] || !g_m.bot[1]) {                     /* a person played */
+        uint64_t now = now_ms(), rest = (uint64_t)S.bots_rest * 60000u;
+        if (!g_m.bot[0] && !g_m.bot[1]) { g_bots_row = 0; g_bots_rest_until = 0; }
+        else if (winner_side >= 0) {
+            if (g_bots_over && now - g_bots_over >= rest) g_bots_row = 0;
+            if (S.bots_row && ++g_bots_row >= S.bots_row) {
+                g_bots_row = 0;
+                g_bots_rest_until = now + rest;
+                server_say("The bot rests for %d minute%s", S.bots_rest, S.bots_rest == 1 ? "" : "s");
+            }
+        }
+        g_bots_over = now;
+    }
+    if (!g_m.bot[0] && !g_m.bot[1]) { g_bot_hold = S.bots_upto ? 0 : now_ms() + (uint64_t)(S.winner_secs + 15) * 1000u; return; }   /* bots_upto: bots_wait does it */
     if (g_m.bot[0] && g_m.bot[1]) g_bot_hold = now_ms() + 8000;
     if (winner_side < 0) return;
     for (k = 0; k < 2; k++) {
@@ -347,7 +514,10 @@ static void bots_match_over(int winner_side, const char *result)
         int won = winner_side == k;
         if (!b || strcmp(result, "ok")) continue;
         if (g_m.bot[!k]) { if (won) b->bw++; else b->bl++; }
-        else { if (won) b->w++; else b->l++; }
+        else {
+            if (won) b->w++; else b->l++;
+            if (S.bots_adapt) skill_result(g_m.install[!k], won);
+        }
     }
     bots_save();
 }
@@ -489,7 +659,8 @@ static int bots_wanted(void)
     uint64_t now = now_ms();
     if (people) last_person = now;
     if (S.paused) return -1;                              /* as it is */
-    if (!strcmp(S.bots_when, "always")) return S.bots;
+    if (!strcmp(S.bots_when, "always") && bots_hours()) return S.bots;
+    if (!bots_hours()) return 0;
     if (!people) return last_person && now - last_person < 60000 ? -1 : 0;
     if (!strcmp(S.bots_when, "alone") && people >= 2) return 0;
     return S.bots;
@@ -579,6 +750,7 @@ static void bots_init(void)
         g_brain_ver--;
         g_brain_dirty = 0;
     }
+    skills_load();
     bots_program();
     if (S.bots && g_bot_why[0]) logf_("no bots: %s", g_bot_why);
 }
@@ -605,8 +777,17 @@ static void bots_state_json(Buf *b)                       /* in /api/state */
 {
     char t[300];
     int i;
-    snprintf(t, sizeof t, ",\"bots\":{\"count\":%d,\"when\":\"%s\",\"ranked\":%d,\"level\":%d,\"max\":%d", S.bots, S.bots_when, S.bots_ranked, S.bot_level, BOTS_MAX);
+    snprintf(t, sizeof t, ",\"bots\":{\"count\":%d,\"when\":\"%s\",\"ranked\":%d,\"level\":%d,\"max\":%d,\"upto\":%d,\"below\":%d,\"wait\":%d", S.bots, S.bots_when, S.bots_ranked, S.bot_level, BOTS_MAX, S.bots_upto, S.bots_below, S.bots_wait);
     buf_add(b, t, strlen(t));
+    {
+        time_t tt = time(NULL);
+        struct tm g = *gmtime(&tt), l = *localtime(&tt);
+        int off = (l.tm_hour - g.tm_hour) * 60 + l.tm_min - g.tm_min;     /* the server's clock against UTC, minutes */
+        if (l.tm_yday != g.tm_yday) off += (l.tm_year != g.tm_year ? l.tm_year > g.tm_year : l.tm_yday > g.tm_yday) ? 1440 : -1440;
+        snprintf(t, sizeof t, ",\"from\":%d,\"to\":%d,\"utc\":%d,\"row\":%d,\"rest\":%d,\"ask\":%d,\"adapt\":%d,\"start\":%d,\"down\":%d,\"up\":%d", S.bots_from, S.bots_to, off, S.bots_row, S.bots_rest, S.bots_ask, S.bots_adapt, S.bots_start, S.bots_down, S.bots_up);
+        buf_add(b, t, strlen(t));
+    }
+    jkv_str(b, "chars", S.bots_chars, 1);
     jkv_str(b, "why", g_bot_why, 1);
     snprintf(t, sizeof t, ",\"brain\":{\"records\":%d,\"tries\":%.0f,\"change\":%u,\"time\":%lld},\"list\":[", g_nbrain, g_brain_tries, g_brain_ver, g_brain_t);
     buf_add(b, t, strlen(t));

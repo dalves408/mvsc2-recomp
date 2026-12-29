@@ -52,7 +52,7 @@ extern void mvc2_room_game_key(char k);
 void mvc2_panel_toggle(void);
 static HWND s_parent, s_wnd, s_edit;
 static WNDPROC s_edit_proc;
-static volatile LONG s_shown = 1, s_typing, s_want_focus;
+static volatile LONG s_shown = 1, s_typing, s_want_focus, s_want_game;
 static int s_w;                         /* the panel's width now, 0 hidden */
 static RoomView s_v;                    /* the room as last drawn */
 static uint32_t s_seq_drawn = ~0u, s_chat_drawn = ~0u;
@@ -619,6 +619,13 @@ static void paint(HDC dc, int w, int h)
         if (a && a->streak) snprintf(t + strlen(t), sizeof t - strlen(t), "  -  %s has won %d in a row", a->name, a->streak);
         else if (b && b->streak) snprintf(t + strlen(t), sizeof t - strlen(t), "  -  %s has won %d in a row", b->name, b->streak);
         ui_text(dc, s_f.fine, UI_DIM, &row, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        if (s_v.net.ping > 0) {
+            y = row.bottom;
+            row.top = y; row.bottom = y + lh;
+            snprintf(t, sizeof t, "%d ms between them  -  input delay %d and %d", s_v.net.ping, (s_v.net.delay[0] + 5) / 10, (s_v.net.delay[1] + 5) / 10);
+            if (s_v.net.loss >= 10) snprintf(t + strlen(t), sizeof t - strlen(t), "  -  %d%% lost", (s_v.net.loss + 5) / 10);
+            ui_text(dc, s_f.fine, s_v.net.ping > 180 || s_v.net.loss >= 30 ? UI_YELLOW : UI_DIM, &row, t, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
     } else {
         const char *q = s_v.nline >= 2 || s_v.paused ? "Next match coming up" : s_v.choosing && s_v.nline ? "The winner is deciding" : "Waiting for two players in line";
         ui_text(dc, ui_text_w(dc, s_f.body, q) > row.right - row.left ? s_f.fine : s_f.body, UI_DIM, &row, q,
@@ -810,6 +817,7 @@ static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         int pos;
         layout();
         if (s_want_focus) { s_want_focus = 0; if (s_shown) SetFocus(s_edit); }
+        if (InterlockedExchange(&s_want_game, 0) && GetFocus() == s_edit) SetFocus(s_parent);
         if (!!IsWindowVisible(s_edit) == !!s_dial) ShowWindow(s_edit, s_dial ? SW_HIDE : SW_SHOWNA);
         if (!mvc2_room_view_copy(&s_v)) return 0;
         pos = line_pos(&s_v);
@@ -915,6 +923,16 @@ void mvc2_panel_toggle(void)
     InterlockedExchange(&s_shown, !s_shown);
     ini_path(ini, sizeof ini);
     WritePrivateProfileStringA("lobby", "panel", s_shown ? "1" : "0", ini);
+}
+
+/* A pad press in this player's own fight (the lobby's thread): a chat box still open took every button, and the player
+ * had no idea why. The game has the pads at once, the keyboard as soon as the panel's thread moves the focus; what was
+ * typed stays. (Keys typed into the box never get here: the game's window does not see them.) */
+void mvc2_panel_play(void)
+{
+    if (!s_typing) return;
+    InterlockedExchange(&s_typing, 0);
+    InterlockedExchange(&s_want_game, 1);
 }
 
 /* T: type into chat (the panel's thread moves the focus). */

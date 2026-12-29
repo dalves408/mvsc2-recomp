@@ -441,6 +441,10 @@ int port_ui_tick(void)
         L; w = s_timer[i].w; if (w && s_timer[i].due <= now) { id = s_timer[i].id; s_timer[i].due = now + s_timer[i].ms; } else w = NULL; U;
         if (w) SendMessageA((HWND)w, WM_TIMER, id, 0);
     }
+#ifdef MVC2_BOT_ONLY                                  /* nobody sees the windows: nothing is painted */
+    L; r = s_changed; s_changed = 0; U;
+    return r;
+#endif
     for (i = 0; i < MAXW; i++) {
         Wnd *w = NULL;
         L; if (i < s_nz && s_z[i]->dirty && shown(s_z[i]) && !(s_z[i]->ex & WS_EX_LAYERED)) w = s_z[i]; U;

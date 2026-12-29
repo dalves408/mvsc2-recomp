@@ -208,6 +208,7 @@ function personSheet(num) {
   const opts = [[10,'10 minutes'],[60,'1 hour'],[360,'6 hours'],[1440,'1 day'],[10080,'1 week']].filter(o => !maxBan || o[0] <= maxBan);
   if (isOp()) opts.push([0, 'For good']);
   sheet(`<h3>${esc(p.name)}</h3><div class="sub">#${p.num} · ${esc(p.ip)} · install ${esc(p.install.slice(0,12))}…</div>
+    <div class="sub">Game ${p.ver ? esc(p.ver) + (p.sys ? ' on ' + esc(p.sys) : '') : '1.1.2 or older'}</div>
     <label>Reason (shown to them)</label><input id="why" maxlength="120">
     <div class="btns" style="margin-top:12px">
       <button id="aKick">Kick</button>
@@ -231,10 +232,17 @@ function closeSheet() { $('sheet').classList.add('hidden'); }
 $('sheet').onclick = e => { if (e.target.id === 'sheet') closeSheet(); };
 $('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k || e.target.id === 'wdText') formDirty = true; });
 
+const PAD = ['', 'chat open: no buttons', 'another window is in front: buttons do nothing in the game'];
+function matchNet(mt) {             // how the match's connection is, as the two games say (after 1.1.2)
+  const q = mt.q || [];
+  if (!q.some(x => x.n)) return q.some(x => x.pad) ? q.map((x, k) => x.pad ? `<div class="sub" style="text-align:center">${esc(k ? mt.p2 : mt.p1)}: ${PAD[x.pad]}</div>` : '').join('') : '';
+  const row = (x, n) => `<tr><td>${esc(n)}${x.pad ? `<div class="sub" style="white-space:normal">${PAD[x.pad]}</div>` : ''}</td>` + (x.n ? `<td class="num ${pcls(x.ping)}">${x.ping} ms</td><td class="num">${(x.loss / 10).toFixed(1)}%</td><td class="num">${(x.delay / 10).toFixed(0)}</td><td class="num">${x.rb}</td><td class="num">${x.held}%</td><td class="num">${(x.fps / 10).toFixed(0)}</td><td class="num">${x.slow}%</td>` : '<td colspan="7" class="sub">nothing yet</td>') + '</tr>';
+  return `<div class="scroll" style="margin-top:8px"><table><tr><th>Player</th><th class="num">Ping</th><th class="num">Lost</th><th class="num">Delay</th><th class="num" title="rollbacks a minute">Rollbacks</th><th class="num" title="of the time, for the other game">Waiting</th><th class="num">FPS</th><th class="num" title="of its frames">PC late</th></tr>${row(q[0], mt.p1)}${row(q[1], mt.p2)}</table></div>${mt.cause ? `<div class="sub" style="text-align:center;margin-top:4px">${esc(mt.cause)}</div>` : ''}`;
+}
 function roomTab(m) {
   const mt = S.match;
   const now = mt ? `<div class="vs"><span>${esc(mt.p1)}</span><span class="x">vs</span><span>${esc(mt.p2)}</span></div>
-     <div class="sub" style="text-align:center">Match ${mt.id} · ${mt.state} · ${dur(mt.secs)}${mt.ping ? ' · ' + mt.ping + ' ms between them' : ''} · ${mt.frames} frames to spectators</div>
+     <div class="sub" style="text-align:center">Match ${mt.id} · ${mt.state} · ${dur(mt.secs)}${mt.ping ? ' · ' + mt.ping + ' ms between them' : ''} · ${mt.frames} frames to spectators</div>${mt.why ? `<div class="sub" style="text-align:center">Not connected yet: ${esc(mt.why)}</div>` : ''}${matchNet(mt)}
      <div class="btns" style="justify-content:center;margin-top:10px"><button class="danger small" id="voidBtn">Void match</button></div>`
     : `<div class="sub">No match right now${S.room.paused ? ' (the line is paused)' : S.line.length ? '' : ' — nobody in line'}.</div>`;
   const champ = S.people.find(p => p.waiting);
@@ -376,7 +384,7 @@ function usageAdd(d) {              // the events added up: each person, each ma
     if (c === 'L') { const p = who(a); if (open[a] === undefined) p.visits++; delete open[a]; p.secs += e[4]; seen(p, t); seen(p, t - e[4]);
       if (e[9] > 0 && !e[5]) p.gave++;
       V.push({ t, name:p.name, what:'left', secs:e[4], matches:e[5], gave:e[9] > 0 && !e[5] ? e[9] : 0, ping:e[7] }); end = t; }
-    if (c === 'M') { const m = { t, p:[who(a), who(b)], secs:e[4], win:e[5], ping:e[6], relay:e[7], watch:e[8], wait:[e[9], e[10]], sp:[e[11], e[12]], result:e[13] };
+    if (c === 'M') { const m = { t, p:[who(a), who(b)], secs:e[4], win:e[5], ping:e[6], relay:e[7], watch:e[8], wait:[e[9], e[10]], sp:[e[11], e[12]], result:e[13], why:e[14] || '', link:e[15], cause:e[16] || '', q:[e[17] || [], e[18] || []] };
       M.push(m); end = t + e[4];
       m.p.forEach((p, k) => { seen(p, end); if (/^void/.test(m.result)) return; p.matches++; if (m.win === k + 1) p.wins++; p.wait += m.wait[k]; p.waits++; }); }
   }
@@ -462,8 +470,8 @@ function drawUsage() {
   $('uPlayers').querySelectorAll('[data-ping]').forEach(q => q.onclick = () => { uPing = q.dataset.ping; loadPing(true); });
   const W = { ok:'', forfeit:' (the other left)' };
   $('uMatches').innerHTML = '<tr><th>Started</th><th>Player 1</th><th>Player 2</th><th>Winner</th><th class="num">Length</th><th class="num">Ping between</th><th class="num">Pings to the server</th><th class="num">Relayed</th><th class="num">Watching</th></tr>' +
-    (A.M.slice(-300).reverse().map(m => `<tr><td>${tLong(m.t)}</td><td>${esc(m.p[0].name)}</td><td>${esc(m.p[1].name)}</td><td>${m.win ? esc(m.p[m.win - 1].name) + esc(W[m.result] ?? ' (' + m.result + ')') : `<span class="sub">did not count (${esc(m.result.replace(/^void-/, '').replace(/-/g, ' '))})</span>`}</td>
-      <td class="num">${dur(m.secs)}</td><td class="num ${pcls(m.ping)}">${msText(m.ping)}</td><td class="num">${m.sp.map(msText).join(' / ')}</td><td class="num">${m.relay ? mb(m.relay) : 'no'}</td><td class="num">${m.watch}</td></tr>`).join('') || '<tr><td colspan="9" class="sub">No matches in this time.</td></tr>');
+    (A.M.slice(-300).reverse().map(m => `<tr><td>${tLong(m.t)}</td><td>${esc(m.p[0].name)}</td><td>${esc(m.p[1].name)}</td><td>${m.win ? esc(m.p[m.win - 1].name) + esc(W[m.result] ?? ' (' + m.result + ')') : `<span class="sub">did not count (${esc(m.result.replace(/^void-/, '').replace(/-/g, ' '))})</span>`}${m.why ? `<div class="sub" style="white-space:normal;min-width:220px;max-width:340px">${esc(m.why)}</div>` : ''}${m.cause ? `<div class="sub" style="white-space:normal;min-width:220px;max-width:340px">Lag: ${esc(m.cause)}</div>` : ''}</td>
+      <td class="num">${dur(m.secs)}</td><td class="num ${pcls(m.ping)}" title="${esc(m.q.map((q, k) => q.length ? `${m.p[k].name}: lost ${(q[2] / 10).toFixed(1)}%, delay ${(q[3] / 10).toFixed(1)}, ${q[5]} rollbacks a minute, waited ${q[6]}%, ${(q[7] / 10).toFixed(0)} fps, PC late with ${q[8]}%` : '').filter(x => x).join('\n'))}">${msText(m.ping)}</td><td class="num">${m.sp.map(msText).join(' / ')}</td><td class="num">${m.relay ? mb(m.relay) : 'no'}</td><td class="num">${m.watch}</td></tr>`).join('') || '<tr><td colspan="9" class="sub">No matches in this time.</td></tr>');
   $('uVisits').innerHTML = '<tr><th>When</th><th>Player</th><th></th><th class="num">Stayed</th><th class="num">Matches</th><th class="num">Avg ping</th><th></th></tr>' +
     (A.V.slice(-300).reverse().map(v => `<tr><td>${tLong(v.t)}</td><td>${esc(v.name)}</td><td>${v.what}</td>${v.what === 'left' ? `<td class="num">${dur(v.secs)}</td><td class="num">${v.matches}</td><td class="num ${pcls(v.ping)}">${msText(v.ping)}</td><td class="sub">${v.gave ? 'after waiting ' + dur(v.gave) + ' for a first match' : ''}</td>` : '<td></td><td></td><td></td><td></td>'}</tr>`).join('') || '<tr><td colspan="7" class="sub">Nobody in this time.</td></tr>');
   $('uNote').textContent = 'The server asks every game for its ping every 2 seconds; an answer that takes longer than that counts as lost. Kept in usage.txt in the server\'s data folder.' + (d.cut ? ' This time range has more visits or matches than the page shows: the totals leave out the oldest.' : '');
@@ -561,8 +569,13 @@ async function sendBrain(text, mode) {
   let j = {}; try { j = await r.json(); } catch (e) {}
   if (!r.ok) throw new Error(j.error || 'error ' + r.status);
 }
+let botCharsOpen = false;
 function botsTab(m) {
   const B = S.bots, own = B.list.filter(b => !b.away), away = B.list.filter(b => b.away), br = B.brain;
+  const opt = (v, cur, text) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${text}</option>`, nums = (a, b) => Array.from({ length:Math.max(0, b - a + 1) }, (_, i) => a + i);
+  const chars = B.chars ? B.chars.split(',').map(Number) : [], shift = -new Date().getTimezoneOffset() - B.utc;     // the server's clock to this browser's
+  const hrs = cur => nums(0, 23).map(h => [((h * 60 + shift) % 1440 + 1440) % 1440, h]).sort((a, b) => a[0] - b[0])
+    .map(([t, h]) => opt(h, cur, new Date(2000, 0, 1, Math.floor(t / 60), t % 60).toLocaleTimeString([], { hour:'numeric', minute:'2-digit' }))).join('');
   const row = (b, off) => `<tr><td><b>${esc(b.name)}</b></td><td><select data-lv="${b.id}" style="width:72px;min-height:32px;padding:3px 6px">${lvls(b.level)}</select></td>
     <td>${off ? 'off' : esc(b.state)}</td><td class="num">${b.w} - ${b.l}</td><td class="num">${b.bw} - ${b.bl}</td>
     <td><button class="small" data-rn="${b.id}">Rename</button> ${b.away ? `<button class="small" data-key="${b.id}">Set up</button> ` : ''}<button class="small danger" data-rm="${b.id}">Remove</button></td></tr>`;
@@ -577,6 +590,30 @@ function botsTab(m) {
     </div>
     <div class="sub" style="margin:10px 0">People always go first: bots stand behind them in the line, stop their own match when someone gets ready, and leave when the room is full.</div>
     ${table(own, B.count)}</div>
+  <div class="card"><h2>When they line up</h2>
+    <div class="sub" style="margin-bottom:8px">For all the room's bots, here and on other PCs. A match that has begun is played to its end.</div>
+    <div class="grid2">
+      <div><label>People waiting for a match</label><select id="bUpto"><option value="0">However many</option>${nums(1, Math.max(S.room.max_players, B.upto)).map(i => opt(i, B.upto, i === 1 ? 'Only 1, with no opponent' : '1 to ' + i)).join('')}</select></div>
+      <div><label>People in the room</label><select id="bBelow"><option value="0">However many</option>${nums(2, Math.max(S.room.max_players, B.below)).map(i => opt(i, B.below, 'Fewer than ' + i)).join('')}</select></div>
+      <div><label>Seconds people get to line up first after a match (0-300)</label><input type="number" id="bWait" min="0" max="300" value="${B.wait}"></div>
+      <div><label>Only when someone asks</label><select id="bAsk"><option value="0">No</option>${opt(1, B.ask, 'Yes: they write !bot in the chat')}</select></div>
+      <div><label>Play from (your time)</label><select id="bFrom">${hrs(B.from)}</select></div>
+      <div><label>Until (the same hour: all day)</label><select id="bTo">${hrs(B.to)}</select></div>
+      <div><label>Matches in a row with people</label><select id="bRow"><option value="0">No limit</option>${[...new Set([1,2,3,4,5,6,8,10,15,20,B.row])].filter(i => i).sort((a, b) => a - b).map(i => opt(i, B.row, i)).join('')}</select></div>
+      <div><label>Then they rest, minutes (1-240)</label><input type="number" id="bRest" min="1" max="240" value="${B.rest}"></div>
+    </div></div>
+  <div class="card"><h2>How they play</h2>
+    <div class="grid2">
+      <div><label>Skill</label><select id="bAdapt"><option value="0">Always the bot's own level</option>${opt(1, B.adapt, 'Follows each player, remembered between visits')}</select></div>
+      ${B.adapt ? `<div><label>First level against a new player</label><select id="bStart">${[1,2,3,4,5,6,7,8,9,10].map(n => opt(n, B.start, n)).join('')}</select></div>
+      <div><label>Down one level when the bot wins</label><select id="bDown">${[1,2,3,4,5,6,7,8,9,10,15,20].map(n => opt(n, B.down, n === 1 ? 'Every time' : n + ' in a row')).join('')}</select></div>
+      <div><label>When the bot loses</label><select id="bUp"><option value="0">Stay at that level</option>${opt(1, B.up, 'Up one level')}${opt(2, B.up, 'Back to the first level')}</select></div>` : ''}
+    </div>
+    <label style="margin-top:10px">Characters they pick from: <b id="bCharN">${chars.length ? chars.length + ' chosen' : 'any'}</b></label>
+    <details id="bCharBox" ${botCharsOpen ? 'open' : ''}><summary class="sub">Choose</summary>
+      <div id="bChars" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px 10px;margin:8px 0">${CHARS.map((n, i) => n.startsWith('Abyss') ? '' : `<label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" style="width:auto;min-height:0" value="${i}" ${chars.includes(i) ? 'checked' : ''}>${esc(n)}</label>`).join('')}</div>
+      <div class="sub">With fewer than three chosen, they fill the team with characters of their own choice.</div>
+      <div class="btns" style="margin-top:8px"><button id="bCharSave">Save</button><button id="bCharNone">Any character</button></div></details></div>
   <div class="card"><h2>Bots on other PCs</h2>
     <div class="sub" style="margin-bottom:8px">A game on another PC can play here as one of the room's bots. It shares the same learning.</div>
     ${table(away, away.length)}<div class="btns" style="margin-top:10px"><button id="bAdd">Add one</button></div></div>
@@ -588,6 +625,10 @@ function botsTab(m) {
     <input type="file" id="brFile" class="hidden" accept=".txt,text/plain"></div>`;
   const set = (id, key, done) => $(id).onchange = () => act({ a:'set', key, value:$(id).value }, done);
   set('bCount', 'bots', 'Saved'); set('bWhen', 'bots_when', 'Saved'); set('bLevel', 'bot_level', 'Saved'); set('bRank', 'bots_ranked', 'Saved');
+  for (const [id, key] of [['bUpto','upto'],['bBelow','below'],['bWait','wait'],['bAsk','ask'],['bFrom','from'],['bTo','to'],['bRow','row'],['bRest','rest'],['bAdapt','adapt'],['bStart','start'],['bDown','down'],['bUp','up']]) if ($(id)) set(id, 'bots_' + key, 'Saved');
+  $('bCharBox').ontoggle = e => botCharsOpen = e.target.open;
+  $('bCharSave').onclick = () => act({ a:'set', key:'bots_chars', value:[...m.querySelectorAll('#bChars input:checked')].map(e => e.value).join(',') }, 'From their next match');
+  $('bCharNone').onclick = () => act({ a:'set', key:'bots_chars', value:'' }, 'From their next match');
   m.querySelectorAll('[data-lv]').forEach(e => e.onchange = () => act({ a:'bot_set', id:e.dataset.lv, level:e.value }, 'From its next match'));
   const name = id => B.list.find(b => b.id === id).name;
   m.querySelectorAll('[data-rn]').forEach(e => e.onclick = () => { const n = prompt('Its name', name(e.dataset.rn)); if (n) act({ a:'bot_set', id:e.dataset.rn, name:n }, 'Renamed'); });

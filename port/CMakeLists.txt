@@ -55,6 +55,15 @@ set(MVC2_SOURCES
     ${SRC}/mvc2_room.c ${SRC}/mvc2_phone.c ${SRC}/mvc2_borders.c
     src/main_posix.c src/win_extra.c src/render_null.c src/render_gpu.c src/sprite_filter_gpu.c src/pack.c src/window.c src/stubs.c
     src/gdi.c src/user.c src/proc.c src/share.c src/texture_job_posix.c src/picture.c src/firstrun_posix.c src/diag_posix.c src/touch.c)
+option(MVC2_BOT_ONLY "A room's bot: no window, sound or pads, and no SDL library" OFF)
+if(MVC2_BOT_ONLY)
+    list(APPEND MVC2_SOURCES src/sdl_none.c)
+    add_compile_definitions(MVC2_BOT_ONLY=1)
+    set_source_files_properties(${XBOXRECOMP_DIR}/src/kernel/nv2a_pb_exec.c TARGET_DIRECTORY xbox_kernel PROPERTIES
+        COMPILE_DEFINITIONS xbox_nv2a_skip_draws=port_bot_skip_draws)
+    set_source_files_properties(${XBOXRECOMP_DIR}/src/kernel/xbox_memory_layout.c TARGET_DIRECTORY xbox_kernel PROPERTIES
+        COMPILE_DEFINITIONS Sleep=port_bot_sleep)
+endif()
 if(ANDROID)
     list(APPEND MVC2_SOURCES src/android.c src/layer_android.c src/regs_android.c)
     set_source_files_properties(${GEN} PROPERTIES COMPILE_DEFINITIONS RECOMP_REGS_READY)

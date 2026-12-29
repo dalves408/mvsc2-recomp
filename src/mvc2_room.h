@@ -19,6 +19,7 @@ typedef struct {
     int max, paused, people_total;
     uint32_t match_id;             /* the match on, 0 if none */
     int match_p[2], match_running;
+    struct { int ping, loss, delay[2]; } net;      /* the match's connection as the two games say (ping 0: not known yet) */
     int choosing;                  /* the winner is deciding whether to stay on, until choose_t (GetTickCount) */
     uint32_t choose_t;
     int line[ROOM_PEOPLE], nline;

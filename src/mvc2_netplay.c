@@ -16,7 +16,7 @@
  *
  * Players: --host [port], --join <address>[:port], --delay <frames>, --menu-rollback on the command line (net_args);
  * config.exe's Netplay page and the game's F1 menu start the game with them. The input delay's default is settings.ini
- * [netplay] delay: auto (the default, from the ping: auto_delay_tick) or frames; the F1 menu changes it during a session
+ * [netplay] delay: auto (the default: auto_delay_tick) or frames; the F1 menu changes it during a session
  * too (mvc2_net_set_delay, mvc2_net_set_delay_auto).
  * Modes, from the environment (MVC2_NET_*), all off by default:
  *   MVC2_NET_RECORD=<file>    inputs of pads 1 and 2 by frame, plus a state hash per frame
@@ -53,6 +53,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include "mvc2_netquality.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -416,6 +417,19 @@ static int in_has(int p, uint32_t f) { return s_in_frame[p][f % RING] == f && s_
 static int s_probe_nexp;                     /* the probe's experiment count (below): no bot while probing */
 static int s_bot_net;                        /* MVC2_BOT_NET=1: the bot plays this PC's player (tests) */
 static int mvc2_net_local_side(void);         /* below: 0 host, 1 joiner */
+/* Why the game takes nothing from the pads just now (0: it does): the room's chat has them, or another window is in
+ * front (main.c, port/src/window.c). In the log and in what the room's server is told: a player only sees dead buttons. */
+volatile int mvc2_pad_behind;
+static volatile int s_pad_off;
+int mvc2_net_pad_off(void) { return s_pad_off; }
+static void pad_note(void)
+{
+    extern int mvc2_panel_typing(void);
+    int off = mvc2_panel_typing() ? 1 : mvc2_pad_behind ? 2 : 0;
+    if (off == s_pad_off) return;
+    s_pad_off = off;
+    logf_(off == 1 ? "the chat has the pads" : off == 2 ? "another window is in front: the pads do nothing in the game" : "the game has the pads again");
+}
 static int s_row_ok;                         /* a replay still has recorded inputs (below) */
 void mvc2_net_pad_hook(void)
 {
@@ -435,6 +449,7 @@ void mvc2_net_pad_hook(void)
         if (mvc2_panel_typing())
             for (i = 0; i < RAW_COUNT; i++) G32(RAW_PADS + RAW_STRIDE * (uint32_t)i + 8) = 0;
     }
+    if (s_mode == M_NET) pad_note();
     if (s_mode == M_OFF) { mvc2_bot_pad_hook(1); return; }
     if (!s_have_tmpl && GP(RAW_PADS)[0] == 1) {
         memcpy(s_tmpl, GP(RAW_PADS), 4);
@@ -561,6 +576,7 @@ int mvc2_net_snd_push(uint32_t cmd)
     return 0;
 }
 
+static int sim_slow(void);                   /* below: MVC2_NET_SIMSLOW */
 static void run_one(int fast, uint32_t f)
 {
     double t0 = now_ms();
@@ -587,6 +603,7 @@ static void run_one(int fast, uint32_t f)
         if (at < 0) { const char *v = getenv("MVC2_NET_BREAK"); at = v ? atoi(v) : 0; }
         if (at && f == (uint32_t)at && rng_seed()) *rng_seed() ^= 0x5A5Au;
     }
+    if (sim_slow()) { double e = now_ms() + sim_slow(); while (now_ms() < e) { } }
     g_esp -= 4;
     G32(g_esp) = FRAME_RET;
     sub_0004A9E0();
@@ -629,6 +646,8 @@ static uint32_t s_local_next;                /* the next frame this PC's input g
 static uint32_t s_local_last_in;
 static uint32_t s_rtt;                       /* round trip, ms, smoothed */
 static uint32_t s_peer_ts;
+static int      s_late_said = 127, s_can_redo = 5;       /* told to the other player: what their automatic delay goes by */
+static int      s_peer_delay = 2, s_peer_late = 127, s_peer_can_redo = 5;  /* and what they say */
 static DWORD    s_peer_ts_rx;
 
 #define MAGIC 0x324E564Du                    /* "MVN2" */
@@ -644,9 +663,14 @@ typedef struct {
     uint32_t flags;                          /* game settings both PCs must share (FLAG_*) */
     uint32_t ts, ts_echo, echo_hold;         /* sender's clock, the peer's last clock it got and how long it held it (ms) */
     uint32_t match;                          /* the room's match the sender was started for (0: none) */
+    int32_t  late;                           /* how late our inputs come to the sender, in frames (LATE_NONE: not known) */
+    int32_t  delay_now;                      /* the sender's input delay just now (delay: what the match started with) */
+    uint32_t can_redo;                       /* the frames the sender's PC can run again in one frame's time */
+    uint32_t seq;                            /* counts the sender's packets: the missing ones were lost */
     uint32_t in[64];
 } Pkt;
 
+#define LATE_NONE 127
 #define FLAG_UNLOCKS 1u                      /* "Unlock everything" (mvc2_unlocks.c) */
 #define FLAG_MUST    0xFFu                   /* the settings that must be the same, or the host refuses */
 /* Bits 8-15: the match's stage + 1 (0: none), the room's --stage (mvc2_bot.c holds it). The two games settle on one:
@@ -684,12 +708,14 @@ uint32_t mvc2_net_build_id(void)
 }
 static uint32_t build_id(void) { return mvc2_net_build_id(); }
 
-/* MVC2_NET_SIMLAG=<ms>[:<jitter ms>], MVC2_NET_SIMLOSS=<percent>: a bad connection, for testing on one PC. */
-static int s_simlag, s_simjit, s_simloss;
+/* MVC2_NET_SIMLAG=<ms>[:<jitter ms>], MVC2_NET_SIMLOSS=<percent>: a bad connection, for testing on one PC.
+ * MVC2_NET_SIMSLOW=<ms>: a slow PC, that much more work in every frame it runs (those run again too). */
+static int s_simlag, s_simjit, s_simloss, s_simslow;
 typedef struct { DWORD due; Pkt k; struct sockaddr_in to; } Delayed;
 static Delayed s_dq[256];
 static int s_dq_n;
 static uint32_t s_simrand = 12345;
+static int sim_slow(void) { return s_simslow; }
 static uint32_t simrand(void) { s_simrand = s_simrand * 1103515245u + 12345u; return s_simrand >> 8; }
 static void net_flush(void)
 {
@@ -800,28 +826,174 @@ void mvc2_net_set_delay_auto(void)
     s_delay_auto = 1;
 }
 
-/* The delay the ping asks for: the one-way trip in frames, rounded (17 ms a frame), 1 to 8. A LAN gets 1, 100 ms of
- * ping 3, 200 ms 6. */
-static int auto_delay_for(uint32_t rtt)
+/* The usual ping: the middle one of the last 31, one every 100 ms. One late packet does not move it. */
+/* Packets lost on the way here, of those sent since the last look (loss_take: in 1000). Late ones, out of order, count
+ * as they come. */
+static uint32_t s_seq_top, s_seq_from, s_seq_got, s_ping_top;
+static void seq_note(uint32_t q)
 {
-    int d = (int)((rtt / 2 + 8) / 17);
+    if (!s_seq_top) s_seq_from = q - 1;
+    if ((int32_t)(q - s_seq_top) > 0 || !s_seq_top) s_seq_top = q;
+    s_seq_got++;
+}
+static int loss_take(void)
+{
+    uint32_t sent = s_seq_top - s_seq_from, got = s_seq_got;
+    s_seq_from = s_seq_top; s_seq_got = 0;
+    return !sent || got >= sent ? 0 : (int)((sent - got) * 1000 / sent);
+}
+static uint32_t s_pings[31], s_pings_n, s_ping_usual;
+static void ping_take(uint32_t r)
+{
+    static DWORD last;
+    uint32_t v[31], i, j, n;
+    if (GetTickCount() - last < 100) return;
+    last = GetTickCount();
+    s_pings[s_pings_n++ % 31] = r;
+    n = s_pings_n < 31 ? s_pings_n : 31;
+    memcpy(v, s_pings, sizeof v);
+    for (i = 1; i < n; i++) { uint32_t x = v[i]; for (j = i; j && v[j - 1] > x; j--) v[j] = v[j - 1]; v[j] = x; }
+    s_ping_usual = v[n / 2];
+}
+
+/* ---- how a fight goes --------------------------------------------------------------------------------------------
+ * Counted in fights only (rollback is on), for the log ("fight:", every 5 s), the room's
+ * server (mvc2_net_quality, mvc2_room.c) and the automatic delay. late: how many
+ * frames after it ran the other player's input for a frame came; 0 in time, below 0 with frames to spare. */
+static struct { uint32_t frames, held, rb, rbf, again, slow_again, plain, slow_plain; int late_n, late_sum, late_max, delay_sum; double ms; } s_q;
+static volatile MvC2NetQuality s_quality;    /* the last 5 s */
+int mvc2_net_quality(MvC2NetQuality *q) { *q = s_quality; return (int)q->n; }
+static double s_q_last;                      /* when the last frame of a fight ran; 0: something else came between */
+static int    s_q_again;                     /* and it ran frames again first */
+#define REDO_MOST  5                         /* of the 7 the rollback window has: the rest is for late packets */
+#define REDO_LEAST 3                         /* a slow PC is spared this much, no more: the other player's buttons count too */
+/* How late the other player's inputs come: what eight of ten frames of the last second stay within. */
+static void late_note(int late)
+{
+    static int8_t v[60];
+    static uint32_t n, last;
+    int c[16] = { 0 }, i, k, sum = 0;
+    if (s_frame - last > 30) { n = 0; s_late_said = LATE_NONE; }      /* a new fight */
+    last = s_frame;
+    v[n++ % 60] = (int8_t)(late < -7 ? -7 : late > 8 ? 8 : late);
+    if (n < 60 || n % 15) return;
+    for (i = 0; i < 60; i++) c[v[i] + 7]++;
+    for (k = 0; k < 15 && (sum += c[k]) < 48; k++) { }
+    s_late_said = k - 7;
+}
+/* Does this PC keep up with the frames it runs again? Looked at every 40 frames that came after a rollback: more of them
+ * slow than of the others, by a fifth: one frame less for it; none to speak of three times in a row: one more. */
+static void redo_look(int again, int slow)
+{
+    static int a, as, p, ps, good;
+    if (again) { a++; as += slow; } else { p++; ps += slow; }
+    if (a < 40) return;
+    if (100 * as / a > (p ? 100 * ps / p : 0) + 20) {
+        good = 0;
+        if (s_can_redo > REDO_LEAST) logf_("this PC is late after rollbacks (%d of %d): asking for %d frames at most", as, a, --s_can_redo);
+    } else if (100 * as / a <= 5) {
+        if (++good >= 3 && s_can_redo < REDO_MOST) { s_can_redo++; good = 0; }
+    } else good = 0;
+    a = as = p = ps = 0;
+}
+static int    s_q_held;                      /* a wait since then: not this PC's own time */
+static void quality_held(void) { if (safe_now(s_frame)) { s_q.held++; s_q_held = 1; } }
+static void quality_frame(int again, uint32_t rbf)
+{
+    double t = now_ms();
+    int late = (int)(s_frame + 1 - s_remote_confirmed);
+    if (!safe_now(s_frame)) { s_q_last = 0; return; }
+    if (s_q_last > 0 && t - s_q_last < 1000) {
+        int slow = t - s_q_last > 22.0;           /* longer than a frame's 16.7 ms: a picture was missed */
+        s_q.ms += t - s_q_last;
+        s_q.frames++;
+        if (s_q_held) { }
+        else if (s_q_again) { s_q.again++; s_q.slow_again += slow; redo_look(1, slow); } else { s_q.plain++; s_q.slow_plain += slow; redo_look(0, slow); }
+    }
+    s_q_last = t; s_q_again = again; s_q_held = 0;
+    if (again) { s_q.rb++; s_q.rbf += rbf; }
+    late_note(late);
+    s_q.late_n++; s_q.late_sum += late; s_q.delay_sum += s_delay;
+    if (late > s_q.late_max) s_q.late_max = late;
+    if (s_q.frames >= 300) {
+        MvC2NetQuality q;
+        static uint32_t n;
+        memset(&q, 0, sizeof q);
+        q.ping = (int)s_ping_usual; q.ping_top = (int)s_ping_top; q.loss = loss_take();
+        q.delay10 = s_q.delay_sum * 10 / s_q.late_n; q.is_auto = s_delay_auto;
+        q.late10 = s_q.late_sum * 10 / s_q.late_n; q.late_top = s_q.late_max;
+        q.rollbacks = (int)s_q.rb; q.redone = (int)s_q.rbf; q.held = (int)s_q.held; q.frames = (int)s_q.frames;
+        q.fps10 = (int)(s_q.frames * 10000.0 / s_q.ms);
+        q.slow = s_q.plain ? (int)(100 * s_q.slow_plain / s_q.plain) : 0;
+        q.slow_redo = s_q.again ? (int)(100 * s_q.slow_again / s_q.again) : 0;
+        q.can_redo = s_can_redo;
+        s_ping_top = 0;
+        q.n = ++n;
+        s_quality = q;
+        logf_("fight: %.1f fps, ping %d ms (most %d), lost %.1f%%, delay %.1f, their input %.1f frames late (most %d), %d rollbacks (%.1f frames), held %d, slow %d%% (after a rollback %d%%), can redo %d",
+              q.fps10 / 10.0, q.ping, q.ping_top, q.loss / 10.0, q.delay10 / 10.0, q.late10 / 10.0, q.late_top, q.rollbacks,
+              q.rollbacks ? (double)q.redone / q.rollbacks : 0.0, q.held, q.slow, q.slow_redo, q.can_redo);
+        memset(&s_q, 0, sizeof s_q);
+    }
+}
+
+/* ---- the automatic delay -----------------------------------------------------------------------------------------
+ * A button pressed here takes the trip to the other PC. The delay (this player feels it) covers a part of the trip; for
+ * the rest the other PC guesses, and runs those frames again when the input comes (they see it). Each PC sets its own.
+ * trip: the frames it takes, from how late this PC's inputs really come to the other one (it says so in every packet),
+ * so an unsteady connection, a PC that is ahead and each direction by itself are all in it. Before the fight there is
+ * only the ping to go by, and the delay is there at once, not a step at a time.
+ * Half the trip each, at most DELAY_FEEL frames of delay. More only for what the other PC cannot run again in time: past
+ * can_redo frames, 5 unless it is too slow for that (redo_look), it would stop and wait, and this one with it. */
+#define DELAY_FEEL 4
+static int auto_delay_for(int trip, int can_redo)
+{
+    int d = (trip + 1) / 2;
+    if (can_redo < REDO_LEAST || can_redo > REDO_MOST) can_redo = REDO_MOST;
+    if (d > DELAY_FEEL) d = DELAY_FEEL;
+    if (d < trip - can_redo) d = trip - can_redo;
     return d < 1 ? 1 : d > 8 ? 8 : d;
 }
 
-/* Auto delay, every 2 s of a session: a step toward what the ping asks for once it has asked twice in a row, so one
- * slow packet does not move it. Each PC may change its own delay at any frame (mvc2_net_local_input). */
+/* Once a frame. */
 static void auto_delay_tick(void)
 {
-    static int want_n, want_last;
-    int want;
+    static uint32_t changed, lower_since;
+    static int in_fight;
+    int fight = safe_now(s_frame), trip, want;
     if (!s_delay_auto || !s_rtt) return;
-    want = auto_delay_for(s_rtt);
-    if (want == s_delay) { want_n = 0; return; }
-    if (want != want_last) { want_last = want; want_n = 0; }
-    if (++want_n < 2) return;
-    want_n = 0;
-    logf_("input delay %d -> %d (auto, ping %u ms) at frame %u", s_delay, s_delay + (want > s_delay ? 1 : -1), s_rtt, s_frame);
-    s_delay += want > s_delay ? 1 : -1;
+    if (!fight || !in_fight || s_peer_late == LATE_NONE) {
+        if (fight && in_fight) return;                    /* the first second of a fight: nothing known yet */
+        in_fight = fight;
+        trip = (int)((s_ping_usual / 2 + 8) / 17) + 1;
+        want = auto_delay_for(trip, s_peer_can_redo);
+        if (want != s_delay && (fight || s_pings_n >= 10)) {
+            if (fight || want > s_delay + 1 || want < s_delay - 1)
+                logf_("input delay %d -> %d (auto, ping %u ms) at frame %u", s_delay, want, s_ping_usual, s_frame);
+            s_delay = want;
+        }
+        changed = s_frame; lower_since = 0;
+        return;
+    }
+    /* What they say is about the last second, and about the delay as it was a trip ago. */
+    if (s_frame - changed < 75 + s_ping_usual / 17) return;
+    trip = s_delay + s_peer_late;
+    /* A game a little ahead of the other finds its inputs that much later, and the other that much earlier: with both
+     * directions taken together it is out. Without it the player behind paid with their buttons for the one ahead. */
+    if (s_late_said != LATE_NONE) {
+        int back = s_peer_delay + s_late_said;
+        trip = (trip + back + 1) / 2;
+    }
+    want = auto_delay_for(trip, s_peer_can_redo);
+    if (want < s_delay) {                                 /* down: only when it has been so for 3 s, one at a time */
+        if (!lower_since) lower_since = s_frame;
+        if (s_frame - lower_since < 180) return;
+        want = s_delay - 1;
+    } else lower_since = 0;
+    if (want == s_delay) return;
+    logf_("input delay %d -> %d (auto, ping %u ms, a trip of %d frames, inputs %d late there and %d here, it can redo %d) at frame %u",
+          s_delay, want, s_ping_usual, trip, s_peer_late, s_late_said, s_peer_can_redo, s_frame);
+    s_delay = want; changed = s_frame; lower_since = 0;
 }
 
 /* ---- getting connected through a lobby room (mvc2_room.c; the server: lobby/mvc2_lobby.c, "UDP") ------------------
@@ -891,14 +1063,15 @@ static void lob_tick(void)
 
 /* The frames whose inputs are neutral on both sides from the start: the delay's, and the first one at least. With a delay
  * of 0 there was none, and in lockstep each game waited for the other's input of frame 0 for good. */
-static uint32_t first_frames(void) { return s_delay > 0 ? (uint32_t)s_delay : 1u; }
+static int s_first_delay = 2;                /* what both PCs started with: the host's (its welcome says it), whatever the delays do since */
+static uint32_t first_frames(void) { return s_first_delay > 0 ? (uint32_t)s_first_delay : 1u; }
 
 static void net_send(int type)
 {
     Pkt k;
     uint32_t last = s_local_next, f;
     memset(&k, 0, sizeof k);
-    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_delay; k.flags = game_flags(); k.match = s_lob_match;
+    k.magic = MAGIC; k.type = (uint32_t)type; k.build = build_id(); k.delay = (uint32_t)s_first_delay; k.flags = game_flags(); k.match = s_lob_match;
     memcpy(k.tmpl, s_tmpl, 4);
     k.frame = s_frame; k.ack = s_remote_confirmed;
     k.first = s_remote_acked;
@@ -910,6 +1083,8 @@ static void net_send(int type)
     k.ts = GetTickCount();
     k.ts_echo = s_peer_ts;
     k.echo_hold = s_peer_ts ? k.ts - s_peer_ts_rx : 0;
+    { static uint32_t seq; k.seq = ++seq; }
+    k.late = s_late_said; k.delay_now = s_delay; k.can_redo = (uint32_t)s_can_redo;
     if (!s_have_peer) return;
     if (s_simloss && (int)(simrand() % 100u) < s_simloss) return;
     if (s_simlag && s_dq_n < 256) {
@@ -948,7 +1123,7 @@ static void net_poll(void)
         s_last_rx = GetTickCount();
         if (k.ts_echo) {
             uint32_t r = s_last_rx - k.ts_echo - k.echo_hold;
-            if (r < 5000) s_rtt = s_rtt ? (s_rtt * 7 + r) / 8 : r;
+            if (r < 5000) { s_rtt = s_rtt ? (s_rtt * 7 + r) / 8 : r; ping_take(r); if (r > s_ping_top) s_ping_top = r; }
         }
         if ((int32_t)(k.ts - s_peer_ts) > 0 || !s_peer_ts) { s_peer_ts = k.ts; s_peer_ts_rx = s_last_rx; }
         if (k.type == P_HELLO && s_is_host) {
@@ -993,10 +1168,10 @@ static void net_poll(void)
                     else logf_("connected through %s:%u", inet_ntoa(from.sin_addr), ntohs(from.sin_port));
                 }
                 s_peer = from;
-                logf_("connected to host, delay %u", k.delay);
-                note("Netplay: player 2, connected (input delay %u)", k.delay);
-                if (k.delay <= 10 && (int)k.delay != s_delay) {   /* the host's delay: neutral first frames again */
-                    s_delay = (int)k.delay;
+                logf_("connected to host, its first delay %u", k.delay);
+                note("Netplay: player 2, connected (input delay %d)", s_delay);
+                if (k.delay <= 10 && (int)k.delay != s_first_delay) {   /* the host's delay: neutral first frames again */
+                    s_first_delay = (int)k.delay;       /* (this player's own delay stays) */
                     for (g = 0; g < 16; g++) s_known[0][g] = s_known[1][g] = 0;
                     for (g = 0; g < first_frames(); g++) { in_set(0, g, 0); in_set(1, g, 0); }
                     s_remote_confirmed = first_frames();
@@ -1010,8 +1185,10 @@ static void net_poll(void)
             continue;
         }
         if (k.type != P_INPUT || !s_connected) continue;
+        seq_note(k.seq);
         if (k.frame > s_remote_frame) s_remote_frame = k.frame;
         s_remote_adv = k.adv;
+        s_peer_late = k.late; s_peer_delay = k.delay_now; s_peer_can_redo = (int)k.can_redo;
         if (k.ack > s_remote_acked) s_remote_acked = k.ack;
         for (f = k.first; f < k.first + k.count && k.count <= 64; f++) {
             if (f < s_remote_confirmed || in_has((int)rp, f)) continue;
@@ -1377,6 +1554,7 @@ static void net_frame(void)
     static double frame_start;                /* when the last frame ran, if nothing held this one since */
     double prev = frame_start;
     int again = 0;
+    uint32_t rbf = 0;
     frame_start = 0;
     net_flush();
     net_poll();
@@ -1428,6 +1606,7 @@ static void net_frame(void)
     if (s_frame >= s_remote_confirmed + (uint32_t)s_maxrb ||
         ((int32_t)(s_frame - s_remote_frame) - s_remote_adv >= 2 && (s_frame % 6) == 0)) {
         s_stats_stall++;
+        quality_held();
         net_send(P_INPUT);
         wait_vblank();
         return;
@@ -1450,7 +1629,7 @@ static void net_frame(void)
                 logf_("rollback from %u to %u crosses a frame that loaded a file", s_frame, from);
             s_stats_rb++;
             again = 1;
-            s_stats_rbframes += s_frame - from;
+            s_stats_rbframes += rbf = s_frame - from;
             for (f = from; f < s_frame; f++) {
                 if (f != from) state_save(f);
                 set_frame_inputs(f);
@@ -1473,7 +1652,6 @@ static void net_frame(void)
         static DWORD last_note;
         if (GetTickCount() - last_note > 2000 && !s_desync) {
             last_note = GetTickCount();
-            auto_delay_tick();
             note("Netplay: player %d, ping %u ms, delay %d%s", s_local_p + 1, s_rtt, net_delay_now(), s_delay_auto ? " (auto)" : "");
         }
     }
@@ -1483,6 +1661,8 @@ static void net_frame(void)
         if (prev > 0 && !again && s_frame - s_last_load >= LOAD_QUIET && s_frame > AUTO_VS_END) mvc2_auto_frame(t - prev);
         frame_start = again ? 0 : t;
     }
+    quality_frame(again, rbf);
+    auto_delay_tick();
     s_capture = 1;
     set_frame_inputs(s_frame);                /* local input of this frame was captured s_delay frames ago */
     run_one(0, s_frame);
@@ -2154,6 +2334,7 @@ void mvc2_net_init(void)
     if ((v = getenv("MVC2_NET_MAXRB")) != NULL) s_maxrb = atoi(v);
     if (s_delay < 0) s_delay = 0;
     if (s_delay > 10) s_delay = 10;
+    s_first_delay = s_delay;
     if (s_maxrb < 1) s_maxrb = 1;
     if (s_maxrb > MAX_RB) s_maxrb = MAX_RB;
     s_turbo = getenv("MVC2_NET_TURBO") != NULL;
@@ -2179,6 +2360,7 @@ void mvc2_net_init(void)
         }
     }
     if ((v = getenv("MVC2_NET_SIMLAG")) != NULL) { s_simlag = atoi(v); if (strchr(v, ':')) s_simjit = atoi(strchr(v, ':') + 1); }
+    if ((v = getenv("MVC2_NET_SIMSLOW")) != NULL) s_simslow = atoi(v);
     if ((v = getenv("MVC2_NET_SIMLOSS")) != NULL) s_simloss = atoi(v);
     s_draw_resim = getenv("MVC2_NET_DRAWRESIM") != NULL;
     s_dump_dir = getenv("MVC2_NET_DUMP");

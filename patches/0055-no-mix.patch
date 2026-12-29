@@ -1,0 +1,69 @@
+diff --git a/src/apu/apu_core.c b/src/apu/apu_core.c
+index a70d9f1..624f83a 100644
+--- a/src/apu/apu_core.c
++++ b/src/apu/apu_core.c
+@@ -1080,6 +1080,7 @@ static void throttle(MCPXAPUState *d)
+  * se_frame - Process one audio frame (VP -> GP -> EP pipeline)
+  * ============================================================ */
+ 
++extern volatile int xbox_apu_no_mix;
+ static void se_frame(MCPXAPUState *d)
+ {
+     mcpx_apu_update_dsp_preference(d);
+@@ -1101,10 +1102,10 @@ static void se_frame(MCPXAPUState *d)
+ 
+     /* Buffer for all mixbins for this frame */
+     float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME];
+-    memset(mixbins, 0, sizeof(mixbins));
++    if (!xbox_apu_no_mix) memset(mixbins, 0, sizeof(mixbins));
+ 
+     mcpx_apu_vp_frame(d, mixbins);
+-    mcpx_apu_dsp_frame(d, mixbins);
++    if (!xbox_apu_no_mix) mcpx_apu_dsp_frame(d, mixbins);
+     mcpx_apu_monitor_frame(d);
+ 
+     d->ep_frame_div++;
+@@ -1146,6 +1147,8 @@ static void apu_irq_stats_line(void)
+ 
+ /* A title's overlay holds the sound here while the game is paused: voices keep their place. */
+ volatile int xbox_apu_hold;
++/* Nobody listens (a bot without a sound device): voices run, end and raise their interrupts, but nothing is mixed. */
++volatile int xbox_apu_no_mix;
+ 
+ /* The title switching the sample counter off for a moment (SECTL XCNTMODE). MvC2 does it as it works its menus,
+  * many times a minute. On the console the counter is off for a few instructions and no frame falls in the gap; here
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 7459b7a..90d7fb1 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -1261,6 +1261,7 @@ static void vp_ring_report(unsigned secs)
+  * Sample fetching from voice buffers
+  * ============================================================ */
+ 
++extern volatile int xbox_apu_no_mix;
+ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+                        int num_samples_requested)
+ {
+@@ -1381,6 +1382,14 @@ static int voice_get_samples(MCPXAPUState *d, uint32_t v, float samples[][2],
+ 
+     int sample_count = 0;
+     hwaddr stat_addr = 0;
++    if (xbox_apu_no_mix && cbo <= ebo) {    /* nobody listens: only the position moves */
++        sample_count = num_samples_requested;
++        if ((uint32_t)sample_count > ebo - cbo + 1)
++            sample_count = (int)(ebo - cbo + 1);
++        memset(samples, 0, (size_t)sample_count * sizeof(samples[0]));
++        cbo += (uint32_t)sample_count;
++        num_samples_requested = sample_count;
++    }
+     for (; (sample_count < num_samples_requested) && (cbo <= ebo);
+          sample_count++, cbo++) {
+         if (sample_count == 0 && s_vstat_on != 0) {
+@@ -1681,6 +1690,7 @@ static void voice_process(MCPXAPUState *d,
+     int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+     if (!active) return;
++    if (xbox_apu_no_mix) return;    /* nobody listens: the voice has moved on, and that is all the title can see */
+ 
+     /* Get volume bins */
+     int bin[8];

@@ -50,8 +50,17 @@
 #include <string.h>
 #include <math.h>
 #include "mvc2_fighters.h"
+#include "mvc2_netquality.h"
 #include "mvc2_room.h"
 #include "mvc2_ui.h"
+#include "../lobby/lobby_version.h"         /* the version, told to the room's server */
+#ifdef __ANDROID__
+#define SYSTEM "Android"
+#elif defined(__linux__)
+#define SYSTEM "Linux"
+#else
+#define SYSTEM "Windows"
+#endif
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -264,6 +273,64 @@ static void watchdog(void)
     restart(extra);
 }
 
+/* How this game is getting on with the other player's ('S', net=), for the server's log: said when the two are connected,
+ * and while they are not, from 5 s on, whenever something changes. What netplay (mvc2_netplay.c) knows is in the log it
+ * writes; only these facts go out, no addresses. Called every so often on the room's or the game's watch thread. */
+static int s_result_sent;                /* below */
+static void quality_report(void)
+{
+    static int n, pad = -1;
+    MvC2NetQuality q;
+    char t[400];
+    int off = mvc2_net_pad_off();
+    if (!s_match_arg || !mvc2_net_session() || s_result_sent) return;
+    if (off != pad) {                                 /* the player's buttons do nothing in the game, and why; or they do again */
+        if (pad >= 0 || off) { snprintf(t, sizeof t, "match=%u\npad=%s", s_match_arg, off == 1 ? "chat" : off == 2 ? "window" : "game"); send_text('S', t); }
+        pad = off;
+    }
+    if (mvc2_net_quality(&q) == n) return;
+    n = q.n;
+    snprintf(t, sizeof t, "match=%u\nping=%d\nptop=%d\nloss=%d\ndelay=%d\nauto=%d\nlate=%d\nltop=%d\nrb=%d\nredone=%d\nheld=%d\nframes=%d\nfps=%d\nslow=%d\nslowrb=%d\nredo=%d",
+             s_match_arg, q.ping, q.ping_top, q.loss, q.delay10, q.is_auto, q.late10, q.late_top, q.rollbacks, q.redone, q.held, q.frames, q.fps10, q.slow, q.slow_redo, q.can_redo);
+    send_text('S', t);
+}
+
+static void net_report(void)
+{
+    extern const char *mvc2_data_dir(void);
+    extern int mvc2_net_waiting(void);
+    static DWORD t0, last;
+    static char said[96];
+    char path[MAX_PATH], line[512], now[96];
+    const char *refused = "", *via = NULL;
+    int addr = 0;
+    FILE *f;
+    quality_report();
+    if (!s_match_arg || !mvc2_net_session() || !strncmp(said, "net=connected", 13)) return;
+    if (!t0) { t0 = last = GetTickCount(); return; }
+    if (GetTickCount() - last < 1000) return;
+    last = GetTickCount();
+    snprintf(path, sizeof path, "%s\\netplay.log", mvc2_data_dir());
+    if ((f = fopen(path, "rb")) == NULL) return;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "lobby: the other player is at", 29)) addr = 1;
+        else if (!strncmp(line, "peer has a different build", 26)) refused = "\nrefused=version";
+        else if (!strncmp(line, "peer has other game settings", 28)) refused = "\nrefused=settings";
+        else if (!strncmp(line, "a game for match", 16) || !strncmp(line, "a host for match", 16)) refused = "\nrefused=match";
+        else if (!strncmp(line, "connected through the lobby server", 34)) via = "relay";
+        else if (!strncmp(line, "connected to host", 17)) { if (!via) via = "direct"; break; }
+        else if (!strncmp(line, "peer ", 5) && strstr(line, " joined")) { via = strstr(line, "relay") ? "relay" : "direct"; break; }
+    }
+    fclose(f);
+    if (via && !mvc2_net_waiting()) snprintf(now, sizeof now, "net=connected\nvia=%s", via);
+    else if (GetTickCount() - t0 < 5000) return;
+    else snprintf(now, sizeof now, "net=waiting\naddr=%d%s", addr, refused);
+    if (!strcmp(now, said)) return;
+    snprintf(said, sizeof said, "%s", now);
+    snprintf(line, sizeof line, "match=%u\n%s", s_match_arg, now);
+    send_text('S', line);
+}
+
 static DWORD WINAPI room_thread(LPVOID unused)
 {
     int backoff = 500;
@@ -295,7 +362,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
             extern void mvc2_buttons_hello(char *out, size_t n);   /* your Button Config (mvc2_buttons.c) */
             char btn[64];
             mvc2_buttons_hello(btn, sizeof btn);
-            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nid=%s\nname=%s\nport=%d%s%s%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
+            snprintf(hello, sizeof hello, "proto=%d\nbuild=%08x\nver=" LOBBY_VERSION "\nsys=" SYSTEM "\nid=%s\nname=%s\nport=%d%s%s%s%s%s", PROTO, mvc2_room_build(), s_id, s_name, s_port,
                      s_token[0] ? "\nresume=" : "", s_token, btn, s_bot_key[0] ? "\nbot=" : "", s_bot_key);
         }
         send_text('H', hello);
@@ -313,6 +380,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
             r = select(0, &rf, &wf, NULL, &tv);
             if (r < 0) break;
             watchdog();
+            net_report();
             if (FD_ISSET(s, &rf)) {
                 int got;
                 if (in_n + 65536 > in_cap) {
@@ -542,6 +610,9 @@ static void on_room(const char *t)
         sscanf(v, "%u %d %d %15s", &s_view.match_id, &s_view.match_p[0], &s_view.match_p[1], st);
         s_view.match_running = !strcmp(st, "running");
     }
+    memset(&s_view.net, 0, sizeof s_view.net);
+    if (kv_get(t, "mnet", v, sizeof v))                  /* how the match's connection is: ping, lost in 1000, both delays in tenths */
+        sscanf(v, "%d %d %d %d", &s_view.net.ping, &s_view.net.loss, &s_view.net.delay[0], &s_view.net.delay[1]);
     s_view.choosing = kv_get(t, "choose", v, sizeof v) && atoi(v) > 0;
     s_view.choose_t = s_view.choosing ? GetTickCount() + (DWORD)atoi(v) * 1000u : 0;
     s_view.nline = 0;
@@ -999,6 +1070,9 @@ static uint32_t s_ib_match;
 static void inputs_keep(const uint8_t *d, size_t n)
 {
     uint32_t id, len = (uint32_t)n;
+#ifdef MVC2_BOT_ONLY
+    return;                                                   /* it never watches */
+#endif
     if (n < 12) return;
     memcpy(&id, d, 4);
     if (id != s_ib_match) { s_ib_match = id; s_ib_n = 0; }
@@ -1051,6 +1125,10 @@ static void bot_from_server(const char *d, size_t n)
     if (!s_bot_key[0] || !b) return;
     b += 2;
     if (kv_get(d, "level", v, sizeof v)) _putenv_s("MVC2_BOT_LEVEL", v);
+    {
+        char ch[200];                                     /* the characters it picks from; none sent: any */
+        _putenv_s("MVC2_BOT_CHARS", kv_get(d, "chars", ch, sizeof ch) ? ch : "");
+    }
     bot_file(path, sizeof path, "bot_brain.txt");
     snprintf(tmp, sizeof tmp, "%s.new", path);
     if ((f = fopen(tmp, "wb")) == NULL) return;
@@ -1423,7 +1501,7 @@ static DWORD WINAPI game_pipe_thread(LPVOID unused)      /* the lobby's messages
 static DWORD WINAPI game_watch_thread(LPVOID unused)
 {
     (void)unused;
-    for (;;) { Sleep(1000); watchdog(); }
+    for (;;) { Sleep(1000); watchdog(); net_report(); }
 }
 /* For the panel's calls in a game (mvc2_panel.c): the pads go to the lobby's letter dial, F2 and T to its panel. */
 int mvc2_room_game_pad(uint32_t b, int playing)
@@ -1512,6 +1590,13 @@ static void start_game(const char *extra)
     LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
     SIZE_T sz = 0;
     int nh = 0, i, ok = 0;
+#ifdef MVC2_BOT_ONLY                                          /* a game runs only for the bot's own matches */
+    if (!strstr(extra, "--lobby-match ")) {
+        s_match_arg = s_watch_arg = 0; s_side_arg = 0;
+        s_next_set = 0; s_fallback[0] = 0; s_fallback_t = 0; s_fallback_play = 0;
+        return;
+    }
+#endif
     s_game_t = GetTickCount();
     win_cover();
     if (!s_cover) { s_cover = 1; s_cover_from = s_cover_t = s_game_t; }
@@ -1640,6 +1725,7 @@ static void lobby_from_game(Msg *m)
         if (m->n >= 5) {
             uint32_t old = s_gpad;
             memcpy(&s_gpad, m->d, 4); s_gplay = m->d[4] & 1; s_gfight = m->d[4] >> 1 & 1;
+            if (s_gplay && s_gfight && (s_gpad & ~old & 0xFFFFFFu)) { extern void mvc2_panel_play(void); mvc2_panel_play(); }   /* in your own fight a press is for the game, not for a chat box left open */
             {   /* the game's device in use, for the prompts: when it changes, or at a press in the game (this window's
                  * own keys count too, in between) */
                 static int last = -1;
