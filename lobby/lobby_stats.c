@@ -9,7 +9,7 @@
  * A match line: {"match","time","length_s","winner" (1 or 2),"result","void" (1 if voided),"p1":{"id","name","report"},
  * "p2":{...}}. The reports are the players' games' key=value lines: winner, and the fight stats, as far as the game
  * reports them: chars (three hex IDs, "13,14,15"), dmg (damage dealt), left (characters left standing), perfect (1),
- * tags, supers, assists, combo (longest), throws.
+ * how (ko, time), life1, life2.
  *
  * Stats are worked out from the file when asked (a room's history is small): wins, losses, streaks, characters and
  * teams with their win rates, the fight stats' totals, head-to-head records, and an Elo rating (start 1500, K 32;
@@ -391,7 +391,7 @@ typedef struct {
     char id[40], name[NAME_LEN + 1];
     double rating;
     int matches, wins, losses, streak, best;
-    long long dmg, dmg_taken, perfects, tags, supers, assists, throws, combo, left;
+    long long dmg, dmg_taken, perfects, left;
     CharStat chars[64];
     int nchars;
     TeamStat teams[32];
@@ -469,12 +469,7 @@ static int stats_compute(const MRec *v, int n, PStat *ps)
             p->dmg += rep_num(rep, "dmg");
             p->dmg_taken += rep_num(m->rep[!k], "dmg");
             p->perfects += won && rep_num(rep, "perfect");
-            p->tags += rep_num(rep, "tags");
-            p->supers += rep_num(rep, "supers");
-            p->assists += rep_num(rep, "assists");
-            p->throws += rep_num(rep, "throws");
             p->left += rep_num(rep, "left");
-            if (rep_num(rep, "combo") > p->combo) p->combo = rep_num(rep, "combo");
             if (rep && kv_get(rep, "chars", chars, sizeof chars) && chars[0]) {
                 char *t = chars, *e;
                 add_team(p, chars, won);
@@ -998,11 +993,6 @@ static void history_get(WebConn *w, const Account *a, const char *what)
                 jkv_int(&b, "dmg", p->dmg, 1);
                 jkv_int(&b, "dmg_taken", p->dmg_taken, 1);
                 jkv_int(&b, "perfects", p->perfects, 1);
-                jkv_int(&b, "tags", p->tags, 1);
-                jkv_int(&b, "supers", p->supers, 1);
-                jkv_int(&b, "assists", p->assists, 1);
-                jkv_int(&b, "throws", p->throws, 1);
-                jkv_int(&b, "combo", p->combo, 1);
                 buf_add(&b, ",\"chars\":[", 10);
                 for (k = 0; k < p->nchars; k++) { snprintf(t, sizeof t, "%s[%d,%d,%d]", k ? "," : "", p->chars[k].ch, p->chars[k].n, p->chars[k].w); buf_add(&b, t, strlen(t)); }
                 buf_add(&b, "],\"teams\":[", 11);

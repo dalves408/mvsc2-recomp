@@ -325,8 +325,7 @@ function playerDetail(d, id, scroll) {
   const pc = (w, n) => n ? Math.round(100 * w / n) + '%' : '–';
   $('pdetail').innerHTML = `<div class="card"><h2>${esc(p.name)}</h2>
     <div class="grid2"><div>Rating <b>${p.rating}</b>${p.provisional ? ' (provisional)' : ''}</div><div>${p.wins} wins, ${p.losses} losses (${pc(p.wins, p.matches)})</div>
-     <div>Streak ${p.streak}, best ${p.best}</div><div>Damage dealt ${p.dmg}, taken ${p.dmg_taken}</div><div>Perfect wins ${p.perfects}</div>
-     <div>Tag-ins ${p.tags} · supers ${p.supers} · assists ${p.assists}</div><div>Throws ${p.throws} · longest combo ${p.combo}</div></div>
+     <div>Streak ${p.streak}, best ${p.best}</div><div>Damage dealt ${p.dmg}, taken ${p.dmg_taken}</div><div>Perfect wins ${p.perfects}</div></div>
     <h2 style="margin-top:14px">Characters</h2><div class="scroll"><table><tr><th>Character</th><th>Matches</th><th>Win %</th></tr>${p.chars.slice().sort((a, b) => b[1] - a[1]).map(c => `<tr><td>${esc(charName(c[0]))}</td><td>${c[1]}</td><td>${pc(c[2], c[1])}</td></tr>`).join('') || '<tr><td colspan="3" class="sub">No character data yet</td></tr>'}</table></div>
     <h2 style="margin-top:14px">Teams</h2><div class="scroll"><table><tr><th>Team</th><th>Matches</th><th>Win %</th></tr>${p.teams.slice().sort((a, b) => b[1] - a[1]).map(t => `<tr><td>${esc(team(t[0]))}</td><td>${t[1]}</td><td>${pc(t[2], t[1])}</td></tr>`).join('') || '<tr><td colspan="3" class="sub">No team data yet</td></tr>'}</table></div>
     <h2 style="margin-top:14px">Head to head</h2><div class="scroll"><table><tr><th>Against</th><th>W</th><th>L</th></tr>${p.h2h.map(h => `<tr><td>${esc(h[1])}</td><td>${h[2]}</td><td>${h[3]}</td></tr>`).join('')}</table></div>

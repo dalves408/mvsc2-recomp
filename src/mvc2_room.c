@@ -342,6 +342,16 @@ static void net_report(void)
     send_text('S', line);
 }
 
+static volatile SOCKET s_live = INVALID_SOCKET;   /* the connection, for mvc2_room_crashed */
+/* This program crashed and its report is written: hang up at once. Windows' own report keeps the process for seconds,
+ * and the room would take it for connected. No lock: the crashed thread may hold it. */
+void mvc2_room_crashed(void)
+{
+    SOCKET s = s_live;
+    s_stop = 1;                                /* no reconnecting */
+    if (s != INVALID_SOCKET) shutdown(s, SD_BOTH);
+}
+
 static DWORD WINAPI room_thread(LPVOID unused)
 {
     int backoff = 500;
@@ -367,6 +377,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
         }
         EnterCriticalSection(&s_lock);
         s_out_n = 0;
+        s_live = s;
         s_connected = 1;
         LeaveCriticalSection(&s_lock);
         {
@@ -436,6 +447,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
         if (s_stop && s_out_n) { u_long nb = 0; ioctlsocket(s, FIONBIO, &nb); send(s, (const char *)s_out, (int)s_out_n, 0); }
         s_connected = 0;
         s_out_n = 0;
+        s_live = INVALID_SOCKET;
         LeaveCriticalSection(&s_lock);
         closesocket(s);
         free(in);

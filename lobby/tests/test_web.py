@@ -106,7 +106,7 @@ def play(a, b, winner, chars1='13,14,15', chars2='17,16,06', dmg1=300, dmg2=200)
     b.wait('G')
     m = int(dict(l.split('=', 1) for l in g.decode().split('\n'))['match'])
     for p, ch, d1 in ((a, chars1, dmg1), (b, chars2, dmg2)):
-        p.send('M', 'match=%d\nwinner=%d\nchars=%s\ndmg=%d\nperfect=0\ntags=2' % (m, winner, ch, d1))
+        p.send('M', 'match=%d\nwinner=%d\nchars=%s\ndmg=%d\nperfect=0\nleft=2' % (m, winner, ch, d1))
     a.wait('X'); b.wait('X')
     time.sleep(0.2)
     return m
