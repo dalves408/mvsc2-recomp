@@ -10,6 +10,7 @@ each step it prints the spectator delay, the chat delay, lost frames, the bandwi
 server it started) the server's CPU and memory.
 """
 import argparse, asyncio, os, shutil, statistics, struct, subprocess, sys, tempfile, time
+import wait_up
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--server')
@@ -143,7 +144,7 @@ async def main():
         data = tempfile.mkdtemp(prefix='mvc2lobby_load_')
         srv = subprocess.Popen([args.server, '--data', data, '--port', str(args.port)], stdin=subprocess.PIPE,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
-        time.sleep(0.8)
+        wait_up.port(args.port)
         srv.stdin.write('set test_unlimited 1\n')
         srv.stdin.flush()
         try:

@@ -308,7 +308,7 @@ static void draw_dial(HDC dc, int x, int y, int d)
                 SetTextColor(dc, q == 3 && KEYC == XBC ? UI_BOX : UI_WHITE);
             } else
                 SetTextColor(dc, i % 2 ? UI_WHITE : UI_TEXT);
-            DrawTextA(dc, t, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            ui_drawtext(dc, t, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
     }
     SelectObject(dc, of);
@@ -521,7 +521,7 @@ static void draw_chat(HDC dc, const RECT *area)
         int h;
         if (c->deleted) continue;
         snprintf(line, sizeof line, "%s: %s", c->name, c->text);
-        DrawTextA(dc, line, -1, &r, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        ui_drawtext(dc, line, -1, &r, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
         h = r.bottom - r.top + ui_px(&s_f, 4);
         y -= h;
         r.top = y; r.bottom = y + h; r.left = area->left; r.right = area->right;
@@ -536,11 +536,11 @@ static void draw_chat(HDC dc, const RECT *area)
             /* players white (their names blue-grey), the room's lines yellow, the operator's (Admin) a light red with a
              * strong red name, so they stand out from both */
             SetTextColor(dc, c->admin ? ADMIN_TEXT : c->from ? UI_WHITE : UI_YELLOW);
-            DrawTextA(dc, line, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+            ui_drawtext(dc, line, -1, &r, DT_WORDBREAK | DT_NOPREFIX);
             nr.right = nr.left + nw;
             nr.bottom = nr.top + (r.bottom - r.top > 0 ? ui_px(&s_f, 22) : 0);
             SetTextColor(dc, c->admin ? ADMIN_NAME : c->from ? UI_EDGE : UI_YELLOW);
-            DrawTextA(dc, nm, -1, &nr, DT_SINGLELINE | DT_NOPREFIX | DT_TOP);
+            ui_drawtext(dc, nm, -1, &nr, DT_SINGLELINE | DT_NOPREFIX | DT_TOP);
         }
     }
     SelectObject(dc, old);
@@ -578,7 +578,7 @@ static void paint(HDC dc, int w, int h)
     if (s_v.refused[0]) {                                       /* why, in full */
         HGDIOBJ of = SelectObject(dc, s_f.fine);
         RECT m = row;
-        DrawTextA(dc, t, -1, &m, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        ui_drawtext(dc, t, -1, &m, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
         SelectObject(dc, of);
         row.bottom = row.top + (m.bottom - m.top) + ui_px(&s_f, 4);
         ui_text(dc, s_f.fine, UI_RED_HOT, &row, t, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
@@ -599,7 +599,7 @@ static void paint(HDC dc, int w, int h)
             int ta = mvc2_room_trouble(a), tb = mvc2_room_trouble(b), ih = ui_px(&s_f, 18), cy = (row.top + row.bottom) / 2, gap = ui_px(&s_f, 8);
             SIZE sz;
             HGDIOBJ of = SelectObject(dc, s_f.head);
-            GetTextExtentPoint32A(dc, t, (int)strlen(t), &sz);
+            ui_extent(dc, t, (int)strlen(t), &sz);
             SelectObject(dc, of);
             if (ta) ui_trouble_icons(dc, (row.left + row.right - sz.cx) / 2 - gap - ui_trouble_icons(dc, 0, 0, ih, ta, 0), cy, ih, ta, 1);
             if (tb) ui_trouble_icons(dc, (row.left + row.right + sz.cx) / 2 + gap, cy, ih, tb, 1);
@@ -772,33 +772,45 @@ chat:
     }
 }
 
+/* The chat box takes any letters: on Windows its messages have to stay wide all the way. */
+#ifdef _WIN32
+#define EDIT_CALL     CallWindowProcW
+#define EDIT_SETPTR   SetWindowLongPtrW
+#define EDIT_GET      GetMessageW
+#define EDIT_DISPATCH DispatchMessageW
+#else
+#define EDIT_CALL     CallWindowProcA
+#define EDIT_SETPTR   SetWindowLongPtrA
+#define EDIT_GET      GetMessageA
+#define EDIT_DISPATCH DispatchMessageA
+#endif
 static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_KEYDOWN) mvc2_prompt_key(); else if (m == WM_LBUTTONDOWN) mvc2_prompt_click();   /* typing: the keyboard's prompts */
     if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_ESCAPE)) {
         if (w == VK_RETURN) {
             char t[400];
-            GetWindowTextA(h, t, sizeof t);
+            ui_window_text(h, t, sizeof t);
 #ifdef __ANDROID__
             if (s_v.refused[0] || !s_v.connected) { InvalidateRect(s_wnd, NULL, FALSE); return 0; }    /* nobody to send it to: it stays */
 #endif
             if (t[0]) mvc2_room_chat(t);
-            SetWindowTextA(h, "");
+            ui_set_window_text(h, "");
         }
         SetFocus(s_parent);
         return 0;
     }
     if (m == WM_CHAR && (w == '\r' || w == 27)) return 0;      /* no beep */
-    return CallWindowProcA(s_edit_proc, h, m, w, l);
+    return EDIT_CALL(s_edit_proc, h, m, w, l);
 }
 
 static LRESULT CALLBACK panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_CREATE:
-        s_edit = CreateWindowExA(0, "EDIT", "", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, h, (HMENU)(INT_PTR)ID_EDIT, NULL, NULL);
+        s_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, h, (HMENU)(INT_PTR)ID_EDIT, NULL, NULL);
         SendMessageA(s_edit, EM_LIMITTEXT, 300, 0);
-        s_edit_proc = (WNDPROC)SetWindowLongPtrA(s_edit, GWLP_WNDPROC, (LONG_PTR)edit_proc);
+        s_edit_proc = (WNDPROC)EDIT_SETPTR(s_edit, GWLP_WNDPROC, (LONG_PTR)edit_proc);
         s_edit_bg = CreateSolidBrush(UI_BOX);
         SetTimer(h, 1, 100, NULL);
         return 0;
@@ -910,7 +922,7 @@ static DWORD WINAPI panel_thread(LPVOID unused)
     SetWindowLongPtrA(s_parent, GWL_STYLE, GetWindowLongPtrA(s_parent, GWL_STYLE) | WS_CLIPCHILDREN);
     layout();
     fprintf(stderr, "[PANEL] room panel on (F2 hides it)\n");
-    while (GetMessageA(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    while (EDIT_GET(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); EDIT_DISPATCH(&msg); }
     return 0;
 }
 

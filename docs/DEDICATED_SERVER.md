@@ -154,6 +154,7 @@ These settings are read on the **first run only**. After that, change them on th
 | `MVC2_LOBBY_WEB_PORT` | The web page's port (7401) |
 | `MVC2_LOBBY_WEB_ACCESS` | Who can open the web page: `local`, `lan`, `vpn` or `lan+vpn` |
 | `MVC2_LOBBY_ADMIN_PASSWORD` | The operator's first password, instead of a random one in the log |
+| `MVC2_LOBBY_BIND` | Answer on this one address of the computer only (from the version after 1.1.3) |
 
 To build the image yourself, from a copy of this repository:
 

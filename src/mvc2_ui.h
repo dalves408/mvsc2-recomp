@@ -45,6 +45,13 @@ void ui_text(HDC dc, HFONT font, COLORREF color, const RECT *r, const char *s, U
 /* A heavy heading with a drop shadow (the guide's yellow "MOVES LIST"). */
 void ui_heading(HDC dc, HFONT font, COLORREF color, const RECT *r, const char *s, UINT fmt, int shadow);
 int  ui_text_w(HDC dc, HFONT font, const char *s);
+/* GDI's own calls, for UTF-8 text (n < 0: all of it), and a window's title or an edit box's text the same way. */
+BOOL ui_extent(HDC dc, const char *s, int n, SIZE *sz);
+BOOL ui_textout(HDC dc, int x, int y, const char *s, int n);
+int  ui_drawtext(HDC dc, const char *s, int n, RECT *r, UINT fmt);
+void ui_window_text(HWND h, char *s, int cap);
+void ui_set_window_text(HWND h, const char *s);
+void ui_utf8(char *s, size_t cap);     /* s, if it is not UTF-8: from this PC's code page */
 
 /* The top: a white strip with red type across the band, the title in yellow under it at the left, tabs after the
  * title. tab_rects gets each tab's rectangle; tabs may be NULL. */

@@ -769,6 +769,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
     mvc2_diag_build_line();
     video_line("at the crash");
     mvc2_diag_flush();
+    { extern void mvc2_room_crashed(void); mvc2_room_crashed(); }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

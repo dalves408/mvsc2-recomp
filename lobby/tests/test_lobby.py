@@ -5,6 +5,7 @@
 Starts the server with an empty data folder, runs the scenarios against it, and stops it.
 """
 import os, queue, shutil, socket, struct, subprocess, sys, tempfile, threading, time, json
+import wait_up
 
 EXE = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 7499
@@ -116,8 +117,8 @@ def inputs(match, first, count, fb=4):
 def main():
     data = tempfile.mkdtemp(prefix='mvc2lobby_')
     with open(os.path.join(data, 'lobby.ini'), 'w') as f:       # the next match at once; leaving early loses too
-        f.write('winner_secs=0\nearly_leave_secs=0\nchat_burst=5\nchat_window=5\narcade_rules=1\nport=%d\n' % PORT)
-    srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        f.write('winner_secs=0\nearly_leave_secs=0\nchat_burst=5\nchat_window=5\narcade_rules=2\nport=%d\n' % PORT)
+    srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], env=dict(os.environ, MVC2_LOBBY_BIND='127.0.0.1'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, bufsize=1)
     out = []
     threading.Thread(target=lambda: [out.append(l) for l in srv.stdout], daemon=True).start()
@@ -127,7 +128,7 @@ def main():
         srv.stdin.flush()
         time.sleep(0.3)
 
-    time.sleep(0.8)
+    wait_up.line(out, ' on port ')
     try:
         print('joining')
         a, b, c = Client('Ana'), Client('Ben'), Client('Cal')
@@ -334,8 +335,8 @@ def main():
               'a spectator coming back gets the match from its first frame')
 
         print('UDP: registration, relay')
-        check(g.get('auto') == '1' and g.get('unlock') == '1' and g.get('rules') == '1',
-              "a match start carries the room's rules (unlock, arcade rules, auto)")
+        check(g.get('auto') == '1' and g.get('unlock') == '1' and g.get('rules') == '2',
+              "a match start carries the room's rules (unlock, fight rules, auto)")
         srv_addr = ('127.0.0.1', PORT)
         side_a = g.get('side')
         tok1, tok2 = (wa['token'], wb['token']) if side_a == '1' else (wb['token'], wa['token'])

@@ -23,7 +23,7 @@ static void net_text(int why, const char *p1, const char *p2, char *out, size_t 
     case NW_SILENT:      snprintf(out, n, "%s's game was running but nothing from %s's seems to reach it: their firewall or network probably blocks incoming UDP", a, b); break;
     case NW_NOT_THROUGH: snprintf(out, n, "the server's answers reached %s's game, but nothing from %s's did", a, b); break;
     case NW_VERSION:     snprintf(out, n, "%s's game refused %s's: a different version of the game", a, b); break;
-    case NW_SETTINGS:    snprintf(out, n, "%s's game refused %s's: different game settings (Unlock everything or Arcade rules)", a, b); break;
+    case NW_SETTINGS:    snprintf(out, n, "%s's game refused %s's: different game settings (Unlock everything or Fight rules)", a, b); break;
     case NW_OTHER_MATCH: snprintf(out, n, "%s's game refused %s's: it was for another match", a, b); break;
     case NW_STOPPED:     snprintf(out, n, "%s's game stopped before the two were connected", a); break;
     case NW_NEITHER:     snprintf(out, n, "neither game reached the server over UDP: still starting, or UDP to this server is blocked"); break;
@@ -39,11 +39,16 @@ static const char *net_version(const Client *c)
 }
 
 /* A game's own word: 'S' with net=waiting (addr=1: the server's answers reach it; refused=version|settings|match) or
- * net=connected (via=direct|relay). */
+ * net=connected (via=direct|relay), or net=lost (15 s of silence in a match: match_lost_tick). */
 static void net_report(int side, const char *text)
 {
     char v[32];
     if (!kv_get(text, "net", v, sizeof v)) return;
+    if (!strcmp(v, "lost")) {
+        if (!g_m.t_lost) logf_("match %u: %s's game hears nothing from the other one any more", g_m.id, g_m.name[side]);
+        if (!g_m.t_lost) g_m.t_lost = now_ms();
+        return;
+    }
     if (!strcmp(v, "connected")) g_m.rp[side] = 2;
     else if (!strcmp(v, "waiting")) g_m.rp[side] = 1;
     else return;

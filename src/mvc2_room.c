@@ -21,7 +21,7 @@
  * partition files until then). A game that does not answer within 25 s is ended and the lobby starts the next one
  * itself. While the game shows, a banner over its top names player 1 and player 2 (banner_tick). The connection to the server stays: the room never sees the player leave. The command line the
  * game is started with adds:
- *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 --rules 0|1 [--lobby-auto 0|1]
+ *   --lobby <address> --lobby-token <token> [--lobby-match <id> | --lobby-watch <id>] --unlock 0|1 --rules 0|1|2 [--lobby-auto 0|1]
  *   [--stage 0-16: the match's stage, the server's stages setting] [--buttons <p1>,<p2>: the two seats' Button Configs,
  *   mvc2_buttons.c]
  *   (a match: the menus walked to Versus' character select), --lobby-after <pid of the game before>, and --host <port>
@@ -77,7 +77,7 @@ extern uint32_t mvc2_net_confirmed(void);
 extern void mvc2_net_watch_feed(uint32_t first, uint32_t count, const uint8_t *d);
 extern void mvc2_net_title(const char *s);
 extern void mvc2_unlocks_force(int on);
-extern void mvc2_rules_force(int on);
+extern void mvc2_rules_force(int v);
 
 #define PROTO     1
 #define MAX_MSG   (4u << 20)
@@ -88,7 +88,8 @@ static char s_token[40];                   /* from the welcome; carried across r
 static uint32_t s_match_arg, s_watch_arg;  /* the match this game was started for, as a player or a spectator */
 static int  s_side_arg;                    /* 1 or 2: this game's side in s_match_arg */
 static int  s_unlock = -1;
-static int  s_rules = -1;                    /* the match's arcade rules, from the server (--rules) */
+static int  s_rules = -1;                    /* the match's fight rules (mvc2_rules.c), from the server (--rules) */
+static const char *rules_arg(int v) { return v == 1 ? " --rules 1" : v == 2 ? " --rules 2" : " --rules 0"; }
 static int  s_stage_arg = -1;                /* the match's stage from the server (--stage), -1: the game's own pick */
 static int  s_auto_arg;                    /* --lobby-auto 1: walk the menus to the character select (mvc2_netplay.c) */
 static volatile DWORD s_main_tick;         /* when the game's thread last ran a frame (the watchdog) */
@@ -272,7 +273,7 @@ static void watchdog(void)
     logf_("the game has run no frame for %lu s: starting it again", (GetTickCount() - t) / 1000);
     snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s%s%s", s_server, s_token, s_unlock >= 0 ? " --unlock " : "",
              s_unlock > 0 ? "1" : s_unlock == 0 ? "0" : "");
-    if (s_rules >= 0) strncat(extra, s_rules ? " --rules 1" : " --rules 0", sizeof extra - strlen(extra) - 1);
+    if (s_rules >= 0) strncat(extra, rules_arg(s_rules), sizeof extra - strlen(extra) - 1);
     restart(extra);
 }
 
@@ -282,10 +283,17 @@ static void watchdog(void)
 static int s_result_sent;                /* below */
 static void quality_report(void)
 {
+    extern int mvc2_net_lost(void);
     static int n, pad = -1;
     MvC2NetQuality q;
     char t[400];
     int off = mvc2_net_pad_off();
+    static int lost_said;
+    if (s_match_arg && !s_result_sent && !lost_said && mvc2_net_lost()) {   /* the other game went silent: this one goes on alone */
+        lost_said = 1;
+        snprintf(t, sizeof t, "match=%u\nnet=lost", s_match_arg);
+        send_text('S', t);
+    }
     if (!s_match_arg || !mvc2_net_session() || s_result_sent) return;
     if (off != pad) {                                 /* the player's buttons do nothing in the game, and why; or they do again */
         if (pad >= 0 || off) { snprintf(t, sizeof t, "match=%u\npad=%s", s_match_arg, off == 1 ? "chat" : off == 2 ? "window" : "game"); send_text('S', t); }
@@ -334,6 +342,16 @@ static void net_report(void)
     send_text('S', line);
 }
 
+static volatile SOCKET s_live = INVALID_SOCKET;   /* the connection, for mvc2_room_crashed */
+/* This program crashed and its report is written: hang up at once. Windows' own report keeps the process for seconds,
+ * and the room would take it for connected. No lock: the crashed thread may hold it. */
+void mvc2_room_crashed(void)
+{
+    SOCKET s = s_live;
+    s_stop = 1;                                /* no reconnecting */
+    if (s != INVALID_SOCKET) shutdown(s, SD_BOTH);
+}
+
 static DWORD WINAPI room_thread(LPVOID unused)
 {
     int backoff = 500;
@@ -359,6 +377,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
         }
         EnterCriticalSection(&s_lock);
         s_out_n = 0;
+        s_live = s;
         s_connected = 1;
         LeaveCriticalSection(&s_lock);
         {
@@ -428,6 +447,7 @@ static DWORD WINAPI room_thread(LPVOID unused)
         if (s_stop && s_out_n) { u_long nb = 0; ioctlsocket(s, FIONBIO, &nb); send(s, (const char *)s_out, (int)s_out_n, 0); }
         s_connected = 0;
         s_out_n = 0;
+        s_live = INVALID_SOCKET;
         LeaveCriticalSection(&s_lock);
         closesocket(s);
         free(in);
@@ -702,7 +722,9 @@ static int      s_max_hp[2];
 static void match_frame(void)
 {
     Mvc2Fighter f;
-    int p, m, hp[2] = { 0, 0 }, alive[2] = { 0, 0 }, chars[2][3], w = 0;
+    int p, m, hp[2] = { 0, 0 }, alive[2] = { 0, 0 }, chars[2][3], w = 0;     /* w: 1 or 2 has won, DRAW, 0 not over */
+    enum { DRAW = 3 };
+    static int clock_ran;
     uint8_t timer;
     int watching = s_watch_arg && mvc2_net_watching();
     static uint32_t seen;
@@ -713,7 +735,7 @@ static void match_frame(void)
     fn = mvc2_net_frame_now();
     adv = fn - seen;
     seen = fn;
-    if (!mvc2_match_on()) { s_res_hold = 0; return; }
+    if (!mvc2_match_on()) { s_res_hold = 0; clock_ran = 0; return; }
     if (!adv && s_res_hold < 30) return;
     if (!s_running_sent && !watching) {
         char t[64];
@@ -745,9 +767,11 @@ static void match_frame(void)
     }
     if (s_vs_frames < 120 || !s_max_hp[0] || !s_max_hp[1]) return;   /* the match's start: health still filling in */
     timer = GP(MVC2_TIMER)[0];
+    if (timer) clock_ran = 1;
     if (alive[0] && !alive[1]) w = 1;
     else if (alive[1] && !alive[0]) w = 2;
-    else if (alive[0] && alive[1] && timer == 0) w = hp[0] > hp[1] ? 1 : hp[1] > hp[0] ? 2 : 0;
+    else if (!alive[0]) w = clock_ran ? DRAW : 0;                    /* a double K.O. */
+    else if (timer == 0) w = hp[0] > hp[1] ? 1 : hp[1] > hp[0] ? 2 : clock_ran ? DRAW : 0;
     if (!w || w != s_res_winner) { s_res_winner = w; s_res_hold = 0; return; }
     if (s_res_hold < 30) {                                           /* held for 30 frames: no rollback can undo it */
         s_res_hold += (int)adv;
@@ -768,7 +792,8 @@ static void match_frame(void)
         upload_flush();
     }
     if (watching) {                                                  /* a spectator: the same result, for the log */
-        logf_("watched match %u: player %d wins (health %d to %d) at frame %u", s_watch_arg, w, hp[0], hp[1], s_res_frame);
+        if (w == DRAW) logf_("watched match %u: a draw (health %d to %d) at frame %u", s_watch_arg, hp[0], hp[1], s_res_frame);
+        else logf_("watched match %u: player %d wins (health %d to %d) at frame %u", s_watch_arg, w, hp[0], hp[1], s_res_frame);
         s_result_sent = 1;
         return;
     }
@@ -781,12 +806,13 @@ static void match_frame(void)
             if (hp[p] > 0 && !life[p]) life[p] = 1;
         }
         snprintf(t, sizeof t, "match=%u\nwinner=%d\nchars=%02x,%02x,%02x\ndmg=%d\nleft=%d\nperfect=%d\nfight=%u\nhow=%s\nlife1=%d\nlife2=%d",
-                 s_match_arg, w, chars[me][0] & 0xFF, chars[me][1] & 0xFF, chars[me][2] & 0xFF, 3 * MVC2_HEALTH_MAX - hp[opp], left,
-                 w == s_side_arg && hp[me] == 3 * MVC2_HEALTH_MAX, s_res_frame - s_vs_start, alive[2 - w] ? "time" : "ko",
+                 s_match_arg, w == DRAW ? 0 : w, chars[me][0] & 0xFF, chars[me][1] & 0xFF, chars[me][2] & 0xFF, 3 * MVC2_HEALTH_MAX - hp[opp], left,
+                 w == s_side_arg && hp[me] == 3 * MVC2_HEALTH_MAX, s_res_frame - s_vs_start, alive[w == DRAW ? 0 : 2 - w] ? "time" : "ko",
                  life[0], life[1]);
         send_text('M', t);
         s_result_sent = 1;
-        logf_("match %u: player %d wins (health %d to %d) at frame %u", s_match_arg, w, hp[0], hp[1], s_res_frame);
+        if (w == DRAW) logf_("match %u: a draw (health %d to %d) at frame %u", s_match_arg, hp[0], hp[1], s_res_frame);
+        else logf_("match %u: player %d wins (health %d to %d) at frame %u", s_match_arg, w, hp[0], hp[1], s_res_frame);
     }
 }
 
@@ -860,8 +886,10 @@ static DWORD s_pending_t;
 /* A game shows the game's own finish before it starts again: the K.O. or the time over, 5 s after the result (which
  * held half a second); then the room's winner screen says who won and how. */
 #define FINISH_MS 5000
+static DWORD s_off_t;                    /* when the server ended this game's match without a result: the other one left, or was lost */
 static int finish_shown(void)
 {
+    if (s_off_t) return 1;                                   /* no finish will come */
     if (!s_result_sent) return !s_match_arg;   /* a spectator's game that missed the result: when it has played what it has */
     return !mvc2_match_on() || GetTickCount() - s_res_t >= FINISH_MS;
 }
@@ -900,6 +928,12 @@ static void over_frame(void)
         extern void mvc2_frame_grab_request(void);
         grabbed = 1;
         mvc2_frame_grab_request();
+    }
+    if (s_role == ROLE_GAME && s_off_t && !s_pending[0] && GetTickCount() - s_off_t > 3000) {   /* and nobody is next: back to the room */
+        char idle[700];
+        idle_extra(idle, sizeof idle);
+        restart(idle);
+        return;
     }
     if (s_role != ROLE_GAME || !s_result_sent || s_pending[0]) return;
     if (!s_over) {
@@ -1096,6 +1130,31 @@ static void inputs_keep(const uint8_t *d, size_t n)
 }
 static void lobby_to_game(char type, const void *d, size_t n);
 /* A match's 'G' or 'V': the two seats' Button Configs (b1, b2) as the game's --buttons, or nothing (an older server). */
+/* What a server says ends up on the next game's command line: a value may hold only what an address or a token is made
+ * of, or it is dropped, and a number is one, within its limits. Else a server could add switches of its own. */
+static int plain(const char *s)
+{
+    if (!*s) return 0;
+    for (; *s; s++) if (!isalnum((unsigned char)*s) && !strchr(".:-_[]%", *s)) return 0;
+    return 1;
+}
+static int kv_num(const char *t, const char *key, int none, int lo, int hi)
+{
+    char v[24];
+    int n;
+    if (!kv_get(t, key, v, sizeof v)) return none;
+    n = atoi(v);
+    return n < lo ? lo : n > hi ? hi : n;
+}
+static void buttons_arg(const char *t, char *out, size_t n);
+static void match_args(const char *t, char *out, size_t n)   /* what 'G' and 'V' have in common */
+{
+    char btn[40], pause[24] = "";
+    if (kv_get(t, "pause", btn, sizeof btn)) snprintf(pause, sizeof pause, " --pause %d", kv_num(t, "pause", 30, 5, 300));   /* the longest pause (pause_secs) */
+    buttons_arg(t, btn, sizeof btn);
+    snprintf(out, n, " --unlock %d --stage %d%s%s%s", kv_num(t, "unlock", 1, 0, 1), kv_num(t, "stage", -1, -1, 16),
+             rules_arg(kv_num(t, "rules", 0, 0, 2)), pause, btn);
+}
 static void buttons_arg(const char *t, char *out, size_t n)
 {
     char b1[16], b2[16];
@@ -1172,6 +1231,7 @@ static void on_message(Msg *m)
     switch (m->type) {
     case 'W':
         kv_get(t, "token", s_token, sizeof s_token);
+        if (!plain(s_token)) s_token[0] = 0;
         s_view.you = kv_get(t, "you", v, sizeof v) ? atoi(v) : 0;
         kv_get(t, "name", s_view.you_name, sizeof s_view.you_name);
         kv_get(t, "room", s_view.room, sizeof s_view.room);
@@ -1206,26 +1266,18 @@ static void on_message(Msg *m)
     case 'N': pl_names(t); break;                           /* a game: its match's names, from the lobby */
     case 'G': {                                             /* this game plays the next match */
         pl_names(t);
-        char role[8], peer[128], extra[700], unlock[8], autovs[8], stage[8], btn[40];
+        char role[8], peer[128], extra[700], common[160];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
-        int side = kv_get(t, "side", v, sizeof v) ? atoi(v) : 0;
+        int side = kv_num(t, "side", 0, 0, 2);
         if (!id || id == s_match_arg) break;               /* the match this game was started for */
         kv_get(t, "role", role, sizeof role);
         kv_get(t, "peer", peer, sizeof peer);
-        if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
-        if (!kv_get(t, "auto", autovs, sizeof autovs)) snprintf(autovs, sizeof autovs, "0");
-        if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
-        if (!strcmp(role, "host"))
-            snprintf(extra, sizeof extra, "--host %d --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
-                     s_port, s_server, s_token, id, side, unlock, autovs, atoi(stage));
-        else
-            snprintf(extra, sizeof extra, "--join %s --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --unlock %s --lobby-auto %s --stage %d",
-                     peer, s_server, s_token, id, side, unlock, autovs, atoi(stage));
-        strncat(extra, kv_get(t, "rules", v, sizeof v) && atoi(v) ? " --rules 1" : " --rules 0", sizeof extra - strlen(extra) - 1);
-        if (kv_get(t, "pause", v, sizeof v))                /* the longest pause (pause_secs) */
-            snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --pause %d", atoi(v));
-        buttons_arg(t, btn, sizeof btn);
-        strncat(extra, btn, sizeof extra - strlen(extra) - 1);
+        match_args(t, common, sizeof common);
+        if (!strcmp(role, "host")) snprintf(extra, sizeof extra, "--host %d", s_port);
+        else if (plain(peer)) snprintf(extra, sizeof extra, "--join %s", peer);
+        else { logf_("match %u: the server's address for the other player is no address", id); break; }
+        snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --lobby \"%s\" --lobby-token %s --lobby-match %u --lobby-side %d --lobby-auto %d%s",
+                 s_server, s_token, id, side, kv_num(t, "auto", 0, 0, 1), common);
         logf_("match %u: playing as player %d", id, side);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 1); break; }
         upload_flush();
@@ -1234,18 +1286,11 @@ static void on_message(Msg *m)
     }
     case 'V': {                                             /* a match starts (or is on): watch it from its first frame */
         pl_names(t);
-        char extra[700], unlock[8], stage[8], btn[40];
+        char extra[700], common[160];
         uint32_t id = kv_get(t, "match", v, sizeof v) ? (uint32_t)strtoul(v, NULL, 10) : 0;
         if (!id || id == s_watch_arg || id == s_match_arg) break;
-        if (!kv_get(t, "unlock", unlock, sizeof unlock)) snprintf(unlock, sizeof unlock, "1");
-        if (!kv_get(t, "stage", stage, sizeof stage)) snprintf(stage, sizeof stage, "-1");
-        snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u --unlock %s --stage %d", s_server, s_token, id, unlock,
-                 atoi(stage));
-        strncat(extra, kv_get(t, "rules", v, sizeof v) && atoi(v) ? " --rules 1" : " --rules 0", sizeof extra - strlen(extra) - 1);
-        if (kv_get(t, "pause", v, sizeof v))                /* the longest pause (pause_secs) */
-            snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " --pause %d", atoi(v));
-        buttons_arg(t, btn, sizeof btn);
-        strncat(extra, btn, sizeof extra - strlen(extra) - 1);
+        match_args(t, common, sizeof common);
+        snprintf(extra, sizeof extra, "--lobby \"%s\" --lobby-token %s --lobby-watch %u%s", s_server, s_token, id, common);
         logf_("match %u starts: watching", id);
         if (s_role == ROLE_LOBBY) { lobby_next(m, extra, 0); break; }
         restart_soon(extra, 0);
@@ -1267,6 +1312,11 @@ static void on_message(Msg *m)
         logf_("match %u is over: %s, winner %s", id, r, kv_get(t, "winner", v, sizeof v) ? v : "?");
         s_view.last_match = id;
         snprintf(s_view.last_result, sizeof s_view.last_result, "%s", t);
+        if (s_role == ROLE_LOBBY && id && id == s_match_arg) lobby_to_game('X', m->d, m->n);   /* its game too */
+        if (s_role == ROLE_GAME && id && id == s_match_arg && !s_result_sent && strcmp(r, "ok") && strcmp(r, "draw")) {
+            s_off_t = GetTickCount();
+            if (!s_off_t) s_off_t = 1;
+        }
         if (s_role == ROLE_LOBBY && kv_get(t, "winner", v, sizeof v) && (atoi(v) == 1 || atoi(v) == 2)) {
             s_win.winner = atoi(v);
             s_win.match = id;
@@ -1282,7 +1332,7 @@ static void on_message(Msg *m)
         }
 #ifdef MVC2_BOT_ONLY
         /* Cancelled, or the other one left: the bot's game has no result of its own to end on, and would play on alone. */
-        if (s_role == ROLE_LOBBY && strcmp(r, "ok")) bot_game_end(id);
+        if (s_role == ROLE_LOBBY && strcmp(r, "ok") && strcmp(r, "draw")) bot_game_end(id);
 #endif
         s_view.seq++;
         break;
@@ -1412,7 +1462,7 @@ void mvc2_room_init(void)
         else if (!_stricmp(a, "--lobby-watch")) { s_watch_arg = (uint32_t)strtoul(n, NULL, 10); i++; }
         else if (!_stricmp(a, "--lobby-side")) { s_side_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--unlock")) { s_unlock = atoi(n) != 0; i++; }
-        else if (!_stricmp(a, "--rules")) { s_rules = atoi(n) != 0; i++; }
+        else if (!_stricmp(a, "--rules")) { s_rules = atoi(n) == 1 || atoi(n) == 2 ? atoi(n) : 0; i++; }
         else if (!_stricmp(a, "--stage")) { s_stage_arg = atoi(n); i++; }
         else if (!_stricmp(a, "--pause")) { extern void mvc2_net_pause_limit(int secs); mvc2_net_pause_limit(atoi(n)); i++; }
         else if (!_stricmp(a, "--lobby-auto")) { s_auto_arg = atoi(n) != 0; i++; }
@@ -1458,6 +1508,7 @@ void mvc2_room_init(void)
     }
     if ((v = getenv("MVC2_LOBBY_NAME")) != NULL) snprintf(s_name, sizeof s_name, "%s", v);
     else GetPrivateProfileStringA("lobby", "name", "", s_name, sizeof s_name, ini);
+    ui_utf8(s_name, sizeof s_name);                          /* from a file or the environment: maybe in this PC's code page */
     if (!s_name[0]) snprintf(s_name, sizeof s_name, "Player %.4s", s_id);
     s_port = (v = getenv("MVC2_LOBBY_PORT")) != NULL ? atoi(v) : (int)GetPrivateProfileIntA("netplay", "port", 7000, ini);
     s_autoready = getenv("MVC2_LOBBY_AUTOREADY") && atoi(getenv("MVC2_LOBBY_AUTOREADY"));
@@ -1849,13 +1900,12 @@ static void room_status(void)
     else if (pos) snprintf(st, sizeof st, "Room: %d here, you are %d%s in line", s_view.people_total, pos, pos == 1 ? "st" : pos == 2 ? "nd" : pos == 3 ? "rd" : "th");
     else snprintf(st, sizeof st, "Room: %d here", s_view.people_total);
     LeaveCriticalSection(&s_view_cs);
-    if (s_game_wnd) GetWindowTextA(s_game_wnd, gt, sizeof gt);
+    if (s_game_wnd) ui_window_text(s_game_wnd, gt, sizeof gt);
     if (gt[0] && strncmp(gt, "Xbox Recomp", 11)) snprintf(b, sizeof b, "%s  |  %s", gt, st);
     else snprintf(b, sizeof b, "Marvel vs. Capcom 2  |  %s", st);
     {
-        char cur[400];
-        GetWindowTextA(s_frame, cur, sizeof cur);
-        if (strcmp(cur, b)) SetWindowTextA(s_frame, b);
+        static char cur[400];
+        if (strcmp(cur, b)) { snprintf(cur, sizeof cur, "%s", b); ui_set_window_text(s_frame, b); }
     }
 }
 
@@ -1864,6 +1914,19 @@ static void room_status(void)
  * the health bars), from when the game shows (the character select) until the match's result. */
 static HWND s_ban;
 static char s_ban_key[200];
+
+/* A name cut short, with a dot, until it is at most w wide: between two letters, not inside one. */
+static void name_fit(HDC dc, char *s, size_t cap, int w)
+{
+    SIZE sz;
+    size_t n = strlen(s), cut = 0;
+    while (n > 2 && (ui_extent(dc, s, (int)n, &sz), sz.cx > w)) {
+        n -= cut;                                           /* the dot */
+        do n--; while (n && ((unsigned char)s[n] & 0xC0) == 0x80);
+        if (n + 2 > cap) return;
+        s[n++] = '.'; s[n] = 0; cut = 1;
+    }
+}
 
 static LRESULT CALLBACK ban_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -1926,9 +1989,9 @@ static void banner_draw(int x, int y, int w, int h, const char *n1, const char *
     for (i = 0; i < w * h; i++) px[i] = KEY;
     ui_fonts_make(&f, (float)h * 0.80f / 30.0f);
     SelectObject(dc, f.art);
-    GetTextExtentPoint32A(dc, n1, (int)strlen(n1), &sz);
+    ui_extent(dc, n1, (int)strlen(n1), &sz);
     pw1 = sz.cx + iw1 + tag + h * 2; if (pw1 < minw) pw1 = minw; if (pw1 > maxw) pw1 = maxw;
-    GetTextExtentPoint32A(dc, n2, (int)strlen(n2), &sz);
+    ui_extent(dc, n2, (int)strlen(n2), &sz);
     pw2 = sz.cx + iw2 + tag + h * 2; if (pw2 < minw) pw2 = minw; if (pw2 > maxw) pw2 = maxw;
     /* the plates, then the 1P / 2P tags on them */
     plate(px, w, h, h / 3, h / 3 + pw1, top, bot, 1, 0xC8202E, 0x5A1E96);
@@ -1946,14 +2009,14 @@ static void banner_draw(int x, int y, int w, int h, const char *n1, const char *
         snprintf(a, sizeof a, "%s", n1);
         snprintf(b, sizeof b, "%s", n2);
         SelectObject(dc, f.art);
-        while (strlen(a) > 3 && (GetTextExtentPoint32A(dc, a, (int)strlen(a), &sz), sz.cx > r.right - r.left)) { a[strlen(a) - 1] = 0; a[strlen(a) - 1] = '.'; }
-        GetTextExtentPoint32A(dc, a, (int)strlen(a), &sz);
+        name_fit(dc, a, sizeof a, r.right - r.left);
+        ui_extent(dc, a, (int)strlen(a), &sz);
         ui_comic_text(dc, f.art, RGB(255, 255, 255), &r, a, DT_LEFT, ol);
         if (tr1) ui_trouble_icons(dc, r.left + sz.cx + h / 3, h / 2, ih, tr1, 1);
         SetRect(&r, w - h / 3 - pw2 + h / 2 + iw2, 0, w - h / 3 - h / 4 - tag - h / 3, h);
         SelectObject(dc, f.art);
-        while (strlen(b) > 3 && (GetTextExtentPoint32A(dc, b, (int)strlen(b), &sz), sz.cx > r.right - r.left)) { b[strlen(b) - 1] = 0; b[strlen(b) - 1] = '.'; }
-        GetTextExtentPoint32A(dc, b, (int)strlen(b), &sz);
+        name_fit(dc, b, sizeof b, r.right - r.left);
+        ui_extent(dc, b, (int)strlen(b), &sz);
         ui_comic_text(dc, f.art, RGB(255, 255, 255), &r, b, DT_RIGHT, ol);
         if (tr2) ui_trouble_icons(dc, r.right - sz.cx - iw2, h / 2, ih, tr2, 1);
     }
@@ -2817,7 +2880,7 @@ static void draw_board(HDC dc, const RECT *area)
         SetRect(&r, X(x0), Y(y + 3), X(x0 + 4), Y(y + 17));
         ui_round(dc, &r, 0, UI_RED, UI_RED, 0);
         ob = (HFONT)SelectObject(dc, f->head);
-        GetTextExtentPoint32A(dc, rr->name[w], (int)strlen(rr->name[w]), &sz);
+        ui_extent(dc, rr->name[w], (int)strlen(rr->name[w]), &sz);
         SelectObject(dc, ob);
         wx = X(x0 + 12) + sz.cx;
         if (wx > X(x0 + 200)) wx = X(x0 + 200);
@@ -2933,7 +2996,7 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProcA(h, m, w, l);
+    return DefWindowProcW(h, m, w, l);                        /* a title in any letters */
 }
 
 /* The lobby process's life (main.c, instead of the game): the window, the panel, and a game in it at all times. */
@@ -2941,7 +3004,7 @@ int mvc2_room_lobby_main(void)
 {
     extern void mvc2_diag_install_crash_filter(void), mvc2_diag_build_line(void);
     extern void mvc2_panel_init(void);
-    WNDCLASSA wc;
+    WNDCLASSW wc;
     RECT r, work;
     MSG msg;
     HINSTANCE inst = GetModuleHandleA(NULL);
@@ -2961,8 +3024,8 @@ int mvc2_room_lobby_main(void)
     wc.hInstance = inst;
     wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.hIcon = LoadIconA(inst, MAKEINTRESOURCEA(1));
-    wc.lpszClassName = "MvC2RoomWindow";
-    RegisterClassA(&wc);
+    wc.lpszClassName = L"MvC2RoomWindow";
+    RegisterClassW(&wc);
     if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) { work.left = work.top = 0; work.right = 1920; work.bottom = 1080; }
     for (;; scale--) {                                        /* the game 4:3 at 480 x scale, the panel beside it */
         h = 480 * scale;
@@ -2971,7 +3034,7 @@ int mvc2_room_lobby_main(void)
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         if (scale <= 1 || (r.right - r.left <= work.right - work.left && r.bottom - r.top <= work.bottom - work.top)) break;
     }
-    s_frame = CreateWindowExA(0, wc.lpszClassName, "Marvel vs. Capcom 2", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    s_frame = CreateWindowExW(0, wc.lpszClassName, L"Marvel vs. Capcom 2", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
                               r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);

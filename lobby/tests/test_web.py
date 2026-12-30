@@ -4,6 +4,7 @@ files, and the network access rule.
     python lobby/tests/test_web.py <path to mvc2_lobby(.exe)> [lobby port] [web port]
 """
 import http.cookiejar, json, os, queue, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import wait_up
 
 EXE = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 7497
@@ -105,7 +106,7 @@ def play(a, b, winner, chars1='13,14,15', chars2='17,16,06', dmg1=300, dmg2=200)
     b.wait('G')
     m = int(dict(l.split('=', 1) for l in g.decode().split('\n'))['match'])
     for p, ch, d1 in ((a, chars1, dmg1), (b, chars2, dmg2)):
-        p.send('M', 'match=%d\nwinner=%d\nchars=%s\ndmg=%d\nperfect=0\ntags=2' % (m, winner, ch, d1))
+        p.send('M', 'match=%d\nwinner=%d\nchars=%s\ndmg=%d\nperfect=0\nleft=2' % (m, winner, ch, d1))
     a.wait('X'); b.wait('X')
     time.sleep(0.2)
     return m
@@ -127,7 +128,7 @@ def main():
                            stderr=subprocess.STDOUT, text=True, env=env)
     out = []
     threading.Thread(target=lambda: [out.append(l) for l in srv.stdout], daemon=True).start()
-    time.sleep(1.0)
+    wait_up.line(out, 'web UI on port ')
     try:
         print('page and sign-in')
         op = Web()
@@ -285,7 +286,7 @@ def main():
             lines = open(os.path.join(data, 'usage.txt'), encoding='utf-8').read().splitlines()
             check(sum(l[0] == 'J' for l in lines) == sum(l[0] == 'L' for l in lines) == 4, 'stopping the server ends the visits in usage.txt')
             srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, env=env, text=True)
-            time.sleep(1.0)
+            wait_up.port(WEB)
             again = Web()
             again.login('operator', PW)
             u = again.json('/api/usage?h=0')[1]

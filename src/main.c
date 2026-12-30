@@ -509,7 +509,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         if (mvc2_room_role() == 1) return mvc2_room_lobby_main();
     }
     { extern void mvc2_unlocks_init(void); mvc2_unlocks_init(); }   /* "Unlock everything", read once (mvc2_unlocks.c) */
-    { extern void mvc2_rules_init(void); mvc2_rules_init(); }       /* "Arcade rules", the same way (mvc2_rules.c) */
+    { extern void mvc2_rules_init(void); mvc2_rules_init(); }       /* "Fight rules", the same way (mvc2_rules.c) */
     { extern void mvc2_net_init(void); mvc2_net_init(); }           /* netplay / input record / sync test, off unless MVC2_NET* is set (mvc2_netplay.c) */
     { extern void mvc2_vibrate_init(void); mvc2_vibrate_init(); }   /* VIBRATE kept between runs, strong rumble (mvc2_vibrate.c) */
     { extern void mvc2_bot_init(void); mvc2_bot_init(); }           /* the bot, off unless F10 or MVC2_BOT (mvc2_bot.c) */

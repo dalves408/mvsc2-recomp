@@ -283,7 +283,7 @@ The PlayStation touchpad, the Guide or PS button and other extra buttons do noth
 
 The game pauses while a menu is open, except in an online match. In a menu, Up/Down chooses, Left/Right changes, Enter or A confirms, and Esc or B closes. Render scale and hi-res textures apply when the menu closes.
 
-Settings are saved in `data\settings.ini` in the game's folder: the video options and the hi-res texture switch in `[display]`, your keys in `[keys]`, Unlock everything and Arcade rules in `[game]`. Saves are in `SaveData` beside it. `RECOMPLAUNCHER_MODE=bigpicture` starts fullscreen without changing the saved setting; `desktop` uses the saved setting.
+Settings are saved in `data\settings.ini` in the game's folder: the video options and the hi-res texture switch in `[display]`, your keys in `[keys]`, Unlock everything and Fight rules in `[game]`. Saves are in `SaveData` beside it. `RECOMPLAUNCHER_MODE=bigpicture` starts fullscreen without changing the saved setting; `desktop` uses the saved setting.
 
 ## Unlock everything
 
@@ -291,19 +291,32 @@ Normally 24 characters are playable at first, and the other 32, the extra colors
 
 Your save isn't changed. The game still records only what you've bought yourself, and switching the option off brings back exactly your own unlocks and points.
 
-## Arcade rules
+## Fight rules
 
-The Xbox version changed a few things in the fight. **Arcade rules** puts them back to the arcade game's, which tournament rules are based on:
+The Xbox version changed a few things in the fight. **Fight rules** chooses the version fights play like:
+
+- **Xbox**: as this version was made.
+- **US Dreamcast**: the disc tournaments were generally played on.
+- **Arcade**: the original arcade game.
+
+**US Dreamcast and Arcade** both undo these Xbox changes:
 
 - Juggernaut keeps the extra damage of Cyttorak Power-Up after he tags out and back in.
 - When a hyper combo freezes the screen, hits and the clock stay stopped for one frame longer, until the freeze is over.
 - When a launched fighter is sent flying and the camera follows, the attacker left behind can be 16 units nearer the end of the stage.
 - Servbot's buttons count during the pause of a hit while King Kobun's armor is on.
+
+**US Dreamcast** only:
+
+- Captain Commando's kick throw counts your button presses for 120 frames instead of 60. (Arcade keeps the Xbox limit. The arcade game had none, so the throw could drain a whole life bar.)
+
+**Arcade** only, because the Dreamcast discs had already changed them:
+
 - Cable's Hyper Viper Beam, Psimitar, Viper Beam and Crackdown, and Omega Red's Omega Destroyer on the ground, start with the attack before them still on record. Their damage is the same.
 - Guile's Somersault Strike as a delayed or team hyper throws slower or faster blades, depending on the strength of the attack before it, and Sakura's delayed and team hypers keep the strength of her last attack.
 - A projectile or helper that is hit doesn't stop for the pause of the hit.
 
-It is off unless you switch it on, in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings, and takes effect the next time the game starts. For a direct online match both players need the same setting. In a room, the server decides (`arcade_rules`, off by default).
+It is Xbox unless you change it, in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings, and takes effect the next time the game starts. For a direct online match both players need the same choice. In a room, the server decides (`arcade_rules` in its settings: 0 Xbox, 1 Arcade, 2 US Dreamcast).
 
 ## Custom music
 

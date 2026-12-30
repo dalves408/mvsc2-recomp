@@ -78,6 +78,7 @@ static void on_fault(int sig, siginfo_t *si, void *ucv)
                 if (sp[i] > g_xbox_code_lo && sp[i] < g_xbox_code_hi) { fprintf(stderr, "    [esp+%d] %08X\n", i * 4, sp[i]); n++; }
         }
         mvc2_diag_flush();
+        { extern void mvc2_room_crashed(void); mvc2_room_crashed(); }
     }
     signal(sig, SIG_DFL);      /* the instruction runs again, and the system takes it (core dump, tombstone) */
 }
