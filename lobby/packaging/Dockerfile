@@ -1,5 +1,5 @@
 # The MvC2 lobby server in a container. Released as ghcr.io/dalves408/mvc2-lobby (packaging/docker_release.sh).
-# Run (host networking, so the web UI sees who is really asking; see packaging/README.md):
+# Run (host networking, so the web UI sees who is really asking; see docs/DEDICATED_SERVER.md):
 #   docker run -d --name mvc2-lobby --network host -v /srv/mvc2-lobby:/data ghcr.io/dalves408/mvc2-lobby
 # Build it yourself from the lobby folder:
 #   docker build -f packaging/Dockerfile -t mvc2-lobby .

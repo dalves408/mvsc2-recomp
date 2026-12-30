@@ -43,7 +43,7 @@ Everything is on the [Releases](https://github.com/dalves408/mvsc2-recomp/releas
 - **`MvC2-v<version>-Windows-x64.zip`** is the portable game for RecompLauncher, Decomp Buddy, or unzipping yourself. RecompLauncher sets the game up from your disc itself; otherwise the game does it on its first start (see Decomp Buddy).
 - **`MvC2-Recomp-<version>-x86_64.AppImage`** is the game for Linux. It keeps the game files, saves and settings in a folder `MvC2Recomp` beside it (or in `~/.local/share/MvC2Recomp` when it can't write there). To update, replace the AppImage.
 - **`MvC2-Recomp-<version>-Android.apk`** is the game for Android phones, tablets and handhelds. Install a newer one over it to update. Uninstalling it deletes its game files, saves and settings.
-- **`MvC2-Server-x86_64.AppImage`** and **`MvC2-Server-aarch64.AppImage`** are only the room server, for Linux PCs and the 64-bit Raspberry Pi. You need one only to host a room there (see Hosting a room).
+- **`MvC2-Server-x86_64.AppImage`** and **`MvC2-Server-aarch64.AppImage`** are only the room server, for Linux PCs and the 64-bit Raspberry Pi. You need one only to host a room there (see the [dedicated server guide](docs/DEDICATED_SERVER.md)).
 
 The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it (`recompdata` when RecompLauncher installed the game, which brings over what was in `data` the first time), and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
 
@@ -109,7 +109,7 @@ The same game on a PC, a tablet, a phone or a handheld, and they all play each o
 <td valign="top">
 
 ### 🤖 A room of your own
-Host a room on Windows, Linux, a Raspberry Pi or Docker, and run it from its web page: usage, pings, bots and updates. [How to.](#hosting-a-room)
+Host a room on Windows, Linux, a Raspberry Pi or Docker, and run it from its web page: usage, pings, bots and updates. [How to](#hosting-a-room), and the [full server guide](docs/DEDICATED_SERVER.md).
 
 </td>
 </tr>
@@ -223,6 +223,8 @@ For two players without a room: in the **DIRECT** tab, one hosts and the other j
 ### Hosting a room
 
 Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** from the Start menu (`mvc2_server.exe`): it runs in the notification area, and its menu opens the web page with the room's settings, players and chat tools. For players outside your network, forward port **7400, TCP and UDP**, to that PC. Never forward 7401, the web page's port. The releases also have the server for Linux as an AppImage (x86-64, and ARM for a Raspberry Pi), and as a Docker image, `ghcr.io/dalves408/mvc2-lobby`.
+
+**Setting up a dedicated server?** The **[dedicated server guide](docs/DEDICATED_SERVER.md)** goes step by step through Windows, Linux, Raspberry Pi, Docker and Unraid: running it as a service, the first password, bots, updating and backups.
 
 <img src="resources/readme/server-page.jpg" alt="The web page of a room server: the match on, and everyone in the room" width="100%">
 
