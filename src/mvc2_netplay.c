@@ -1549,6 +1549,16 @@ static void hash_note(uint32_t f, uint64_t h)
     mvc2_net_hash_check(f, h, 0);
 }
 
+/* Online the state before frame f is wanted again only if the other player's input for it is a guess (a rollback starts at such
+ * a frame, never at another), or for the checksum both games compare every 60 frames. Copying it takes a phone about 3 ms. */
+static uint32_t s_stats_saved;
+static void state_keep(uint32_t f)
+{
+    if (in_has(1 - s_local_p, f) && f % 60 != s_next_hash % 60) return;
+    state_save(f);
+    s_stats_saved++;
+}
+
 static double s_walk_t0;                      /* when the two games connected */
 static void net_frame(void)
 {
@@ -1635,7 +1645,7 @@ static void net_frame(void)
             again = 1;
             s_stats_rbframes += rbf = s_frame - from;
             for (f = from; f < s_frame; f++) {
-                if (f != from) state_save(f);
+                if (f != from) state_keep(f);
                 set_frame_inputs(f);
                 run_one(1, f);
             }
@@ -1651,7 +1661,7 @@ static void net_frame(void)
             if (h) { hcopy_keep(f); hash_note(f, h); }
         }
     }
-    state_save(s_frame);
+    state_keep(s_frame);
     {
         static DWORD last_note;
         if (GetTickCount() - last_note > 2000 && !s_desync) {
@@ -1678,8 +1688,8 @@ static void net_frame(void)
     if (s_auto_vs && (s_frame == WALK_FAST_END || s_frame == AUTO_VS_END))
         logf_("walk: frame %u %.1f s after connecting", s_frame, (now_ms() - s_walk_t0) / 1000.0);
     if (s_frame % 600 == 0)
-        logf_("frame %u: remote confirmed %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms, read waits %u (%u ms, %u too long)",
-              s_frame, s_remote_confirmed, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0, s_lw_waits, s_lw_ms,
+        logf_("frame %u: remote confirmed %u, states saved %u, rollbacks %u (%u frames), stalls %u, last frame %lu ms, read waits %u (%u ms, %u too long)",
+              s_frame, s_remote_confirmed, s_stats_saved, s_stats_rb, s_stats_rbframes, s_stats_stall, GetTickCount() - t0, s_lw_waits, s_lw_ms,
               s_lw_timeouts);
     if (s_frame % 600 == 0 && s_snd_dropped)
         logf_("  sound commands: %u sent, %u repeats of re-run frames dropped", s_snd_sent, s_snd_dropped);

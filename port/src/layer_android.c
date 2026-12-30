@@ -13,6 +13,7 @@
 #include "render_gpu.h"
 #include <android/native_window.h>
 #include <dlfcn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #define API __attribute__((visibility("default"))) VKAPI_ATTR
@@ -171,5 +172,27 @@ API PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance in, const cha
     if (!strcmp(name, "vkGetPhysicalDeviceMemoryProperties") && (s_props = (PFN_vkGetPhysicalDeviceMemoryProperties)real()(in, name)) != NULL) return (PFN_vkVoidFunction)props;
     if (!strcmp(name, "vkGetDeviceProcAddr") && (s_gdpa = (PFN_vkGetDeviceProcAddr)real()(in, name)) != NULL) return (PFN_vkVoidFunction)device_proc;
     return real()(in, name);
+}
+/* Phones from before Android 8 split system and vendor, and custom ROMs for them (a Moto G5 Plus on Android 11): the system's Vulkan
+ * loader asks for vulkan.<board>.so by its name alone, and the linker does not look into /vendor/lib64/hw there. So no device is found,
+ * though the driver is fine. Once it is open by its full path, in the loader's own namespace, the loader finds it. It looks only once:
+ * so this comes before the first Vulkan call. Does nothing on other phones (ro.treble.enabled=true). */
+#include <sys/system_properties.h>
+void port_android_driver(void)
+{
+    static const char *const names[] = { "ro.hardware.vulkan", "ro.product.board", "ro.board.platform", "ro.arch" };
+    void *(*open_in)(const char *, int, const void *); void *dl, *vk; const void *caller; unsigned i; char v[PROP_VALUE_MAX] = "", path[PROP_VALUE_MAX + 40];
+    __system_property_get("ro.treble.enabled", v);
+    if (!strcmp(v, "true")) return;
+    dl = dlopen("libdl.so", RTLD_NOW); vk = dlopen("libvulkan.so", RTLD_NOW);
+    open_in = dl ? (void *(*)(const char *, int, const void *))dlsym(dl, "__loader_dlopen") : NULL;
+    caller = vk ? dlsym(vk, "vkCreateInstance") : NULL;
+    for (i = 0; open_in && caller && i < sizeof names / sizeof *names; i++) {
+        v[0] = 0;
+        if (__system_property_get(names[i], v) <= 0 || strchr(v, '/')) continue;
+        snprintf(path, sizeof path, "/vendor/lib64/hw/vulkan.%s.so", v);
+        if (open_in(path, RTLD_NOW | RTLD_LOCAL, caller)) { fprintf(stderr, "[GPU] old Android layout: %s opened first\n", path); return; }
+    }
+    fprintf(stderr, "[GPU] old Android layout: no driver could be opened first\n");
 }
 #endif

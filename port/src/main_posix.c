@@ -282,6 +282,9 @@ int mvc2_port_main(int argc, char **argv)
     player_setup();
 #endif
     mvc2_diag_build_line();
+#ifdef __ANDROID__
+    { extern void port_android_driver(void); port_android_driver(); }          /* before anything asks for Vulkan */
+#endif
     { extern void port_ship_files(void); port_ship_files(); }
     pick_core();
     sound_size();

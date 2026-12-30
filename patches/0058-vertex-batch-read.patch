@@ -1,0 +1,115 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -628,6 +628,44 @@
+     }
+ }
+ 
++/* fetch_attr for a whole batch: what does not change from vertex to vertex is worked out once (attr_prepare), and the kinds nearly
++ * every batch has are read straight away. The values are fetch_attr's to the bit; anything out of the ordinary goes to it. */
++typedef struct { const uint8_t *base; uint64_t end; uint32_t stride, bytes, kind; } AttrFast;
++static void attr_prepare(const VertexAttr *a, AttrFast *f)
++{
++    f->kind = 0;
++    if (!a->size || !a->stride) return;
++    f->stride = a->stride; f->bytes = attr_elem_bytes(a);
++    if (a->type == 2 && a->size <= 4) f->kind = a->size;
++    else if (a->type == 0) f->kind = 5;
++    else return;
++    if (s_gpu.inline_active) {
++        f->base = (const uint8_t *)s_gpu.inline_buf + a->offset;
++        f->end = (uint64_t)s_gpu.inline_count * 4;
++        f->end = f->end > a->offset ? f->end - a->offset : 0;
++    } else {
++        uint64_t top = a->offset >= XBOX_CONTIG_BASE ? (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE : (uint64_t)XBOX_CONTIG_SIZE;
++        if (!a->offset || a->offset >= top) { f->kind = 0; return; }
++        f->base = (const uint8_t *)xbox_GetMemoryOffset() + a->offset;
++        f->end = top - a->offset;
++    }
++}
++static inline void attr_read(const VertexAttr *a, const AttrFast *f, uint32_t index, float out[4])
++{
++    uint64_t at = (uint64_t)index * f->stride;
++    const uint8_t *p;
++    const float *v;
++    if (!f->kind || at + f->bytes > f->end) { fetch_attr(a, index, out); return; }
++    p = f->base + at; v = (const float *)p;
++    switch (f->kind) {
++    case 4: out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; out[3] = v[3]; return;
++    case 3: out[0] = v[0]; out[1] = v[1]; out[2] = v[2]; out[3] = 1.0f; return;
++    case 2: out[0] = v[0]; out[1] = v[1]; out[2] = 0.0f; out[3] = 1.0f; return;
++    case 1: out[0] = v[0]; out[1] = out[2] = 0.0f; out[3] = 1.0f; return;
++    }
++    out[0] = (float)p[2] / 255.0f; out[1] = (float)p[1] / 255.0f; out[2] = (float)p[0] / 255.0f; out[3] = (float)p[3] / 255.0f;
++}
++
+ static uint32_t surface_bpp(void);
+ 
+ static void note_drawn(void)
+@@ -3078,19 +3116,41 @@
+ {
+     float (*in)[4] = nv2a_vsh_batch_inputs();
+     uint32_t mask = nv2a_vsh_batch_begin(backend_draws()), vary[NV2A_VSH_INPUTS], nv = 0, a, i;
++    AttrFast fast[NV2A_VSH_INPUTS];
++    static int check = -1;
++    static uint32_t seen[256][2];                               /* [index's low bits]: 1 + place in s_xf, index */
+ 
+     for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+         if (!(mask & (1u << a)))
+             continue;
+         if (!s_gpu.attr[a].size && a < NV_VERTEX_ATTRS)
+             memcpy(in[a], s_gpu.imm_attr[a], sizeof in[a]);
+-        else
++        else {
++            attr_prepare(&s_gpu.attr[a], &fast[nv]);
+             vary[nv++] = a;
+-    }
++        }
++    }
++    if (check < 0) check = getenv("RECOMP_ATTR_CHECK") != NULL;
++    memset(seen, 0, sizeof seen);
+     for (i = 0; i < n; i++) {
+         Nv2aVshOutput *out = &s_xf[i];
++        uint32_t ix = s_gpu.idx[i], *c = seen[ix & 255];
++        if (c[0] && c[1] == ix && !nv2a_vsh_keeps_state()) {                               /* a corner another triangle just had, as the chip's own cache */
++            *out = s_xf[c[0] - 1];
++            continue;
++        }
++        c[0] = i + 1; c[1] = ix;
+         for (a = 0; a < nv; a++)
+-            fetch_attr(&s_gpu.attr[vary[a]], s_gpu.idx[i], in[vary[a]]);
++            attr_read(&s_gpu.attr[vary[a]], &fast[a], ix, in[vary[a]]);
++        if (check) {                                            /* RECOMP_ATTR_CHECK=1: the same as fetch_attr's? */
++            static unsigned long long done, bad;
++            for (a = 0; a < nv; a++, done++) {
++                float ref[4];
++                fetch_attr(&s_gpu.attr[vary[a]], ix, ref);
++                if (memcmp(ref, in[vary[a]], 16) && bad++ < 8) fprintf(stderr, "[ATTR] MISMATCH type %u size %u\n", s_gpu.attr[vary[a]].type, s_gpu.attr[vary[a]].size);
++                if (done % 5000000 == 4999999) fprintf(stderr, "[ATTR] %llu checked, %llu differ\n", done + 1, bad);
++            }
++        }
+         if (!nv2a_vsh_batch_run(out))
+             return 0;
+         if (out->pos[3] == 0.0f && !signbit(out->pos[3]))       /* see transform_vertex */
+diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -80,6 +80,7 @@
+ 
+ void nv2a_vsh_set_start_slot(uint32_t slot) { s_start_slot = slot; }
+ void nv2a_vsh_set_cxt_write(uint32_t enable) { s_cxt_write = enable; }
++int nv2a_vsh_keeps_state(void) { return s_cxt_write != 0; }
+ 
+ void nv2a_vsh_set_constant_load(uint32_t index)
+ {
+diff --git a/src/kernel/nv2a_vsh_interp.h b/src/kernel/nv2a_vsh_interp.h
+--- a/src/kernel/nv2a_vsh_interp.h
++++ b/src/kernel/nv2a_vsh_interp.h
+@@ -43,6 +43,7 @@
+ void nv2a_vsh_set_constant_load(uint32_t index);      /* _CONSTANT_LOAD     */
+ void nv2a_vsh_constant_word(uint32_t word);           /* _CONSTANT(i)       */
+ void nv2a_vsh_set_cxt_write(uint32_t enable);         /* _CXT_WRITE_EN      */
++int nv2a_vsh_keeps_state(void);      /* the program may write constants: one vertex's result can depend on the last */
+ 
+ /* Run the program from the start slot on one vertex. Inputs are the ten
+  * attribute values as floats. Returns 0 if there is no program to run (no

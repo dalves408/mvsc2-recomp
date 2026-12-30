@@ -1,0 +1,174 @@
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -1368,6 +1368,13 @@
+ void view_register(void *addr, size_t len);
+ size_t view_take(const void *addr);
+ 
++/* Set on a thread while it maps over a range the caller itself holds (the
++ * guest window's reservation, xbox_memory_layout.c). The new mapping then
++ * takes the old one's place in one step. Freeing the range first leaves a
++ * moment in which another thread's mmap can land there: seen on Android, where
++ * the graphics and sound drivers' threads map memory during start-up. */
++_Thread_local int xbox_map_over_own;
++
+ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD allocationType, DWORD protect)
+ {
+     int prot  = prot_from_page(protect);
+@@ -1381,8 +1388,14 @@
+         /* fall through to a fresh mapping */
+     }
+ 
++#if !defined(__APPLE__)
++    if (address && xbox_map_over_own) flags |= MAP_FIXED;
++    else
++#endif
+ #if defined(MAP_FIXED_NOREPLACE)
+     if (address) flags |= MAP_FIXED_NOREPLACE;
++#else
++    { }
+ #endif
+ 
+     /* Reserved only: no access and no memory behind it until it is committed. */
+@@ -1932,7 +1945,7 @@
+      * and dying somewhere unrelated a moment later. */
+     if (baseAddr) {
+ #if defined(MAP_FIXED_NOREPLACE)
+-        flags |= MAP_FIXED_NOREPLACE;
++        flags |= xbox_map_over_own ? MAP_FIXED : MAP_FIXED_NOREPLACE;
+ #elif defined(__APPLE__)
+         /* Darwin has no MAP_FIXED_NOREPLACE. Claim the range first with
+          * mach_vm_map(VM_FLAGS_FIXED), which refuses rather than displaces;
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -92,22 +92,27 @@
+  * layout_commit_at). See the span reservation in xbox_MemoryLayoutInit. */
+ static int g_span_whole_window = 0;
+ 
+-/* POSIX: hand back the part of our span reservation a fixed-address window is
+- * about to take. Only when the span holds the whole window; the stock span
+- * covers RAM and the mirrors alone, whose loop frees its own slices. Not
+- * atomic: the slice is unmapped, then mapped again with MAP_FIXED_NOREPLACE,
+- * and another thread's mmap could land in between. The window's map then fails
+- * and says so, as it did before the span held it. */
+-static void span_release_for(void *addr, size_t size)
+-{
++/* POSIX: is this inside the span we hold? Then a fixed-address window is laid
++ * over the reservation in one step (xbox_map_over_own, win32_compat.c). The
++ * slice used to be unmapped first and mapped again after, and another thread's
++ * mmap could land in between (seen once on Android: the tiled aperture was
++ * missing and the title's first write to it crashed; tests/map_over_own). */
+ #if !defined(_WIN32)
++extern _Thread_local int xbox_map_over_own;
++extern size_t view_take(const void *addr);
++static int span_holds(void *addr, size_t size)
++{
++#if defined(__APPLE__)
+     uintptr_t a = (uintptr_t)addr, lo = (uintptr_t)g_span_base;
+     if (g_span_whole_window && a >= lo && a + size <= lo + g_span_size)
+         VirtualFree(addr, size, MEM_RELEASE);
++    return 0;
+ #else
+-    (void)addr; (void)size;
++    uintptr_t a = (uintptr_t)addr, lo = (uintptr_t)g_span_base;
++    return g_span_whole_window && a >= lo && a + size <= lo + g_span_size;
+ #endif
+ }
++#endif
+ static void *g_tiled_view = NULL;
+ 
+ /* Contiguous / physical memory window (see MemoryLayoutInit).
+@@ -290,7 +295,15 @@
+                                 NULL, 0);
+     }
+ #endif
+-    span_release_for(addr, size);
++#if !defined(_WIN32)
++    {
++        void *p;
++        xbox_map_over_own = span_holds(addr, size);
++        p = MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
++        xbox_map_over_own = 0;
++        return p;
++    }
++#endif
+     return MapViewOfFileEx(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size, addr);
+ }
+ 
+@@ -310,7 +323,15 @@
+         return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE);
+     }
+ #endif
+-    span_release_for(addr, size);
++#if !defined(_WIN32)
++    {
++        void *p;
++        xbox_map_over_own = span_holds(addr, size);
++        p = VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++        xbox_map_over_own = 0;
++        return p;
++    }
++#endif
+     return VirtualAlloc(addr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+ }
+ 
+@@ -2838,10 +2859,12 @@
+         }
+         g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
+         if (g_span_base) {
+-            VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
+-            g_memory_base = MapViewOfFileEx(g_mapping_handle,
+-                                            FILE_MAP_ALL_ACCESS, 0, 0,
+-                                            g_memory_size, g_span_base);
++            if (g_span_whole_window)
++                view_take(g_span_base);    /* the RAM view is registered at the same address */
++            else
++                VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
++            g_memory_base = layout_map_view(g_mapping_handle, g_memory_size,
++                                            g_span_base);
+             if (!g_memory_base) {
+                 VirtualFree(g_span_base, g_span_size, MEM_RELEASE);
+                 g_span_base = NULL;
+diff --git a/tests/map_over_own/test_main.c b/tests/map_over_own/test_main.c
+new file mode 100644
+--- /dev/null
++++ b/tests/map_over_own/test_main.c
+@@ -0,0 +1,37 @@
++/* Windows laid over a held reservation while other threads map memory all the time (win32_compat.c, xbox_map_over_own).
++ *   cc -D_GNU_SOURCE -Isrc -Isrc/platform tests/map_over_own/test_main.c src/platform/win32_compat.c -lpthread -lm -ldl
++ * "freed first" is the way it was: it is expected to lose the place now and then. "in one step" must never. */
++#include "win32_compat.h"
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++extern _Thread_local int xbox_map_over_own;
++static _Atomic int s_stop;
++static void *grab(void *u)
++{
++    size_t n = (size_t)(1 + (int)(size_t)u) << 20;
++    while (!s_stop) { void *p[8]; int i; for (i = 0; i < 8; i++) p[i] = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++        for (i = 0; i < 8; i++) if (p[i] != MAP_FAILED) munmap(p[i], n); }
++    return NULL;
++}
++int main(void)
++{
++    const size_t W = 64u << 20, ALL = (size_t)1 << 32; enum { N = 3000 };
++    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)W, NULL);
++    char *all = (char *)VirtualAlloc(NULL, ALL, MEM_RESERVE, PAGE_NOACCESS), *at = all + 0xF0000000u;
++    pthread_t t[4]; int i, way, lost[2] = { 0, 0 };
++    if (!m || !all) { puts("no memory"); return 2; }
++    for (i = 0; i < 4; i++) pthread_create(&t[i], NULL, grab, (void *)(size_t)i);
++    for (way = 0; way < 2; way++) for (i = 0; i < N; i++) {
++        char *v;
++        if (way) xbox_map_over_own = 1; else VirtualFree(at, W, MEM_RELEASE);
++        v = (char *)MapViewOfFileEx(m, FILE_MAP_ALL_ACCESS, 0, 0, W, at);
++        xbox_map_over_own = 0;
++        if (v != at) lost[way]++; else { v[12345] = (char)i; if (v[12345] != (char)i) lost[way]++; }
++        mmap(at, W, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (v == at ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);   /* held again */
++    }
++    s_stop = 1; for (i = 0; i < 4; i++) pthread_join(t[i], NULL);
++    printf("freed first: lost %d of %d; in one step: lost %d of %d\n", lost[0], N, lost[1], N);
++    return lost[1] != 0;
++}
