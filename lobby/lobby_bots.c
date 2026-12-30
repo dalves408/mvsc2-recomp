@@ -321,16 +321,16 @@ static int people_here(void)
     return n;
 }
 static int is_bot(int num) { Client *c = by_num(num); return c && c->bot; }
-static int people_waiting(void)
+static int people_waiting(void)                          /* away ones do not count: nobody can play them now */
 {
     int i, n = 0;
-    for (i = 0; i < g_nline; i++) n += !is_bot(g_line[i]);
+    for (i = 0; i < g_nline; i++) n += !is_bot(g_line[i]) && !is_away(g_line[i]);
     return n;
 }
 static int match_of_bots(void) { return g_m.state != MS_NONE && g_m.bot[0] && g_m.bot[1]; }
 
 /* People ready to play who have no opponent: those in the line, and the last match's winner. */
-static int people_ready(void) { return people_waiting() + (g_champ && !is_bot(g_champ)); }
+static int people_ready(void) { return people_waiting() + (g_champ && !is_bot(g_champ) && !is_away(g_champ)); }
 static uint64_t g_bots_over;            /* when the last match with a person in it ended */
 static uint64_t g_bots_one;             /* since when just one person is ready */
 static int g_bots_row;                  /* matches with people since the last rest */
@@ -392,8 +392,10 @@ static void bots_line(void)
     else if (!g_bots_one) {
         g_bots_one = now_ms();
         if (S.bots_ask) {                                 /* one person waits: how to ask, once */
-            int n = g_champ && !is_bot(g_champ) ? g_champ : g_line[0], here = 0;
-            Client *c = by_num(n);
+            int n = g_champ && !is_bot(g_champ) ? g_champ : 0, here = 0;
+            Client *c;
+            for (i = 0; i < g_nline && !n; i++) if (!is_away(g_line[i])) n = g_line[i];
+            c = by_num(n);
             for (i = 0; i < MAX_CONN; i++) here += g_c[i].used && g_c[i].num && g_c[i].bot;
             if (c && !c->bot && !c->bot_told && g_bots_asker != n && here && bots_hours()) {
                 c->bot_told = 1;

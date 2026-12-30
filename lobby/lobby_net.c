@@ -39,11 +39,16 @@ static const char *net_version(const Client *c)
 }
 
 /* A game's own word: 'S' with net=waiting (addr=1: the server's answers reach it; refused=version|settings|match) or
- * net=connected (via=direct|relay). */
+ * net=connected (via=direct|relay), or net=lost (15 s of silence in a match: match_lost_tick). */
 static void net_report(int side, const char *text)
 {
     char v[32];
     if (!kv_get(text, "net", v, sizeof v)) return;
+    if (!strcmp(v, "lost")) {
+        if (!g_m.t_lost) logf_("match %u: %s's game hears nothing from the other one any more", g_m.id, g_m.name[side]);
+        if (!g_m.t_lost) g_m.t_lost = now_ms();
+        return;
+    }
     if (!strcmp(v, "connected")) g_m.rp[side] = 2;
     else if (!strcmp(v, "waiting")) g_m.rp[side] = 1;
     else return;

@@ -1216,7 +1216,7 @@ static void draw_settings(void)
                 {   /* a long name in the smaller letters, so all of it shows */
                     SIZE sz;
                     HGDIOBJ of = SelectObject(c.mdc, f.body);
-                    GetTextExtentPoint32A(c.mdc, name, (int)strlen(name), &sz);
+                    ui_extent(c.mdc, name, (int)strlen(name), &sz);
                     SelectObject(c.mdc, of);
                     ui_text(c.mdc, sz.cx > nr.right - nr.left ? f.fine : f.body, sel ? UI_WHITE : UI_TEXT, &nr, name,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);

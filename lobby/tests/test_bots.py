@@ -4,6 +4,7 @@ the web UI's actions, and (Linux) starting and stopping their games, with a stan
     python lobby/tests/test_bots.py <path to mvc2_lobby(.exe)> [lobby port] [web port]
 """
 import json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+import wait_up
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 EXE = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 7487
@@ -39,7 +40,7 @@ def main():
 
     def cmd(line):
         srv.stdin.write(line + '\n'); srv.stdin.flush(); time.sleep(0.3)
-    time.sleep(1)
+    wait_up.line(out, 'web UI on port ')
     try:
         w = W.Web()
         check(w.login('operator', W.PW) == 200, 'the operator signs in')

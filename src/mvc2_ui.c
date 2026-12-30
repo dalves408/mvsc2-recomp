@@ -6,6 +6,48 @@
 
 #include "mvc2_ui.h"
 
+/* All text is UTF-8 (names and chat come from anywhere); what is not is taken as this PC's own code page. n < 0: all. */
+#ifndef _WIN32                                      /* the port's GDI takes UTF-8 as it is (port/src/gdi.c) */
+BOOL ui_extent(HDC dc, const char *s, int n, SIZE *sz) { return GetTextExtentPoint32A(dc, s, n < 0 ? (int)strlen(s) : n, sz); }
+BOOL ui_textout(HDC dc, int x, int y, const char *s, int n) { return TextOutA(dc, x, y, s, n < 0 ? (int)strlen(s) : n); }
+int  ui_drawtext(HDC dc, const char *s, int n, RECT *r, UINT fmt) { return DrawTextA(dc, s, n, r, fmt); }
+void ui_window_text(HWND h, char *s, int cap) { if (GetWindowTextA(h, s, cap) <= 0) s[0] = 0; }
+void ui_set_window_text(HWND h, const char *s) { SetWindowTextA(h, s); }
+void ui_utf8(char *s, size_t cap) { (void)s; (void)cap; }
+#else
+#define UI_WIDE 1200
+static int wide_of(const char *s, int n, wchar_t *w)
+{
+    int k;
+    if (n < 0) n = (int)strlen(s);
+    if (n > UI_WIDE - 10) { n = UI_WIDE - 10; while (n && ((unsigned char)s[n] & 0xC0) == 0x80) n--; }
+    k = n ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, w, UI_WIDE - 1) : 0;
+    if (n && !k) k = MultiByteToWideChar(CP_ACP, 0, s, n, w, UI_WIDE - 1);
+    w[k] = 0;
+    return k;
+}
+BOOL ui_extent(HDC dc, const char *s, int n, SIZE *sz) { wchar_t w[UI_WIDE]; n = wide_of(s, n, w); return GetTextExtentPoint32W(dc, w, n, sz); }
+BOOL ui_textout(HDC dc, int x, int y, const char *s, int n) { wchar_t w[UI_WIDE]; n = wide_of(s, n, w); return TextOutW(dc, x, y, w, n); }
+int  ui_drawtext(HDC dc, const char *s, int n, RECT *r, UINT fmt) { wchar_t w[UI_WIDE]; n = wide_of(s, n, w); return DrawTextW(dc, w, n, r, fmt); }
+void ui_window_text(HWND h, char *s, int cap)       /* as much of it as fits, in whole letters */
+{
+    wchar_t w[UI_WIDE];
+    int n = GetWindowTextW(h, w, UI_WIDE), k = 0;
+    while (n > 0 && (k = WideCharToMultiByte(CP_UTF8, 0, w, n, s, cap - 1, NULL, NULL)) == 0) if (--n && (w[n - 1] & 0xFC00) == 0xD800) n--;
+    s[k] = 0;
+}
+void ui_set_window_text(HWND h, const char *s) { wchar_t w[UI_WIDE]; wide_of(s, -1, w); SetWindowTextW(h, w); }
+void ui_utf8(char *s, size_t cap)                   /* text from an old file or the environment */
+{
+    wchar_t w[UI_WIDE];
+    int n = (int)strlen(s), k = 0;
+    if (!n || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, n, NULL, 0)) return;
+    n = MultiByteToWideChar(CP_ACP, 0, s, n, w, UI_WIDE);
+    while (n > 0 && (k = WideCharToMultiByte(CP_UTF8, 0, w, n, s, (int)cap - 1, NULL, NULL)) == 0) n--;
+    s[k] = 0;
+}
+#endif
+
 int ui_px(const UiFonts *f, int v) { return (int)(v * f->s + 0.5f); }
 
 static int CALLBACK has_face_cb(const LOGFONTA *lf, const TEXTMETRICA *tm, DWORD type, LPARAM l)
@@ -232,7 +274,7 @@ void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const cha
     TEXTMETRICA tm;
     int x, y, n = (int)strlen(s), saved = SaveDC(dc), pass;
     SelectObject(dc, font);
-    GetTextExtentPoint32A(dc, s, n, &sz);
+    ui_extent(dc, s, n, &sz);
     GetTextMetricsA(dc, &tm);
     x = (fmt & DT_CENTER) ? (r->left + r->right - sz.cx) / 2 : (fmt & DT_RIGHT) ? r->right - sz.cx - outline : r->left + outline;
     y = (r->top + r->bottom - tm.tmHeight) / 2;
@@ -248,11 +290,11 @@ void ui_comic_text(HDC dc, HFONT font, COLORREF fill_c, const RECT *r, const cha
         op = SelectObject(dc, pen);
         ob = SelectObject(dc, br);
         BeginPath(dc);                                  /* the outline: stroked wide, then filled over */
-        TextOutA(dc, x + ox, y + oy, s, n);
+        ui_textout(dc, x + ox, y + oy, s, n);
         EndPath(dc);
         StrokePath(dc);
         BeginPath(dc);
-        TextOutA(dc, x + ox, y + oy, s, n);
+        ui_textout(dc, x + ox, y + oy, s, n);
         EndPath(dc);
         SetPolyFillMode(dc, WINDING);
         FillPath(dc);
@@ -368,7 +410,7 @@ void ui_text(HDC dc, HFONT font, COLORREF color, const RECT *r, const char *s, U
     HGDIOBJ o = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
-    DrawTextA(dc, s, -1, &t, fmt | DT_NOPREFIX);
+    ui_drawtext(dc, s, -1, &t, fmt | DT_NOPREFIX);
     SelectObject(dc, o);
 }
 
@@ -387,7 +429,7 @@ int ui_text_w(HDC dc, HFONT font, const char *s)
 {
     SIZE sz;
     HGDIOBJ o = SelectObject(dc, font);
-    GetTextExtentPoint32A(dc, s, (int)strlen(s), &sz);
+    ui_extent(dc, s, (int)strlen(s), &sz);
     SelectObject(dc, o);
     return sz.cx;
 }
@@ -399,7 +441,7 @@ static int spaced_w(HDC dc, HFONT font, const char *s, int extra)
     SIZE sz;
     HGDIOBJ o = SelectObject(dc, font);
     int old = SetTextCharacterExtra(dc, extra), n = (int)strlen(s);
-    GetTextExtentPoint32A(dc, s, n, &sz);
+    ui_extent(dc, s, n, &sz);
     SetTextCharacterExtra(dc, old);
     SelectObject(dc, o);
     return sz.cx - (n > 0 ? extra : 0);                 /* no spacing after the last letter */
@@ -417,7 +459,7 @@ static void spaced(HDC dc, HFONT font, COLORREF color, const RECT *r, const char
     old = SetTextCharacterExtra(dc, extra);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, color);
-    TextOutA(dc, x, y, s, (int)strlen(s));
+    ui_textout(dc, x, y, s, (int)strlen(s));
     SetTextCharacterExtra(dc, old);
     SelectObject(dc, o);
 }
@@ -612,7 +654,7 @@ static int pill(HDC dc, const UiFonts *f, int x, int cy, int h, const char *text
     HGDIOBJ of = SelectObject(dc, font);
     SIZE sz;
     int w;
-    GetTextExtentPoint32A(dc, text, (int)strlen(text), &sz);
+    ui_extent(dc, text, (int)strlen(text), &sz);
     SelectObject(dc, of);
     w = sz.cx + h * 6 / 10;
     if (w < h) w = h;
@@ -675,7 +717,7 @@ void ui_prompt_text(HDC dc, const UiFonts *f, HFONT font, COLORREF color, const 
     GetTextMetricsA(dc, &tm);
     lh = tm.tmHeight; ih = lh * 11 / 10; if (ih < ui_px(f, 14)) ih = ui_px(f, 14);
     if (ih > lh) lh = ih + ui_px(f, 2);
-    { SIZE z; GetTextExtentPoint32A(dc, " ", 1, &z); sp = z.cx; }
+    { SIZE z; ui_extent(dc, " ", 1, &z); sp = z.cx; }
     /* the pieces: words (with the spaces after them) and icons */
     while (*s && np < 160) {
         const char *e;
@@ -693,7 +735,7 @@ void ui_prompt_text(HDC dc, const UiFonts *f, HFONT font, COLORREF color, const 
         if (e == s) e = s + 1;                      /* a lone '{' or a new line */
         {
             SIZE z;
-            GetTextExtentPoint32A(dc, s, (int)(e - s), &z);
+            ui_extent(dc, s, (int)(e - s), &z);
             pc[np].p = s; pc[np].n = (int)(e - s); pc[np].icon = 0; pc[np].w = z.cx;
         }
         np++; s = e;
@@ -728,7 +770,7 @@ void ui_prompt_text(HDC dc, const UiFonts *f, HFONT font, COLORREF color, const 
                 SetRect(&t, x, y, x + pc[j].w + 2, y + lh);
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, color);
-                DrawTextA(dc, pc[j].p, pc[j].n, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+                ui_drawtext(dc, pc[j].p, pc[j].n, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
                 x += pc[j].w;
             }
         }
@@ -796,7 +838,7 @@ int ui_note_box(HDC dc, const UiFonts *f, const RECT *r, const char *text)
     m = t;
     {
         HGDIOBJ o = SelectObject(dc, f->body);
-        DrawTextA(dc, text, -1, &m, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        ui_drawtext(dc, text, -1, &m, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
         SelectObject(dc, o);
     }
     h = (m.bottom - m.top) + pad * 2 * 3 / 4;

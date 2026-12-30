@@ -4,6 +4,7 @@ another version number in it.
     python lobby/tests/test_update.py <path to mvc2_server_cli.exe | mvc2_lobby> [lobby port] [web port]
 """
 import hashlib, http.server, io, json, os, platform, shutil, subprocess, sys, tempfile, threading, time, zipfile
+import wait_up
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 EXE = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 7467
@@ -65,7 +66,7 @@ def main():
         env['APPIMAGE'] = exe
     log = open(os.path.join(root, 'log'), 'w')
     srv = subprocess.Popen([exe, '--data', os.path.join(root, 'data'), '--port', str(PORT)] + ([] if NT else ['-cli']), stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, env=env)
-    time.sleep(1.2)
+    wait_up.port(WEB)
     w = W.Web()
     try:
         check(w.login('operator', W.PW) == 200, 'the operator signs in')

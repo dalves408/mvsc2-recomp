@@ -3,6 +3,7 @@
     python lobby/tests/test_net.py <path to mvc2_lobby(.exe)> [port]
 """
 import os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import wait_up
 
 from test_lobby import BUILD, Client, EXE, PORT, check, failures, kv
 
@@ -129,7 +130,7 @@ def main():
         srv.stdin.flush()
         time.sleep(0.3)
 
-    time.sleep(0.8)
+    wait_up.line(out, ' on port ')
     try:
         net_matches(cmd, out)
         cmd('quit')

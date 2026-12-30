@@ -62,7 +62,7 @@
  *   'V' view       (to everyone else) match, p1, p2, side1, side2 (numbers), unlock, stage, b1, b2: a match starts; its inputs
  *                  follow
  *   'I' inputs     as sent by the host
- *   'X' match end  match, winner=0|1|2, result=ok|forfeit|void-..., p1, p2, then for ok how=ko|time, life1, life2
+ *   'X' match end  match, winner=0|1|2, result=ok|draw|forfeit|void-..., p1, p2, then for ok and draw how=ko|time, life1, life2
  *                  (each team's life left, % of a full team)
  *   'D' delete     id=<chat message id>: a moderator removed that message
  *   'O' closing    the server is stopping (a restart, an update): the game connects again until it is back
@@ -219,8 +219,13 @@ static void clean_text(char *s, size_t max)
     size_t i, o = 0;
     for (i = 0; s[i] && o + 1 < max; i++) {
         unsigned char ch = (unsigned char)s[i];
+        size_t n = ch < 0x80 ? 1 : ch >= 0xC2 && ch < 0xE0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : ch >= 0xF0 && ch < 0xF5 ? 4 : 0, k;
         if (ch < 0x20 || ch == 0x7F) continue;
-        s[o++] = (char)ch;
+        for (k = 1; k < n && ((unsigned char)s[i + k] & 0xC0) == 0x80; k++) {}
+        if (!n || k < n) continue;                           /* not UTF-8: the web page and the games could not read it */
+        if (o + n >= max) break;                             /* no half letters at the end */
+        memmove(s + o, s + i, n);
+        o += n; i += n - 1;
     }
     s[o] = 0;
     while (o && s[o - 1] == ' ') s[--o] = 0;
@@ -681,6 +686,7 @@ typedef struct {
     char *report[2];
     int p2p_ping;
     uint64_t t_start, t_report, t_fight;   /* t_fight: both games said the fight is on */
+    uint64_t t_lost;          /* a game said it hears no more from the other one (net=lost) */
     Buf inputs;               /* the match's frames so far, for spectators who join late */
     uint32_t frames;
     uint16_t frame_bytes;
@@ -855,10 +861,29 @@ static void line_add(int num)
     }
     g_dirty = 1;
 }
+static int is_away(int num) { Client *c = by_num(num); return !c || c->away; }
+static void line_front(int num)
+{
+    if (is_bot(num)) { line_add(num); return; }           /* people stand before the bots */
+    if (line_pos(num) >= 0 || g_nline >= MAX_CONN) return;
+    memmove(&g_line[1], &g_line[0], (size_t)g_nline * sizeof g_line[0]);
+    g_line[0] = num;
+    g_nline++;
+    g_dirty = 1;
+}
+/* Those in line who are here. Someone whose connection dropped keeps their place, and is passed over until they are back. */
+static int line_here(void)
+{
+    int i, n = 0;
+    for (i = 0; i < g_nline; i++) n += !is_away(g_line[i]);
+    return n;
+}
 static int line_pop(void)
 {
-    int n = g_line[0];
-    memmove(&g_line[0], &g_line[1], (size_t)(g_nline - 1) * sizeof g_line[0]);
+    int i = 0, n;
+    while (i + 1 < g_nline && is_away(g_line[i])) i++;
+    n = g_line[i];
+    memmove(&g_line[i], &g_line[i + 1], (size_t)(g_nline - i - 1) * sizeof g_line[0]);
     g_nline--;
     g_dirty = 1;
     return n;
@@ -928,8 +953,27 @@ static uint64_t g_fin_until;
 static struct sockaddr_in6 g_fin_udp[2];   /* and, relayed, the two games go on being relayed to each other for it */
 static int      g_fin_known;
 
+/* A match without a winner that is played again: a draw, or two games that lost each other. The same two play again at
+ * once; the second time in a row both go to the back of the line; the third time (nobody at the pads?) they have to get
+ * in line themselves. */
+static int g_again[2], g_nagain;
+static void match_again(int draw)
+{
+    int k, n, bot = g_m.bot[0] || g_m.bot[1];
+    const char *what = draw ? "%s and %s draw%s" : "The games of %s and %s lost each other%s";
+    if (g_again[0] + g_again[1] != g_m.num[0] + g_m.num[1] || (g_again[0] != g_m.num[0] && g_again[0] != g_m.num[1])) g_nagain = 0;
+    for (k = 0; k < 2; k++) g_again[k] = g_m.num[k];
+    n = ++g_nagain;
+    for (k = 1; k >= 0 && n == 1; k--) if (by_num(g_m.num[k])) line_front(g_m.num[k]);
+    for (k = 0; k < 2 && n == 2; k++) if (by_num(g_m.num[k])) line_add(g_m.num[k]);
+    server_say(what, g_m.name[0], g_m.name[1], n >= 3 ? " again: get ready again to play on" : n == 2 ? " again: both go to the back of the line"
+                                               : bot ? "" : ": they play again");
+    if (n >= 3) g_nagain = 0;
+}
+
 static void match_end(int winner_side, const char *result)
 {
+    int again = !strcmp(result, "draw") || !strcmp(result, "void-connection");
     char t[256];
     int k;
     net_end();
@@ -941,7 +985,7 @@ static void match_end(int winner_side, const char *result)
     g_fin_known = g_m.udp_known[0] && g_m.udp_known[1] && (g_m.relayed[0] || g_m.relayed[1]);
     memcpy(g_fin_udp, g_m.udp, sizeof g_fin_udp);
     snprintf(t, sizeof t, "match=%u\nwinner=%d\nresult=%s\np1=%s\np2=%s", g_m.id, winner_side + 1, result, g_m.name[0], g_m.name[1]);
-    if (!strcmp(result, "ok")) {   /* how it was won (the players' games say the same): ko or time, each team's life % */
+    if (!strcmp(result, "ok") || !strcmp(result, "draw")) {   /* how it was won (the players' games say the same): ko or time, each team's life % */
         const char *rp = g_m.report[0] ? g_m.report[0] : g_m.report[1];
         char how[8], l1[8], l2[8];
         if (rp && kv_get(rp, "how", how, sizeof how) && kv_get(rp, "life1", l1, sizeof l1) && kv_get(rp, "life2", l2, sizeof l2))
@@ -952,6 +996,7 @@ static void match_end(int winner_side, const char *result)
     if (g_m.relayed[0] || g_m.relayed[1])
         logf_("match %u: relayed %llu and %llu KB", g_m.id, (unsigned long long)(g_m.relayed[0] / 1024), (unsigned long long)(g_m.relayed[1] / 1024));
     g_champ = 0;
+    if (!again) g_nagain = 0;
     if (winner_side >= 0) {
         Client *w = by_num(g_m.num[winner_side]), *l = by_num(g_m.num[!winner_side]);
         if (S.bots_ranked || (!g_m.bot[0] && !g_m.bot[1])) stats_record_match(winner_side, result);
@@ -970,7 +1015,8 @@ static void match_end(int winner_side, const char *result)
             }
         }
     } else {
-        if (!strcmp(result, "void-no-start")) server_say("Match %u does not count: %s", g_m.id, g_m.why ? "the two games could not connect" : "the fight did not start in time");
+        if (again) match_again(!strcmp(result, "draw"));
+        else if (!strcmp(result, "void-no-start")) server_say("Match %u does not count: %s", g_m.id, g_m.why ? "the two games could not connect" : "the fight did not start in time");
         else if (strcmp(result, "void-left-early") && strcmp(result, "void-bots")) server_say("Match %u does not count (%s)", g_m.id, result);
     }
     for (k = 0; k < 2; k++) { free(g_m.report[k]); g_m.report[k] = NULL; }
@@ -1037,7 +1083,13 @@ static void match_try_start(void)
     char t[512];
     if (g_m.state != MS_NONE || S.paused) return;
     if (g_champ && !by_num(g_champ)) g_champ = 0;
-    if (g_nline < (g_champ ? 1 : 2) || !bots_may_start() || g_nline < (g_champ ? 1 : 2)) return;
+    if (g_champ && is_away(g_champ)) {                 /* the winner's connection dropped: two others can play meanwhile */
+        if (now_ms() - by_num(g_champ)->t_away < 5000 || line_here() < 2) return;
+        k = g_champ;
+        g_champ = 0;
+        line_front(k);
+    }
+    if (line_here() < (g_champ ? 1 : 2) || !bots_may_start() || line_here() < (g_champ ? 1 : 2)) return;
     if (g_champ && now_ms() < g_champ_until) return;   /* the winner is deciding: leave ('U') or play on now ('R') */
     memset(&g_m, 0, sizeof g_m);
     if (g_champ) {                                   /* the winner keeps its side; the next in line takes the other */
@@ -1089,6 +1141,31 @@ static void match_left_early(int side)
     server_say("%s left early: match %u does not count", g_m.name[side], g_m.id);
     match_end(-1, "void-left-early");
     if (by_num(stay)) { g_champ = stay; g_champ_side = stay_side; g_champ_until = 0; }
+}
+
+/* Players who are gone, without waiting for their connection's resume_secs or the match's own limits. Before the fight:
+ * someone away for AWAY_START_MS. In it: a game that heard nothing from the other one for 15 s goes on alone and says so
+ * (net=lost), so the match cannot be finished; whose connection here is gone too has left. The server notices a dead
+ * connection later than the games do, so it waits LOST_MS for that; with both still here it is nobody's fault. */
+#define AWAY_START_MS 15000
+#define LOST_MS 8000
+static void match_lost_tick(void)
+{
+    int k;
+    for (k = 0; k < 2 && g_m.state == MS_STARTING; k++) {
+        Client *c = by_num(g_m.num[k]);
+        if (c && c->away && now_ms() - c->t_away > AWAY_START_MS) { match_left_early(k); return; }
+    }
+    if (g_m.state == MS_NONE || !g_m.t_lost) return;
+    for (k = 0; k < 2; k++) {
+        Client *c = by_num(g_m.num[k]);
+        if (c && !c->away) continue;
+        logf_("match %u: %s's game and connection are gone", g_m.id, g_m.name[k]);
+        if (g_m.state != MS_RUNNING || (c ? c->t_away : now_ms()) < g_m.t_fight + (uint64_t)S.early_leave_secs * 1000u) match_left_early(k);
+        else match_end(!k, "forfeit");
+        return;
+    }
+    if (now_ms() - g_m.t_lost > LOST_MS) match_end(-1, "void-connection");
 }
 
 /* Someone leaves the room (disconnect, kick, ban): out of the line, and a match they are in is lost, unless it had
@@ -1811,7 +1888,7 @@ static void on_result(Client *c, const char *text)
     char v[32];
     int side, w;
     if (!in_match(c->num) || !kv_get(text, "match", v, sizeof v) || (uint32_t)strtoul(v, NULL, 10) != g_m.id) return;
-    if (!kv_get(text, "winner", v, sizeof v) || ((w = atoi(v)) != 1 && w != 2)) return;
+    if (!kv_get(text, "winner", v, sizeof v) || (w = atoi(v)) < 0 || w > 2 || (!w && strcmp(v, "0"))) return;   /* 0: a draw */
     side = g_m.num[0] == c->num ? 0 : 1;
     if (g_m.reported[side]) return;
     g_m.reported[side] = 1;
@@ -1820,7 +1897,7 @@ static void on_result(Client *c, const char *text)
     if (g_m.report[side]) strcpy(g_m.report[side], text);
     if (!g_m.t_report) g_m.t_report = now_ms();
     if (g_m.reported[0] && g_m.reported[1]) {
-        if (g_m.winner[0] == g_m.winner[1]) match_end(g_m.winner[0], "ok");
+        if (g_m.winner[0] == g_m.winner[1]) match_end(g_m.winner[0], g_m.winner[0] < 0 ? "draw" : "ok");
         else {
             action_log("server", "match %u: the players' results disagree (%s says %d, %s says %d)", g_m.id,
                        g_m.name[0], g_m.winner[0] + 1, g_m.name[1], g_m.winner[1] + 1);
@@ -2089,6 +2166,20 @@ static void set_nonblock(sock_t s)
 #endif
 }
 
+/* MVC2_LOBBY_BIND=<an address of this computer>: the room, its UDP and the web UI answer there only (127.0.0.1: this
+ * computer alone, for tests, so no firewall asks). Without it, on every address. */
+static struct in6_addr bind_addr(void)
+{
+    const char *v = getenv("MVC2_LOBBY_BIND");
+    struct in6_addr a;
+    char t[80];
+    if (!v || !*v) return in6addr_any;
+    snprintf(t, sizeof t, strchr(v, ':') ? "%s" : "::ffff:%s", v);
+    if (inet_pton(AF_INET6, t, &a) == 1) return a;
+    logf_("MVC2_LOBBY_BIND=%s is not an address: this computer only", v);
+    return in6addr_loopback;
+}
+
 static sock_t listen_on(int port)
 {
     struct sockaddr_in6 a;
@@ -2103,7 +2194,7 @@ static sock_t listen_on(int port)
 #endif
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;
-    a.sin6_addr = in6addr_any;
+    a.sin6_addr = bind_addr();
     a.sin6_port = htons((uint16_t)port);
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { sock_close(s); return SOCK_BAD; }
     set_nonblock(s);
@@ -2257,7 +2348,7 @@ static sock_t udp_on(int port)
     setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
     memset(&a, 0, sizeof a);
     a.sin6_family = AF_INET6;
-    a.sin6_addr = in6addr_any;
+    a.sin6_addr = bind_addr();
     a.sin6_port = htons((uint16_t)port);
     if (bind(s, (struct sockaddr *)&a, sizeof a)) { sock_close(s); return SOCK_BAD; }
     set_nonblock(s);
@@ -2493,6 +2584,7 @@ static void tick(void)
     } else if (g_m.state != MS_NONE && g_m.t_report && now - g_m.t_report > REPORT_WAIT_MS) {
         match_end(-1, "void-one-result");
     }
+    match_lost_tick();
     bots_line();
     match_try_start();
     if ((g_dirty && now - t_room >= 250) || now - t_room > PING_MS) { send_room(); t_room = now; }   /* at most 4 a second */

@@ -761,6 +761,8 @@ int mvc2_net_seat(void)
 }
 int mvc2_net_offline(void) { return s_mode == M_OFF; }
 /* A session still waiting for the other player (the game does not advance meanwhile): 1 hosting, 2 joining, else 0. */
+static volatile int s_lost;                  /* the other game went silent in a match (a room's server is told) */
+int mvc2_net_lost(void) { return s_lost; }
 int mvc2_net_waiting(void) { return s_mode == M_NET && !s_connected ? (s_is_host ? 1 : 2) : 0; }
 /* The frame now, and the frame below which both players' inputs are final (what the host streams to spectators). */
 uint32_t mvc2_net_frame_now(void) { return s_frame; }
@@ -1588,6 +1590,7 @@ static void net_frame(void)
     if (s_last_rx && GetTickCount() - s_last_rx > 15000) {
         logf_("no packets from the peer for 15 s at frame %u: netplay ended, playing offline", s_frame);
         note("Netplay: connection lost, playing offline");
+        s_lost = 1;
         s_mode = M_OFF;
         run_one(0, s_frame);
         return;
