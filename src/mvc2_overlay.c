@@ -13,7 +13,7 @@
  * apply when the game resumes; the others at once.
  *
  * Five tabs (Tab, Page Up/Down, LB/RB, or a click), each grouped under headings (is_section_row):
- *  - GAME: Sound (music, effects) and Gameplay (strong rumble, unlock everything, arcade rules).
+ *  - GAME: Sound (music, effects) and Gameplay (strong rumble, unlock everything, fight rules).
  *  - VIDEO: Screen (fullscreen, stretch, border, VSync) and Picture (render scale, upscaling, sprite filters, hi-res).
  *  - CONTROLS: your Button Config, the game's OPTION > BUTTON CONFIG, the other way round: a line per move (Light Punch,
  *    ... Taunt) showing its button. A, Enter or a click waits for the button to give it: press it on controller 1, or
@@ -79,8 +79,9 @@ extern void mvc2_pack_rescan(void);
 static int pack_ok(void) { return mvc2_pack_count() || tj_state() == TJ_DONE; }
 extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
-extern int mvc2_rules_setting(void), mvc2_arcade_rules(void);
-extern void mvc2_rules_set(int on);
+extern int mvc2_rules_setting(void), mvc2_fight_rules(void);
+extern void mvc2_rules_set(int v);
+extern const char *mvc2_rules_name(int v);
 extern int mvc2_rumble_strong_setting(void);
 extern void mvc2_rumble_strong_set(int on);
 #ifdef __ANDROID__
@@ -321,7 +322,7 @@ static int s_folder;                     /* Android: a folder was opened from th
 #define LAYOUT_ROWS 15                   /* the most lines a tab has; the buttons go under them */
 
 static const char *const SET_LABEL[SET_ITEMS] = {
-    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Online 60 FPS", "Strong rumble", "Unlock everything", "Arcade rules", "Music volume", "Effects volume",
+    "Render Scale", "Upscaling", "Sprite filter", "Smoothing", "Sharpen", "Fullscreen", "Stretch image", "Border", "VSync", "Hi-res textures", "Online 60 FPS", "Strong rumble", "Unlock everything", "Fight rules", "Music volume", "Effects volume",
     "Your name", "Server address", "Servers found", "", "", "", "", "Search for servers", "Join the server", "Leave the room",
     "Open the firewall",
     "Netplay", "Host's address", "Start",
@@ -499,8 +500,9 @@ static int set_count(int i)
     switch (i) {
     case IT_RES: return RES_N;
     case IT_SPRITE: return 4;
+    case IT_RULES: return 3;
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
-    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_RULES: case IT_TOUCH: case IT_TURN: return 2;
+    case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: case IT_TURN: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
     case IT_BORDER: return s_stretch ? 0 : mvc2_border_count() + 1;   /* None, then each picture */
     case IT_DELAY: return 10;                                           /* Auto, then 0-8 frames */
@@ -587,7 +589,11 @@ static const char *set_text(int i)
     case IT_BORDER: return s_stretch ? "Stretch image is on" : mvc2_border_name(v - 1);
     /* Applied when the game starts: say so until it has been restarted. */
     case IT_UNLOCK: return v == mvc2_unlocks_active() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
-    case IT_RULES: return v == mvc2_arcade_rules() ? SET_OFFON[v] : (v ? "On: restart the game" : "Off: restart the game");
+    case IT_RULES: {
+        static char t[48];
+        snprintf(t, sizeof t, "%s%s", mvc2_rules_name(v), v == mvc2_fight_rules() ? "" : ": restart the game");
+        return t;
+    }
     case IT_DELAY: {
         static char t[48];
         int d = v - 1;
@@ -939,7 +945,7 @@ static void settings_hint(char *msg, size_t n)
     }
     switch (s_sel) {
     case IT_RULES:
-        snprintf(msg, n, "Fights play like the arcade version. In a direct match both players need the same choice; in a room, "
+        snprintf(msg, n, "The version fights play like. US Dreamcast is the one tournaments were played on. In a direct match both players need the same choice; in a room, "
                          "the server decides.");
         return;
     case IT_NAME:

@@ -672,17 +672,17 @@ typedef struct {
 
 #define LATE_NONE 127
 #define FLAG_UNLOCKS 1u                      /* "Unlock everything" (mvc2_unlocks.c) */
-#define FLAG_RULES   2u                      /* "Arcade rules" (mvc2_rules.c) */
+#define FLAG_RULES   6u                      /* "Fight rules" (mvc2_rules.c): 0 Xbox, 1 arcade, 2 US Dreamcast, two bits */
 #define FLAG_MUST    0xFFu                   /* the settings that must be the same, or the host refuses */
 /* Bits 8-15: the match's stage + 1 (0: none), the room's --stage (mvc2_bot.c holds it). The two games settle on one:
  * the host's, or the joiner's when the host has none. A game started without the stage (it happened once, on a room
  * that rejoined while a match was on) then still fights where the other does, instead of a desync from the start. */
 static uint32_t game_flags(void)
 {
-    extern int mvc2_unlocks_active(void), mvc2_arcade_rules(void);
+    extern int mvc2_unlocks_active(void), mvc2_fight_rules(void);
     extern int mvc2_stage_get(void);
     int st = mvc2_stage_get();
-    return (mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u) | (mvc2_arcade_rules() ? FLAG_RULES : 0u) | ((uint32_t)(st >= 0 && st < 255 ? st + 1 : 0) << 8);
+    return (mvc2_unlocks_active() ? FLAG_UNLOCKS : 0u) | ((uint32_t)mvc2_fight_rules() << 1) | ((uint32_t)(st >= 0 && st < 255 ? st + 1 : 0) << 8);
 }
 static void stage_take(uint32_t flags, int always)   /* the peer's stage, if it has one (and this game has none) */
 {
@@ -1145,7 +1145,7 @@ static void net_poll(void)
                 static int told;
                 if (!told++) {
                     logf_("peer has other game settings (flags %X here, %X there): refused", game_flags() & FLAG_MUST, k.flags & FLAG_MUST);
-                    note("Netplay: \"%s\" must be the same on both PCs", (k.flags ^ game_flags()) & FLAG_RULES ? "Arcade rules" : "Unlock everything");
+                    note("Netplay: \"%s\" must be the same on both PCs", (k.flags ^ game_flags()) & FLAG_RULES ? "Fight rules" : "Unlock everything");
                 }
                 continue;
             }
@@ -1946,7 +1946,7 @@ static void dump_state(uint32_t f)
  * probe.bin: "MVPB", watch count, (address, length) per watch, then per frame: experiment, frame, the watched bytes. */
 typedef struct {
     uint32_t len; int nseg, nset;
-    struct { int p; uint32_t a, b, v; } seg[16];
+    struct { int p; uint32_t a, b, v; } seg[128];
     struct { uint32_t addr, n; uint8_t b[8]; } set[8];   /* "@ADDR=HEX" tokens: written when the experiment starts */
 } ProbeExp;
 static uint32_t s_probe_at = 0xFFFFFFFFu;
@@ -1960,7 +1960,7 @@ static struct { uint32_t frame, addr, n; uint8_t b[16]; } s_probe_poke[64];
 static void probe_load_file(const char *path)
 {
     FILE *fi = fopen(path, "r");
-    char line[512];
+    char line[4096];
     if (!fi) { logf_("probe: cannot read %s", path); return; }
     s_probe_exp = (ProbeExp *)calloc(4096, sizeof *s_probe_exp);
     while (fgets(line, sizeof line, fi)) {
@@ -1988,7 +1988,7 @@ static void probe_load_file(const char *path)
         } else if (!strcmp(t, "exp") && s_probe_exp && s_probe_nexp < 4096) {
             ProbeExp *e = &s_probe_exp[s_probe_nexp++];
             e->len = (uint32_t)strtoul(strtok(NULL, " \t\r\n"), NULL, 10);
-            while ((t = strtok(NULL, " \t\r\n")) != NULL && e->nseg < 16) {
+            while ((t = strtok(NULL, " \t\r\n")) != NULL && e->nseg < 128) {
                 int pl = 0;
                 if (t[0] == '@') {
                     char *h = strchr(t, '=');
