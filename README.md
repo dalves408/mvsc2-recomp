@@ -235,7 +235,7 @@ Setup and the ZIP include the room server. Start **Marvel vs. Capcom 2 Server** 
 </tr>
 </table>
 
-**Bots** adds computer players to the room. People always go first in the line, and the bots learn from every fight. A server on Linux can run them itself, with its own copy of the game and its game files; a server on Windows can use bots that run on a Linux PC. You choose when they line up (only while few people are there, at certain hours, or only when someone writes `!bot`), which characters they pick, and whether their level follows each player.
+**Bots** adds computer players to the room. People always go first in the line, and the bots learn from every fight. A server on Linux can run them itself, with its own copy of the game and its game files; a server on Windows can use bots that run on a Linux PC. You choose when they line up (only while few people are there, at certain hours, or only when someone writes `!bot`; `!bot` can also be made to work at any time, and `!bot !bot` has the bots fight each other once), which characters they pick, and whether their level follows each player.
 
 <img src="resources/readme/server-bots.jpg" alt="The Bots page: how many, when they play, their level, and their results" width="100%">
 
@@ -297,6 +297,9 @@ The Xbox version changed a few things in the fight. **Arcade rules** puts them b
 - When a hyper combo freezes the screen, hits and the clock stay stopped for one frame longer, until the freeze is over.
 - When a launched fighter is sent flying and the camera follows, the attacker left behind can be 16 units nearer the end of the stage.
 - Servbot's buttons count during the pause of a hit while King Kobun's armor is on.
+- Cable's Hyper Viper Beam, Psimitar, Viper Beam and Crackdown, and Omega Red's Omega Destroyer on the ground, start with the attack before them still on record. Their damage is the same.
+- Guile's Somersault Strike as a delayed or team hyper throws slower or faster blades, depending on the strength of the attack before it, and Sakura's delayed and team hypers keep the strength of her last attack.
+- A projectile or helper that is hit doesn't stop for the pause of the hit.
 
 It is off unless you switch it on, in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings, and takes effect the next time the game starts. For a direct online match both players need the same setting. In a room, the server decides (`arcade_rules`, off by default).
 

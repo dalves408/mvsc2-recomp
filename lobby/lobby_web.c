@@ -571,7 +571,7 @@ static const char *web_action(const Account *a, const char *body, WebConn *w)
         static const char *allowed[] = { "name", "max_players", "streak_cap", "select_secs", "start_secs", "match_mins", "motd",
                                          "mod_ban_mins", "web_access", "web_port", "port", "unlock_all", "arcade_rules", "resume_secs", "early_leave_secs", "winner_secs", "pause_secs", "auto_versus", "stages",
                                          "chat_burst", "chat_window", "chat_repeat_secs", "chat_max_len", "chat_strikes", "chat_mute_mins", "chat_no_links", "chat_filter",
-                                         "bots", "bots_when", "bot_level", "bots_ranked", "bots_upto", "bots_below", "bots_wait", "bots_from", "bots_to", "bots_row", "bots_rest", "bots_ask", "bots_adapt", "bots_start", "bots_down", "bots_up", "bots_chars", "update_check" };
+                                         "bots", "bots_when", "bot_level", "bots_ranked", "bots_upto", "bots_below", "bots_wait", "bots_from", "bots_to", "bots_row", "bots_rest", "bots_ask", "bots_any", "bots_idle", "bots_adapt", "bots_start", "bots_down", "bots_up", "bots_chars", "update_check" };
         size_t i;
         if (!is_op(a)) return "only the operator can change settings";
         form_get(body, "key", v2, sizeof v2);

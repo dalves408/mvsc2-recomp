@@ -13,6 +13,18 @@
  *   sub_00058C40  a fighter left off screen is held 35 units from the stage's ends, not 51.
  *   sub_000566B0  Servbot's buttons are read during hit stop while he has his armour (King Kobun); the console version
  *                 throws them away.
+ * and the changes Capcom made for the later Dreamcast discs, which the console version has:
+ *   sub_0009D5B0  a projectile or other object that is hit is not given the hit's pause.
+ *   sub_000FA580, sub_000FA710, sub_000FA7E0, sub_000FA930, sub_000F9500  Cable's Hyper Viper Beam, Psimitar, Viper Beam and
+ *                 Crackdown start with the attack number and hit record of what he did before; Crackdown sets its own as
+ *                 the rush starts.
+ *   sub_0014A9B0  Omega Red's Omega Destroyer on the ground: the same.
+ *   sub_0011BA80, sub_0011FAC0  Sakura's delayed and team hypers keep the strength of her last attack.
+ *   sub_000A7A20, sub_000A7B90, sub_000A9930  Guile's Somersault Strike keeps the strength it was called with (the blades'
+ *                 speed), but never a snapback's 2, which leaves the blades on the screen for good.
+ * Not here, on purpose: Captain Commando's kick throw without its time limit (the arcade drains a whole life bar; the
+ * tournament version limits it too), Captain America's Final Justice a frame later (a delayed hyper on that frame hangs the
+ * opponent in the air until time runs out), and the strength in Captain Commando's delayed hypers (nothing reads it).
  * Not here: Gambit's Cajun Strike leaving the stage after a snapback with the second partner. The arcade has that fault;
  * the console version already sets the strike's strength again at its start (sub_00134060), as tournaments want it. */
 #include <windows.h>

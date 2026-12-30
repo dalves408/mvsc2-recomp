@@ -556,6 +556,9 @@ static void restart(const char *extra)
 static char s_switch[300];
 static int  s_switch_set;
 static void lobby_close(void);
+#ifdef MVC2_BOT_ONLY
+static void bot_game_end(uint32_t match);
+#endif
 static void switch_launch(const char *addr)
 {
     char extra[400], ini[MAX_PATH], nm[64];
@@ -1277,6 +1280,10 @@ static void on_message(Msg *m)
             s_win.have = 1;
             s_win_pending = 1;   /* the game calls the winner first; the room's screen when it is done (win_cover) */
         }
+#ifdef MVC2_BOT_ONLY
+        /* Cancelled, or the other one left: the bot's game has no result of its own to end on, and would play on alone. */
+        if (s_role == ROLE_LOBBY && strcmp(r, "ok")) bot_game_end(id);
+#endif
         s_view.seq++;
         break;
     }
@@ -1585,6 +1592,17 @@ static uint32_t arg_u32(const char *extra, const char *sw)
     const char *p = strstr(extra, sw);
     return p ? (uint32_t)strtoul(p + strlen(sw), NULL, 10) : 0;
 }
+
+#ifdef MVC2_BOT_ONLY
+/* The match its game plays ended without a result: the game is closed, as if it had asked for the next one. */
+static void bot_game_end(uint32_t match)
+{
+    if (!s_game || s_game_match != match || s_fallback[0]) return;
+    logf_("match %u ended without a result: closing its game", match);
+    s_next_set = 1;
+    TerminateProcess(s_game, 1);
+}
+#endif
 
 static void start_game(const char *extra)
 {

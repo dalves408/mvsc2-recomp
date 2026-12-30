@@ -10,9 +10,12 @@
  * bots_ranked, and, in lobby.ini only, bot_program: the game to start (a Linux build; it needs its game files).
  *
  * bots_upto: a bot lines up only while 1 to that many people wait: with 1, only for one who has nobody to play; when a
- * second one gets in line it steps out, and after its match it gives its place up, the winner's too.
+ * second one gets in line it steps out, and after its match it gives its place up, the winner's too. While nobody is ready
+ * they practise against each other: in an empty room with bots_when=always, and with people in it too with bots_idle.
  * bots_below: only while fewer people than that are here. bots_from, bots_to: the hours. bots_row, bots_rest: a rest after
- * that many matches in a row. bots_ask: only for who writes !bot. bots_adapt: the level that suits each person. bots_chars.
+ * that many matches in a row. bots_ask: only for who writes !bot. bots_any: !bot
+ * works at any time, whatever the other rules say (people still go first). !bot !bot: the bots play each other once,
+ * for whoever watches, while nobody waits. While a bot fights, neither is accepted. bots_adapt: the level that suits each person. bots_chars.
  * bots_wait: after a match with a person in it they give people that many seconds to line up first.
  *
  * People come first: in the line a bot stands behind everyone, a bot that won steps back when two people wait, a match
@@ -340,19 +343,36 @@ static int bots_hours(void)                                /* 1: they play at th
     int h = localtime(&t)->tm_hour, a = S.bots_from, b = S.bots_to;
     return a == b || (a < b ? h >= a && h < b : h >= a || h < b);
 }
+static uint64_t g_bots_show;            /* !bot !bot: the bots play each other, once; asked for then */
+static int bots_showing(void) { return g_bots_show && !people_ready(); }
+/* bots_any: who wrote !bot is ready, so no other rule holds. */
+static int bots_called(void)
+{
+    return S.bots_any && g_bots_asker && by_num(g_bots_asker) && (line_pos(g_bots_asker) >= 0 || g_champ == g_bots_asker);
+}
 /* The rules that hold however many people wait. */
 static int bots_allowed(void)
 {
+    if (bots_called()) return 1;
     if (S.bots_below && people_here() >= S.bots_below) return 0;
     if (!bots_hours() || (g_bots_rest_until && now_ms() < g_bots_rest_until)) return 0;
     if (S.bots_ask && !(g_bots_asker && by_num(g_bots_asker) && (line_pos(g_bots_asker) >= 0 || g_champ == g_bots_asker))) return 0;
     return 1;
+}
+/* Nobody is ready: the bots play each other, in an empty room (bots_when=always) or while people are here too (bots_idle).
+ * The other rules are for playing people; only the hours hold, and the time people get after their match. */
+static int bots_practise(void)
+{
+    if (people_here() ? !S.bots_idle : strcmp(S.bots_when, "always") != 0) return 0;
+    if (people_ready() || (g_m.state != MS_NONE && !match_of_bots()) || !bots_hours()) return 0;
+    return !g_bots_over || now_ms() - g_bots_over >= (uint64_t)S.bots_wait * 1000u;
 }
 /* Whether a bot may be in the line now. */
 static int bots_may_line(void)
 {
     uint64_t now = now_ms(), wait = (uint64_t)S.bots_wait * 1000u;
     int ready = people_ready();
+    if (bots_called() || bots_showing() || bots_practise()) return 1;
     if (!bots_allowed()) return 0;
     if (g_bots_over && now - g_bots_over < wait) return 0;
     if (!S.bots_upto) return 1;
@@ -366,6 +386,8 @@ static void bots_line(void)
 {
     int i;
     if (g_bots_asker && !by_num(g_bots_asker)) g_bots_asker = 0;
+    if (g_bots_show && g_m.state != MS_NONE) g_bots_show = now_ms();
+    else if (g_bots_show && (now_ms() - g_bots_show > 60000 || !people_here())) g_bots_show = 0;
     if (g_m.state != MS_NONE || people_ready() != 1) g_bots_one = 0;
     else if (!g_bots_one) {
         g_bots_one = now_ms();
@@ -388,16 +410,39 @@ static void bots_line(void)
     for (i = g_nline - 1; i >= 0; i--) if (is_bot(g_line[i])) line_remove(g_line[i]);
 }
 
+/* How many times a line says !bot, in any letters; 0 when it says anything else too. */
+static int bots_said(const char *t)
+{
+    int n = 0;
+    for (;;) {
+        while (*t == ' ') t++;
+        if (!*t) return n;
+        if (t[0] != '!' || (t[1] | 32) != 'b' || (t[2] | 32) != 'o' || (t[3] | 32) != 't' || (t[4] && t[4] != ' ' && t[4] != '!')) return 0;
+        t += 4;
+        n++;
+    }
+}
 /* !bot in the chat: 1 when it was that (not shown to the others). */
 static int bots_asked(Client *c, const char *t)
 {
-    int i, here = 0;
-    if (!S.bots_ask || c->bot || (strcmp(t, "!bot") && strcmp(t, "!BOT") && strcmp(t, "!Bot"))) return 0;
+    int i, here = 0, said = bots_said(t);
+    if ((!S.bots_ask && !S.bots_any) || c->bot || !said) return 0;
     for (i = 0; i < MAX_CONN; i++) here += g_c[i].used && g_c[i].num && g_c[i].bot;
     if (!here) { chat_tell(c, "No bot is here now"); return 1; }
-    if (!bots_hours()) { chat_tell(c, "The bot does not play at this hour"); return 1; }
-    if (g_bots_rest_until && now_ms() < g_bots_rest_until) { chat_tell(c, "The bot rests for %d more min", (int)((g_bots_rest_until - now_ms() + 59999) / 60000)); return 1; }
+    if (g_m.state != MS_NONE && (g_m.bot[0] || g_m.bot[1])) { chat_tell(c, "A bot is fighting now: ask again when the fight is over"); return 1; }
+    if (!S.bots_any && !bots_hours()) { chat_tell(c, "The bot does not play at this hour"); return 1; }
+    if (!S.bots_any && g_bots_rest_until && now_ms() < g_bots_rest_until) { chat_tell(c, "The bot rests for %d more min", (int)((g_bots_rest_until - now_ms() + 59999) / 60000)); return 1; }
     c->bot_told = 1;
+    if (said > 1) {                                       /* one fight for each time it is asked */
+        if (here < 2) { chat_tell(c, "Only one bot is here: it has no other to play"); return 1; }
+        if (people_ready() && g_m.state == MS_NONE) { chat_tell(c, "Someone is ready to play: the bots play each other only while nobody is"); return 1; }
+        if (g_bots_show) { chat_tell(c, "Already asked for: the bots play each other next"); return 1; }
+        logf_("%s asks the bots to play each other", c->name);
+        g_bots_show = now_ms();
+        g_bot_hold = 0;
+        chat_tell(c, g_m.state != MS_NONE ? "The bots play each other after this match, if nobody is ready" : "The bots play each other");
+        return 1;
+    }
     if (g_bots_asker != c->num) logf_("%s asks for a bot", c->name);
     g_bots_asker = c->num;
     chat_tell(c, "The bot plays you when you are ready and nobody else is waiting");
@@ -461,6 +506,7 @@ static void bots_match_starts(void)
 {
     int k, l, wins;
     if (!g_m.bot[0] && !g_m.bot[1]) g_bots_asker = 0;     /* two people play */
+    g_bots_show = 0;
     if (!S.bots_adapt || g_m.bot[0] == g_m.bot[1]) return;
     k = g_m.bot[1] ? 1 : 0;
     {
@@ -660,7 +706,7 @@ static int bots_wanted(void)
     if (people) last_person = now;
     if (S.paused) return -1;                              /* as it is */
     if (!strcmp(S.bots_when, "always") && bots_hours()) return S.bots;
-    if (!bots_hours()) return 0;
+    if (!bots_hours() && !S.bots_any) return 0;           /* bots_any: they stay, someone may ask */
     if (!people) return last_person && now - last_person < 60000 ? -1 : 0;
     if (!strcmp(S.bots_when, "alone") && people >= 2) return 0;
     return S.bots;
@@ -784,7 +830,7 @@ static void bots_state_json(Buf *b)                       /* in /api/state */
         struct tm g = *gmtime(&tt), l = *localtime(&tt);
         int off = (l.tm_hour - g.tm_hour) * 60 + l.tm_min - g.tm_min;     /* the server's clock against UTC, minutes */
         if (l.tm_yday != g.tm_yday) off += (l.tm_year != g.tm_year ? l.tm_year > g.tm_year : l.tm_yday > g.tm_yday) ? 1440 : -1440;
-        snprintf(t, sizeof t, ",\"from\":%d,\"to\":%d,\"utc\":%d,\"row\":%d,\"rest\":%d,\"ask\":%d,\"adapt\":%d,\"start\":%d,\"down\":%d,\"up\":%d", S.bots_from, S.bots_to, off, S.bots_row, S.bots_rest, S.bots_ask, S.bots_adapt, S.bots_start, S.bots_down, S.bots_up);
+        snprintf(t, sizeof t, ",\"from\":%d,\"to\":%d,\"utc\":%d,\"row\":%d,\"rest\":%d,\"ask\":%d,\"any\":%d,\"idle\":%d,\"adapt\":%d,\"start\":%d,\"down\":%d,\"up\":%d", S.bots_from, S.bots_to, off, S.bots_row, S.bots_rest, S.bots_ask, S.bots_any, S.bots_idle, S.bots_adapt, S.bots_start, S.bots_down, S.bots_up);
         buf_add(b, t, strlen(t));
     }
     jkv_str(b, "chars", S.bots_chars, 1);
