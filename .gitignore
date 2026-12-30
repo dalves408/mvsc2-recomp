@@ -80,7 +80,8 @@ build_release.log
 *.md
 !/README.md
 /README.txt
-/docs/
+/docs/*
+!/docs/DEDICATED_SERVER.md
 /tools/
 /resources/icons/
 /scripts/*
