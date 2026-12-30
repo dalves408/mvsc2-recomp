@@ -272,6 +272,46 @@ Edit-Sub 'sub_000566B0' 'arcade rules: Servbot' {
   param($c)
   return (Sub1 $c '(loc_0005687C: ;\r?\n)' ('$1    { extern int mvc2_arcade_rules(void); if (mvc2_arcade_rules()) goto loc_00056ABB; } /* arcade rules: Servbot reads his buttons in hit stop */' + "`n") 'servbot')
 }
+# The later Dreamcast discs' changes, which the console version has and the arcade does not. $re: the function's lines to guard,
+# $n how many there must be. The text is matched inside the one function.
+function Edit-Lines($c, $name, $re, $n, [scriptblock]$with) {
+  $m = [regex]::Match($c, "(?s)void $name\(void\)\r?\n\{.*?\n\}\r?\n")
+  $f = $m.Value
+  $k = [regex]::Matches($f, $re).Count
+  if ($k -ne $n) { throw "arcade rules, ${name}: matched $k lines, expected $n" }
+  $f = [regex]::Replace($f, $re, [Text.RegularExpressions.MatchEvaluator]$with)
+  return $c.Substring(0, $m.Index) + $f + $c.Substring($m.Index + $m.Length)
+}
+$own = '(?m)^    (?=(?:MEM8\(esi \+ 0x1B5\)|MEM16\(esi \+ 0x1C0\)|MEM8\(esi \+ 0x1B2\)|MEM32\(esi \+ 0x1D8\)) = |\{ uint32_t _o = recomp_rmw_add16\()'
+foreach ($w in @(@('sub_000FA580', 5, 'Cable, Hyper Viper Beam'), @('sub_000FA710', 7, 'Cable, Psimitar'), @('sub_000FA7E0', 7, 'Cable, Viper Beam'),
+    @('sub_000FA930', 7, 'Cable, Crackdown'), @('sub_0014A9B0', 5, 'Omega Red, Omega Destroyer'))) {
+  $n = $w[0]; $k = $w[1]; $t = $w[2]
+  Edit-Sub $n "arcade rules: $t" {
+    param($c)
+    $c = Edit-Lines $c $n $own $k { param($m) '    if (!mvc2_arcade_rules()) ' }
+    return (Sub1 $c "(?m)^(?=void $n\(void\)\r?$)" "extern int mvc2_arcade_rules(void); /* arcade rules: $t starts with the attack before it */`n" "$t head")
+  }
+}
+Edit-Sub 'sub_000F9500' 'arcade rules: Crackdown' {
+  param($c)
+  return (Sub1 $c '(loc_000F9547: ;\r?\n)' ('$1    { extern int mvc2_arcade_rules(void); if (mvc2_arcade_rules()) { MEM8(esi + 0x1B5) = MEM8(esi + 0x1B7) ? 0x4B : 0x33; MEM16(esi + 0x1C0) = 0; MEM8(esi + 0x1B2) = 0; MEM32(esi + 0x1D8) = 0; MEM16(MEM32(0x5C9FB8) + ZX8(MEM8(esi + 2)) * 2 + 0x7C) += 1; } } /* arcade rules: Crackdown sets its attack as the rush starts */' + "`n") 'crackdown rush')
+}
+Edit-Sub 'sub_0009D5B0' 'arcade rules: hit pause' {
+  param($c)
+  return (Sub1 $c '(?m)^    MEM8\(ecx \+ 0x1B4\) = LO8\(ebx\);' '    { extern int mvc2_arcade_rules(void); if (!mvc2_arcade_rules()) MEM8(ecx + 0x1B4) = LO8(ebx); } /* arcade rules: hit pause of an object that is hit */' 'object hit pause')
+}
+# Sakura's called hypers keep the strength of the attack before them. Guile's keep it too, but never the 2 that a snapback
+# with the second partner leaves: that leaves his blades on the screen for good.
+foreach ($w in @(@('sub_0011BA80', 'esi', 4, 'Sakura, delayed hyper', ''), @('sub_0011FAC0', 'eax', 1, 'Sakura, team hyper', ''),
+    @('sub_000A7A20', 'esi', 1, 'Guile, Somersault Strike', ' || MEM8(esi + 0x1B7) > 1'), @('sub_000A7B90', 'esi', 1, 'Guile, delayed hyper', ' || MEM8(esi + 0x1B7) > 1'),
+    @('sub_000A9930', 'eax', 1, 'Guile, team hyper', ' || MEM8(eax + 0x1B7) > 1'))) {
+  $n = $w[0]; $r = $w[1]; $k = $w[2]; $t = $w[3]; $or = $w[4]
+  Edit-Sub $n "arcade rules: $t" {
+    param($c)
+    $c = Edit-Lines $c $n "(?m)^    (?=MEM8\($r \+ 0x1B7\) = )" $k { param($m) "    if (!mvc2_arcade_rules()$or) " }
+    return (Sub1 $c "(?m)^(?=void $n\(void\)\r?$)" "extern int mvc2_arcade_rules(void); /* arcade rules: $t keeps the strength */`n" "$t head")
+  }
+}
 # Sound chip registers named by a constant address (0xFE800000-0xFE87FFFF): call the APU instead of faulting into it
 # (toolkit xbox_ApuRead32/xbox_ApuWrite32). The music thread writes a dozen per voice per pass; a fault costs microseconds.
 foreach ($f in Get-ChildItem (Join-Path $PSScriptRoot '..\src\recomp\gen\recomp_*.c')) {
