@@ -1,0 +1,117 @@
+diff --git a/src/video/gpu_present.c b/src/video/gpu_present.c
+index 961b63f..79fa409 100644
+--- a/src/video/gpu_present.c
++++ b/src/video/gpu_present.c
+@@ -18,7 +18,7 @@
+ #define COBJMACROS
+ #include <windows.h>
+ #include <d3d11.h>
+-#include <dxgi.h>
++#include <dxgi1_4.h>
+ #include <d3dcompiler.h>
+ #include <stdio.h>
+ #include <stdint.h>
+@@ -78,7 +78,30 @@ void gpu_present_set_source(void *shared_handle, uint32_t width, uint32_t height
+     InterlockedIncrement(&s_src_gen);
+ }
+ 
+-void gpu_present_frame_ready(void) { InterlockedIncrement(&s_src_serial); }
++/* Delay. The window used to present on every refresh with Windows' default queue, so a finished
++ * frame stood behind older ones (measured finished to screen, 60 Hz: 41 ms, now 30). Now a new frame is presented the moment it is finished,
++ * once, and takes the place of one still waiting (a flip-model chain, sync interval 0: Windows shows the newest at the
++ * next refresh, whole, never torn). Without such a chain: at most one picture waits. RECOMP_PRESENT_MODEL (tests): blt
++ * for the older kind of chain, old also with the queue as it was. */
++static int    s_flip_model;
++static HANDLE s_new_frame;                     /* set by gpu_present_frame_ready */
++static int    s_low_delay = 1;
++void gpu_present_frame_ready(void)
++{
++    InterlockedIncrement(&s_src_serial);
++    if (s_new_frame) SetEvent(s_new_frame);
++}
++/* Before a frame is taken: one not shown yet. A title that draws nothing new is shown again
++ * after 20 ms, so the window still follows its size and its messages. */
++static void wait_for_frame(void)
++{
++    DWORD t0, spent;
++    if (!s_low_delay || !s_vsync) return;
++    if (!s_src_handle || !s_new_frame) return;
++    t0 = GetTickCount();
++    while (s_src_serial == s_src_shown && (spent = GetTickCount() - t0) < 20)
++        WaitForSingleObject(s_new_frame, 20 - spent);
++}
+ void gpu_present_set_vsync(int on) { s_vsync = on != 0; }
+ void gpu_present_set_stretch(int on) { s_stretch = on != 0; }
+ 
+@@ -363,7 +386,8 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
+     D3D11_SAMPLER_DESC smp;
+     ID3DBlob *vsb, *psb;
+     HRESULT hr;
+-    const char *v = getenv("RECOMP_PRESENT_VSYNC"), *f = getenv("RECOMP_PRESENT_FILTER");
++    const char *v = getenv("RECOMP_PRESENT_VSYNC"), *f = getenv("RECOMP_PRESENT_FILTER"),
++               *m = getenv("RECOMP_PRESENT_MODEL");
+ 
+     if (v && v[0] == '0')
+         s_vsync = 0;
+@@ -381,9 +405,31 @@ int gpu_present_init(HWND hwnd, uint32_t width, uint32_t height)
+     sd.Windowed          = TRUE;
+     sd.SwapEffect        = DXGI_SWAP_EFFECT_DISCARD;
+ 
+-    hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+-                                       NULL, 0, D3D11_SDK_VERSION, &sd,
+-                                       &s_chain, &s_dev, NULL, &s_ctx);
++    if (m && !strcmp(m, "old")) s_low_delay = 0;
++    s_new_frame = CreateEventA(NULL, FALSE, FALSE, NULL);
++    hr = E_FAIL;
++    if (!m || !*m) {                           /* Windows 10 and later */
++        sd.BufferCount = 3;
++        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++        hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
++                                           NULL, 0, D3D11_SDK_VERSION, &sd,
++                                           &s_chain, &s_dev, NULL, &s_ctx);
++        s_flip_model = SUCCEEDED(hr);
++    }
++    if (FAILED(hr)) {
++        sd.BufferCount = 1;
++        sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
++        hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
++                                           NULL, 0, D3D11_SDK_VERSION, &sd,
++                                           &s_chain, &s_dev, NULL, &s_ctx);
++    }
++    if (SUCCEEDED(hr) && s_low_delay) {      /* the flip chain too: without it pictures pile up at times */
++        IDXGIDevice1 *d1 = NULL;
++        if (SUCCEEDED(ID3D11Device_QueryInterface(s_dev, &IID_IDXGIDevice1, (void **)&d1))) {
++            IDXGIDevice1_SetMaximumFrameLatency(d1, 1);
++            IDXGIDevice1_Release(d1);
++        }
++    }
+     if (FAILED(hr)) {
+         fprintf(stderr, "  [D3D] device/swap chain failed (0x%08lX); staying on GDI\n",
+                 (unsigned long)hr);
+@@ -493,11 +539,13 @@ int gpu_present_frame(const uint32_t *pixels)
+     float sx, sy;
+     UINT aw;
+     int use_src, resized = 0;
+-    LONG serial = s_src_serial;
++    LONG serial;
+     ID3D11ShaderResourceView *show;
+ 
+     if (!s_rtv || !pixels)
+         return 0;
++    wait_for_frame();
++    serial = s_src_serial;
+     source_follow();
+     use_src = s_src_srv != NULL;
+     client_size(&cw, &ch);
+@@ -583,7 +631,10 @@ int gpu_present_frame(const uint32_t *pixels)
+     shot_poll();
+     /* Paced only when Present waited for the vblank: with RECOMP_PRESENT_VSYNC=0
+      * the caller keeps its own 16 ms sleep instead of spinning a core. */
+-    return IDXGISwapChain_Present(s_chain, (UINT)s_vsync, 0) == S_OK && s_vsync;
++    {
++        int vsync = s_vsync, newest = vsync && s_flip_model && use_src;   /* paced by the frames themselves */
++        return IDXGISwapChain_Present(s_chain, vsync && !newest ? 1 : 0, 0) == S_OK && vsync;
++    }
+ }
+ 
+ void gpu_present_shutdown(void)
