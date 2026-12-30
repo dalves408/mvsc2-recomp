@@ -149,7 +149,7 @@ async function start() {
     // Redraw when something real changed; the counters (time here, match time, load) only every 5 s, so buttons
     // are not replaced under a finger.
     const key = JSON.stringify(S, (k, v) => (k === 'secs' || k === 'load' || k === 'last' || k === 'when' || k === 'frames' || k === 'waited' || k.startsWith('ping_')) ? undefined : v);
-    if (key !== lastKey || Date.now() - lastDraw > 5000) { lastKey = key; render(); }
+    if (key !== lastKey || held || Date.now() - lastDraw > 5000) { lastKey = key; render(true); }
   };
   es.addEventListener('signedout', () => { toast('Signed out'); showLogin(); });
   es.onerror = () => { $('liveChip').textContent = 'reconnecting'; $('liveChip').classList.remove('live'); };
@@ -163,7 +163,19 @@ function tabs() {
   return t;
 }
 
-function render() {
+// A menu, a field or a button on the page being used right now: a redraw would close the menu or take the button away.
+// The next update (they come every second or so) draws what was missed.
+let pressed = 0, held = false;
+const inUse = () => {
+  const e = document.activeElement;
+  return Date.now() < pressed || !!e && $('main').contains(e) && e.id !== 'sayText' &&
+    (e.tagName === 'SELECT' || e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' && !/^(checkbox|radio|file|button)$/.test(e.type)));
+};
+$('main').addEventListener('pointerdown', () => { pressed = Date.now() + 5000; });
+for (const n of ['pointerup', 'pointercancel']) addEventListener(n, () => { pressed = Math.min(pressed, Date.now() + 300); });
+$('main').addEventListener('change', e => { if (e.target.tagName === 'SELECT') { e.target.blur(); pressed = 0; } }, true);     // chosen: updates go on
+
+function render(live) {                  // live: an update from the server, not something done on the page
   if (!S) return;
   lastDraw = Date.now();
   $('roomName').textContent = S.room.name;
@@ -182,7 +194,8 @@ function render() {
   $('tabs').innerHTML = tl.map(([k, n]) => `<button class="${k === tab ? 'on' : ''}" data-t="${k}">${n}</button>`).join('');
   $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => { tab = b.dataset.t; histView = null; histData = null; statPick = null; formDirty = false; render(); });
   const m = $('main');
-  if (formDirty) return;                 // unsaved edits on this tab: leave it as it is
+  held = !!live && inUse();
+  if (formDirty || held) return;         // unsaved edits on this tab, or a menu open on it: leave it as it is
   const keepScroll = tab === 'chat' && m.querySelector('.chat');
   if (keepScroll) { const c = m.querySelector('.chat'); chatStick = c.scrollTop + c.clientHeight >= c.scrollHeight - 30; }
   const active = document.activeElement && document.activeElement.id;
@@ -230,7 +243,7 @@ function personSheet(num) {
 function sheet(html, bind) { $('sheetBox').innerHTML = html; $('sheet').classList.remove('hidden'); bind && bind(); }
 function closeSheet() { $('sheet').classList.add('hidden'); }
 $('sheet').onclick = e => { if (e.target.id === 'sheet') closeSheet(); };
-$('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k || e.target.id === 'wdText') formDirty = true; });
+$('main').addEventListener('input', e => { if (e.target.closest('#addMod') || e.target.dataset.k || e.target.id === 'wdText' || e.target.closest('#bChars')) formDirty = true; });
 
 const PAD = ['', 'chat open: no buttons', 'another window is in front: buttons do nothing in the game'];
 function matchNet(mt) {             // how the match's connection is, as the two games say (after 1.1.2)
@@ -597,6 +610,8 @@ function botsTab(m) {
       <div><label>People in the room</label><select id="bBelow"><option value="0">However many</option>${nums(2, Math.max(S.room.max_players, B.below)).map(i => opt(i, B.below, 'Fewer than ' + i)).join('')}</select></div>
       <div><label>Seconds people get to line up first after a match (0-300)</label><input type="number" id="bWait" min="0" max="300" value="${B.wait}"></div>
       <div><label>Only when someone asks</label><select id="bAsk"><option value="0">No</option>${opt(1, B.ask, 'Yes: they write !bot in the chat')}</select></div>
+      <div><label>While people are here but nobody is ready</label><select id="bIdle"><option value="0">The bots wait</option>${opt(1, B.idle, 'The bots fight each other')}</select></div>
+      <div><label>!bot in the chat works at any time</label><select id="bAny"><option value="0">No</option>${opt(1, B.any, 'Yes: outside these limits, hours and rests too')}</select></div>
       <div><label>Play from (your time)</label><select id="bFrom">${hrs(B.from)}</select></div>
       <div><label>Until (the same hour: all day)</label><select id="bTo">${hrs(B.to)}</select></div>
       <div><label>Matches in a row with people</label><select id="bRow"><option value="0">No limit</option>${[...new Set([1,2,3,4,5,6,8,10,15,20,B.row])].filter(i => i).sort((a, b) => a - b).map(i => opt(i, B.row, i)).join('')}</select></div>
@@ -625,10 +640,11 @@ function botsTab(m) {
     <input type="file" id="brFile" class="hidden" accept=".txt,text/plain"></div>`;
   const set = (id, key, done) => $(id).onchange = () => act({ a:'set', key, value:$(id).value }, done);
   set('bCount', 'bots', 'Saved'); set('bWhen', 'bots_when', 'Saved'); set('bLevel', 'bot_level', 'Saved'); set('bRank', 'bots_ranked', 'Saved');
-  for (const [id, key] of [['bUpto','upto'],['bBelow','below'],['bWait','wait'],['bAsk','ask'],['bFrom','from'],['bTo','to'],['bRow','row'],['bRest','rest'],['bAdapt','adapt'],['bStart','start'],['bDown','down'],['bUp','up']]) if ($(id)) set(id, 'bots_' + key, 'Saved');
+  for (const [id, key] of [['bUpto','upto'],['bBelow','below'],['bWait','wait'],['bAsk','ask'],['bAny','any'],['bIdle','idle'],['bFrom','from'],['bTo','to'],['bRow','row'],['bRest','rest'],['bAdapt','adapt'],['bStart','start'],['bDown','down'],['bUp','up']]) if ($(id)) set(id, 'bots_' + key, 'Saved');
   $('bCharBox').ontoggle = e => botCharsOpen = e.target.open;
-  $('bCharSave').onclick = () => act({ a:'set', key:'bots_chars', value:[...m.querySelectorAll('#bChars input:checked')].map(e => e.value).join(',') }, 'From their next match');
-  $('bCharNone').onclick = () => act({ a:'set', key:'bots_chars', value:'' }, 'From their next match');
+  const charSet = value => act({ a:'set', key:'bots_chars', value }, 'From their next match').then(() => { formDirty = false; });
+  $('bCharSave').onclick = () => charSet([...m.querySelectorAll('#bChars input:checked')].map(e => e.value).join(','));
+  $('bCharNone').onclick = () => charSet('');
   m.querySelectorAll('[data-lv]').forEach(e => e.onchange = () => act({ a:'bot_set', id:e.dataset.lv, level:e.value }, 'From its next match'));
   const name = id => B.list.find(b => b.id === id).name;
   m.querySelectorAll('[data-rn]').forEach(e => e.onclick = () => { const n = prompt('Its name', name(e.dataset.rn)); if (n) act({ a:'bot_set', id:e.dataset.rn, name:n }, 'Renamed'); });
