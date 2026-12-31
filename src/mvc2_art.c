@@ -126,6 +126,9 @@ static void load(void)
     snprintf(afs, sizeof afs, GAME_DIR "\\xbox\\afs02.afs");
     if (GetFileAttributesA(afs) == INVALID_FILE_ATTRIBUTES && GetModuleFileNameA(NULL, afs, MAX_PATH - 32) && (sl = strrchr(afs, '\\')) != NULL)
         strcpy(sl, "\\" GAME_DIR "\\xbox\\afs02.afs");
+#ifdef __ANDROID__
+    { extern const char *port_storage_big(void); if (port_storage_big()[0]) snprintf(afs, sizeof afs, "%s\\" GAME_DIR "\\xbox\\afs02.afs", port_storage_big()); }     /* on the SD card */
+#endif
     if (!(raw = afs_file(afs, "SELTEX.BIN", &rn))) { fprintf(stderr, "[ART] no SELTEX.BIN in %s: no portraits\n", afs); return; }
     sel = unpack(raw, rn, &sn);
     free(raw);

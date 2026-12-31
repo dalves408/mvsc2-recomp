@@ -271,7 +271,84 @@ static void put_paint(void *u, int y, int x0, int x1, const float *cov)
         else if (a) r[x] = mix(r[x], p->c, a);
     }
 }
-static void paint(DC *d, const Shape *s, int wind, COLORREF c) { Paint p = { d, bgr(c) }; raster(s, wind, &d->s.clip, put_paint, &p); }
+/* Shapes as they were filled before, for the same reason as the words further down: the lines round a heading's letters and
+ * the circles of the background are the same at every painting of the room's panel. Kept from the second time on. */
+typedef struct { int y, x0, x1; uint32_t at; } FillRow;
+typedef struct { uint64_t hash; uint32_t used, n, nr, bytes; int wind; RECT clip; FillRow *r; uint16_t *a; } Fill;
+#define FILLS 256
+#define FILL_BYTES (4u << 20)
+static Fill s_fill[FILLS];
+static uint64_t s_fill_seen[1024];
+static uint32_t s_fill_tick, s_fill_bytes;
+static pthread_mutex_t s_fill_mx = PTHREAD_MUTEX_INITIALIZER;
+static void fill_drop(Fill *f) { s_fill_bytes -= f->bytes; free(f->r); free(f->a); memset(f, 0, sizeof *f); }
+typedef struct { Paint p; Fill *f; uint32_t cr, ca, na; int bad; } FillRec;
+static void put_keep(void *u, int y, int x0, int x1, const float *cov)
+{
+    FillRec *k = (FillRec *)u; Fill *f = k->f;
+    uint32_t n = (uint32_t)(x1 - x0), i;
+    put_paint(&k->p, y, x0, x1, cov);
+    if (k->bad) return;
+    if (f->nr == k->cr) { FillRow *r = (FillRow *)realloc(f->r, sizeof *r * (k->cr = k->cr * 2 + 64)); if (!r) { k->bad = 1; return; } f->r = r; }
+    if (k->na + n > k->ca) { uint16_t *a = (uint16_t *)realloc(f->a, 2 * (size_t)(k->ca = (k->ca + n) * 2)); if (!a) { k->bad = 1; return; } f->a = a; }
+    f->r[f->nr++] = (FillRow){ y, x0, x1, k->na };
+    for (i = 0; i < n; i++) { uint32_t a = (uint32_t)(cov[i] + 0.5f); f->a[k->na + i] = (uint16_t)(a > 256 ? 256 : a); }
+    k->na += n;
+    if (k->na > FILL_BYTES / 8) k->bad = 1;
+}
+static void paint(DC *d, const Shape *s, int wind, COLORREF c)
+{
+    Paint p = { d, bgr(c) };
+    uint64_t h = 14695981039346656037ull;
+    uint32_t i, x;
+    int k, old = 0;
+    const RECT *q = &d->s.clip;
+    if (s->n < 3) return;
+    for (k = 0; k < s->n; k++) { uint64_t v; memcpy(&v, &s->p[k], 8); h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
+    for (k = 0; k < s->c; k++) h = (h ^ (uint32_t)s->end[k]) * 1099511628211ull;
+    h = (h ^ (uint64_t)(uint32_t)q->left << 32 ^ (uint32_t)q->top) * 1099511628211ull; h = (h ^ (uint64_t)(uint32_t)q->right << 32 ^ (uint32_t)q->bottom ^ (uint32_t)wind << 24) * 1099511628211ull;
+    h ^= h >> 31;
+    pthread_mutex_lock(&s_fill_mx);
+    for (i = 0; i < FILLS; i++) {
+        Fill *f = &s_fill[i];
+        if (f->nr && f->hash == h && f->n == (uint32_t)s->n && f->wind == wind && !memcmp(&f->clip, q, sizeof *q)) {
+            f->used = ++s_fill_tick;
+            for (x = 0; x < f->nr; x++) {
+                const FillRow *o = &f->r[x];
+                const uint16_t *a = f->a + o->at;
+                uint32_t *r = row(d->bm, o->y);
+                const uint8_t *m = d->s.mask ? d->s.mask->a + (size_t)o->y * d->bm->w : NULL;
+                int xx;
+                for (xx = o->x0; xx < o->x1; xx++, a++) {
+                    uint32_t v = *a;
+                    if (!v) continue;
+                    if (m) v = v * (m[xx] + (m[xx] >> 7)) >> 8;
+                    if (v >= 256) r[xx] = p.c; else if (v) r[xx] = mix(r[xx], p.c, v);
+                }
+            }
+            pthread_mutex_unlock(&s_fill_mx);
+            return;
+        }
+        if (!f->nr) old = (int)i; else if (s_fill[old].nr && f->used < s_fill[old].used) old = (int)i;
+    }
+    if (s_fill_seen[h & 1023] != h) {           /* the first time: only its number */
+        s_fill_seen[h & 1023] = h;
+        pthread_mutex_unlock(&s_fill_mx);
+        raster(s, wind, q, put_paint, &p);
+        return;
+    }
+    {
+        FillRec rec = { p, &s_fill[old], 0, 0, 0, 0 };
+        Fill *f = rec.f;
+        fill_drop(f);
+        while (s_fill_bytes > FILL_BYTES) { Fill *w = NULL; for (i = 0; i < FILLS; i++) if (s_fill[i].nr && (!w || s_fill[i].used < w->used)) w = &s_fill[i]; if (!w) break; fill_drop(w); }
+        raster(s, wind, q, put_keep, &rec);
+        if (rec.bad || !f->nr) { free(f->r); free(f->a); memset(f, 0, sizeof *f); }
+        else { f->hash = h; f->n = (uint32_t)s->n; f->wind = wind; f->clip = *q; f->used = ++s_fill_tick; f->bytes = rec.na * 2 + f->nr * (uint32_t)sizeof(FillRow); s_fill_bytes += f->bytes;
+            { uint16_t *a = (uint16_t *)realloc(f->a, (size_t)rec.na * 2 + 2); if (a) f->a = a; } }
+    }
+    pthread_mutex_unlock(&s_fill_mx);
+}
 
 static void seg(Shape *s, Pt a, Pt b, float h)                              /* one segment of a line, 2h wide */
 {
@@ -836,11 +913,108 @@ static float text_w(const Look *l, const char *s, int n, int extra)
     while (s < e) w += char_w(l, next_char(&s, e), extra);
     return w;
 }
+/* Words as they were drawn before: a page is mostly the same words again (the room's panel, each time a number on it
+ * changes), and working out their outlines was a tenth of a small core during a fight. What is kept is how much of each
+ * pixel the word covers; colour, clipping and mask are the caller's. */
+typedef struct { uint32_t hash, used; int n, extra, x0, y0, w, h; float sx, sy, slant, bold, fx; const Face *f; char *s; uint16_t *a; } Word;
+#define WORDS 256
+#define WORD_BYTES (3u << 20)
+static Word s_word[WORDS];
+static uint32_t s_word_tick, s_word_bytes;
+static pthread_mutex_t s_word_mx = PTHREAD_MUTEX_INITIALIZER;
+static void word_drop(Word *w) { if (w->a) s_word_bytes -= (uint32_t)(w->w * w->h) * 2; free(w->a); free(w->s); memset(w, 0, sizeof *w); }
+static void put_word(void *u, int y, int x0, int x1, const float *cov)
+{
+    Word *w = (Word *)u;
+    uint16_t *r = w->a + (size_t)y * (size_t)w->w;
+    int x;
+    for (x = x0; x < x1; x++) { uint32_t a = (uint32_t)(cov[x - x0] + 0.5f), was = r[x]; a = a > 256 ? 256 : a; r[x] = (uint16_t)(was + a - (was * a + 128) / 256); }
+}
+static void text_shapes(DC *d, const Look *l, float x, float base, const char *s, int n, Shape *own, Shape *o);
+static int text_word(DC *d, const Look *l, float x, float base, const char *s, int n)
+{
+    uint32_t h = 2166136261u, i, old = 0;
+    float fx = x - floorf(x);
+    int left = (int)floorf(x), top = (int)base, k, yy, xx, ok = 0;
+    Word *w = NULL;
+    if (n < 1 || n > 160 || base != floorf(base)) return 0;
+    for (k = 0; k < n; k++) h = (h ^ (uint8_t)s[k]) * 16777619u;
+    pthread_mutex_lock(&s_word_mx);
+    for (i = 0; i < WORDS; i++) {
+        Word *q = &s_word[i];
+        if (q->a && q->hash == h && q->n == n && q->f == l->f && q->sx == l->sx && q->sy == l->sy && q->slant == l->slant && q->bold == l->bold
+            && q->extra == d->s.extra && q->fx == fx && !memcmp(q->s, s, (size_t)n)) { w = q; break; }
+        if (!q->a) { if (s_word[old].a) old = i; } else if (s_word[old].a && q->used < s_word[old].used) old = i;
+    }
+    if (!w) {
+        Shape own = { 0 }, o = { 0 };
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        RECT c;
+        w = &s_word[old];
+        word_drop(w);
+        while (s_word_bytes > WORD_BYTES) { Word *q = NULL; for (i = 0; i < WORDS; i++) if (s_word[i].a && (!q || s_word[i].used < q->used)) q = &s_word[i]; if (!q) break; word_drop(q); }
+        text_shapes(d, l, 4.0f + fx, 0.0f, s, n, &own, &o);
+        for (k = 0; k < own.n; k++) { Pt p = own.p[k]; if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
+        for (k = 0; k < o.n; k++) { Pt p = o.p[k]; if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }
+        if (own.n >= 3 && x1 - x0 < 4000 && y1 - y0 < 400) {
+            int ox = (int)floorf(x0) - 1, oy = (int)floorf(y0) - 1;
+            w->w = (int)ceilf(x1) + 1 - ox; w->h = (int)ceilf(y1) + 1 - oy; w->x0 = ox - 4; w->y0 = oy;
+            w->a = (uint16_t *)calloc((size_t)w->w * (size_t)w->h, 2); w->s = (char *)malloc((size_t)n);
+            if (w->a && w->s) {
+                for (k = 0; k < own.n; k++) { own.p[k].x -= (float)ox; own.p[k].y -= (float)oy; }
+                for (k = 0; k < o.n; k++) { o.p[k].x -= (float)ox; o.p[k].y -= (float)oy; }
+                SetRect(&c, 0, 0, w->w, w->h);
+                if (o.n) raster(&o, WINDING, &c, put_word, w);
+                raster(&own, WINDING, &c, put_word, w);
+                memcpy(w->s, s, (size_t)n);
+                w->hash = h; w->n = n; w->f = l->f; w->sx = l->sx; w->sy = l->sy; w->slant = l->slant; w->bold = l->bold; w->extra = d->s.extra; w->fx = fx;
+                s_word_bytes += (uint32_t)(w->w * w->h) * 2;
+            } else { free(w->a); free(w->s); memset(w, 0, sizeof *w); }
+        }
+        sh_free(&own); sh_free(&o);
+    }
+    if (w->a) {
+        const RECT *c = &d->s.clip;
+        uint32_t col = bgr(d->s.text);
+        w->used = ++s_word_tick;
+        for (yy = 0; yy < w->h; yy++) {
+            int y = top + w->y0 + yy, xl = left + w->x0, a0 = xl < c->left ? c->left - xl : 0, a1 = xl + w->w > c->right ? c->right - xl : w->w;
+            const uint16_t *a = w->a + (size_t)yy * (size_t)w->w;
+            const uint8_t *m;
+            uint32_t *r;
+            if (y < c->top || y >= c->bottom) continue;
+            r = row(d->bm, y); m = d->s.mask ? d->s.mask->a + (size_t)y * d->bm->w : NULL;
+            for (xx = a0; xx < a1; xx++) {
+                uint32_t v = a[xx];
+                if (!v) continue;
+                if (m) v = v * (m[xl + xx] + (m[xl + xx] >> 7)) >> 8;
+                if (v >= 256) r[xl + xx] = col; else if (v) r[xl + xx] = mix(r[xl + xx], col, v);
+            }
+        }
+        ok = 1;
+    }
+    pthread_mutex_unlock(&s_word_mx);
+    return ok;
+}
+/* The outlines of a run of letters, and (heavier) of the line round them. */
+static void text_shapes(DC *d, const Look *l, float x, float base, const char *s, int n, Shape *own, Shape *o)
+{
+    const char *e = s + n;
+    while (s < e) {
+        uint32_t c = next_char(&s, e); int g = glyph_of(l->f, c);
+        Mat m = { l->sx / l->f->em, 0, l->sy * l->slant / l->f->em, -l->sy / l->f->em, x + l->bold / 2, base };
+        if (!g && c > 127) g = glyph_of(l->f, '?');
+        if (c >= 32) glyph(l->f, g, &m, own, 0);
+        x += char_w(l, c, d->s.extra);
+    }
+    if (l->bold > 0) { int c, k = 0; for (c = 0; c < own->c; c++) { int b = k; for (; k < own->end[c]; k++) seg(o, own->p[k], own->p[k + 1 < own->end[c] ? k + 1 : b], l->bold); } }
+}
 static void text_at(DC *d, const Look *l, float x, float base, const char *s, int n)
 {
     const char *e = s + n;
     Shape own = { 0 }, *t = d->in_path ? &d->path : &own;
     if (!l->f || !l->f->d) return;
+    if (!d->in_path && text_word(d, l, x, base, s, n)) return;
     while (s < e) {
         uint32_t c = next_char(&s, e); int g = glyph_of(l->f, c);
         Mat m = { l->sx / l->f->em, 0, l->sy * l->slant / l->f->em, -l->sy / l->f->em, x + l->bold / 2, base };

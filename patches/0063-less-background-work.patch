@@ -1,0 +1,115 @@
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -1838,8 +1838,12 @@
+         float g0 = f->gain_valid ? f->gain_prev[b] : g;
+         float step = (g - g0) / NUM_SAMPLES_PER_FRAME;
+         f->gain_prev[b] = g;
+-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+-            mixbins[bin[b]][i] += (g0 + step * (i + 1)) * samples[i][b % channels];
++        {   /* the bins and the samples are apart, and the side does not change: four at a time, where the compiler can */
++            float *restrict to = mixbins[bin[b]];
++            const float (*restrict from)[2] = (const float (*)[2])samples;
++            int side = b % channels;
++            if (g0 == 0.0f && step == 0.0f) continue;       /* nothing of it is heard in this bin */
++            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) to[i] += (g0 + step * (float)(i + 1)) * from[i][side];
+         }
+     }
+     d->vp.filters[v].gain_valid = true;
+diff --git a/src/input/keyboard.c b/src/input/keyboard.c
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -189,8 +189,9 @@
+ 
+ int xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out)
+ {
+-    const char *v = getenv("RECOMP_KEYBOARD");
+-    if (!v || !*v || *v == '0')
++    static int on = -1;                 /* asked 250 times a second */
++    if (on < 0) { const char *v = getenv("RECOMP_KEYBOARD"); on = v && *v && *v != '0'; }
++    if (!on)
+         return 0;
+     xbox_InputKeyboardState(out);
+     return 1;
+diff --git a/src/input/sdl3_pad.c b/src/input/sdl3_pad.c
+--- a/src/input/sdl3_pad.c
++++ b/src/input/sdl3_pad.c
+@@ -393,17 +393,26 @@
+ void sdl3pad_publish(SdlPadShare *s)
+ {
+     static SdlPadShare *was;
+-    static uint32_t had[NPADS];
++    static uint32_t had[NPADS], type[NPADS], rumbles[NPADS], pass;
++    static uint8_t there[NPADS];
+     SdlPadShare n;
+     int i;
++    pass++;
+     if (s != was) { was = s; memset(had, 0, sizeof had); }
+     if (s->swap & 4u && (s->swap & 3u) != (uint32_t)s_swap) sdl3pad_set_swap((int)(s->swap & 3u));
+     memset(&n, 0, sizeof n);
+     for (i = 0; i < NPADS; i++) {
+         XINPUT_CAPABILITIES c;
+-        if (sdl3pad_get_state((DWORD)i, &n.pad[i].st) != ERROR_SUCCESS) continue;
+-        n.pad[i].type = (uint32_t)sdl3pad_get_type((DWORD)i);
+-        if (sdl3pad_get_caps((DWORD)i, 0, &c) == ERROR_SUCCESS) n.pad[i].rumbles = c.Vibration.wLeftMotorSpeed != 0;
++        /* This runs hundreds of times a second: a port without a pad is looked at every 16th time, and what kind of
++         * pad it is, and whether it rumbles, every 64th. */
++        if (!there[i] && (pass + (uint32_t)i) % 16) continue;
++        if (sdl3pad_get_state((DWORD)i, &n.pad[i].st) != ERROR_SUCCESS) { there[i] = 0; continue; }
++        if (!there[i] || (pass + (uint32_t)i) % 64 == 0) {
++            type[i] = (uint32_t)sdl3pad_get_type((DWORD)i);
++            rumbles[i] = sdl3pad_get_caps((DWORD)i, 0, &c) == ERROR_SUCCESS && c.Vibration.wLeftMotorSpeed != 0;
++        }
++        there[i] = 1;
++        n.pad[i].type = type[i]; n.pad[i].rumbles = rumbles[i];
+     }
+     s->seq++;
+     MemoryBarrier();
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -1266,12 +1266,15 @@
+         if (plugged) {
+             int q, all_configured = 1;
+             static unsigned long absent_since[USB_GAMEPAD_MAX];
++            static int there[USB_GAMEPAD_MAX];      /* the other ports' pads: looked for every 8th pass (32 ms) */
++            static unsigned look;
++            int fresh = !(look++ & 7u);
+             for (q = 0; q < USB_GAMEPAD_MAX; q++)
+                 if (s_pad_plugged[q] && !usb_gamepad_configured(q))
+                     all_configured = 0;
+             for (q = 1; q < USB_GAMEPAD_MAX && (unsigned)q < s_ndp; q++) {
+                 unsigned port = (first_port + (unsigned)q) % s_ndp;
+-                int want = s_auto_pads ? (xbox_InputPadPresent((DWORD)q) ? 1 : 0) : (q < s_npads);
++                int want = s_auto_pads ? (fresh ? (there[q] = xbox_InputPadPresent((DWORD)q) ? 1 : 0) : there[q]) : (q < s_npads);
+                 if (want)
+                     absent_since[q] = 0;
+                 if (want && !s_pad_plugged[q]) {
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -829,6 +829,9 @@
+  * kernel timer thread from KeSetTimer among them. The mask is taken once,
+  * from the first thread to ask, before any pin. */
+ static DWORD_PTR s_process_mask;
++/* A title that gives its busiest threads cores of their own says here which are left for the threads made from now on
++ * (0: all of the process's). Those busy ones set their own mask when they start. */
++DWORD_PTR xbox_HostThreadMask;
+ 
+ static DWORD_PTR process_mask_capture(void)
+ {
+@@ -864,11 +867,12 @@
+ #if defined(__linux__)
+     /* The process mask, not the creator's: see process_mask_capture. */
+     if (s_process_mask) {
++        DWORD_PTR m = xbox_HostThreadMask ? xbox_HostThreadMask : s_process_mask;
+         cpu_set_t set;
+         int i;
+         CPU_ZERO(&set);
+-        for (i = 0; i < (int)(8 * sizeof s_process_mask) && i < CPU_SETSIZE; i++)
+-            if (s_process_mask & ((DWORD_PTR)1 << i))
++        for (i = 0; i < (int)(8 * sizeof m) && i < CPU_SETSIZE; i++)
++            if (m & ((DWORD_PTR)1 << i))
+                 CPU_SET(i, &set);
+         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+     }

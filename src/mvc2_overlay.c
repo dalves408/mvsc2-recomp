@@ -88,6 +88,8 @@ extern void mvc2_rumble_strong_set(int on);
 extern int port_touch_setting(void);
 extern void port_touch_set(int on);
 extern void port_android_report(void), port_android_folder(const char *top);
+extern const char *port_storage_big(void), *port_storage_card(void);
+extern void port_storage_ask_move(void);
 extern int port_turn_setting(void);
 extern void port_turn_set(int any);
 extern void port_touch_edit(void), port_touch_edit_done(void);
@@ -312,6 +314,7 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
        IT_TOUCH,                                                  /* GAME, Android: the controls on the touch screen */
        IT_LAYOUT, IT_TURN,                                        /* GAME, Android: arrange those; the screen's rotation */
        IT_REPORT,                                                 /* GAME, Android: the logs in one file, to send */
+       IT_STORAGE,                                                /* GAME, Android: the big files to the SD card, or back */
        IT_MUSICDIR, IT_BORDERDIR,                                 /* GAME and VIDEO, Android: those folders in the Files app */
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
@@ -332,6 +335,7 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "On-screen controls",
     "Edit touch controls", "Screen rotation",
     "Report a problem",
+    "Move to SD card",
     "Open music folder", "Open border folder",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
@@ -408,6 +412,9 @@ static int tab_rows(int *out)
 #endif
                                };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
+#ifdef __ANDROID__
+        if (port_storage_big()[0] || port_storage_card()[0]) out[n++] = IT_STORAGE;
+#endif
     } else if (s_tab == TAB_VIDEO) {
         static const int r[] = { IT_SEC_SCREEN, IT_FS, IT_STRETCH, IT_BORDER, IT_VSYNC,
                                  IT_SEC_PICTURE, IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_HIRES, IT_AUTO,
@@ -456,7 +463,7 @@ extern int  mvc2_fw_state(void);
 extern int  mvc2_fw_busy(void);
 extern void mvc2_fw_check(void);
 extern void mvc2_fw_open(void);
-static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF || i == IT_REPORT || i == IT_LAYOUT || i == IT_MUSICDIR || i == IT_BORDERDIR; }
+static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF || i == IT_REPORT || i == IT_LAYOUT || i == IT_STORAGE || i == IT_MUSICDIR || i == IT_BORDERDIR; }
 
 /* A text line's text and its size. */
 static char *text_of(int i, size_t *cap)
@@ -555,6 +562,9 @@ static int set_get(int i)
 static const char *set_text(int i)
 {
     int v = set_get(i);
+#ifdef __ANDROID__
+    if (i == IT_STORAGE) return s_join_armed == i ? "Press again to start" : port_storage_big()[0] ? "Move to built-in storage" : "Move to SD card";
+#endif
     if (is_act_row(i)) {                            /* its buttons: "X", "X + RB", or none */
         static char t[48];
         uint8_t c[9];
@@ -884,6 +894,7 @@ static int row_disabled(int i)
     switch (i) {
     case IT_SMOOTH: case IT_SHARPEN: return !s_sprite;
     case IT_BORDER: return s_stretch;
+    case IT_STORAGE: return mvc2_room_active() || mvc2_net_session();
     case IT_NMODE: return mvc2_net_session();       /* shows the session's state, nothing to change */
     case IT_NADDR: return mvc2_net_session() || s_nmode == 0;
     case IT_JOIN: trimmed(s_addr_txt, a, sizeof a); return !a[0] || addr_is_here();
@@ -1025,6 +1036,12 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "%s%s to open the borders folder in Android's Files app: put your own pictures there (png, jpg), then pick one "
                  "at Border.", who, ok);
         return;
+#ifdef __ANDROID__
+    case IT_STORAGE:
+        snprintf(msg, n, "%s%s twice to move the game files and the hi-res textures to %s. The game starts again and moves them; "
+                 "about a minute, longer with the textures. Your saves and settings stay in built-in storage.", who, ok, port_storage_big()[0] ? "built-in storage" : "the SD card");
+        return;
+#endif
     case IT_TURN:
         snprintf(msg, n, "Auto: the game starts sideways, then turns with the device. Landscape: it always stays sideways.");
         return;
@@ -1677,6 +1694,14 @@ static void settings_change(int i, int dir)
     }
     if (i == IT_LAYOUT) {
         if (dir == 0) port_touch_edit();
+        return;
+    }
+    if (i == IT_STORAGE) {
+        if (dir == 0 && !row_disabled(i)) {
+            if (s_join_armed != i) s_join_armed = i;
+            else { port_storage_ask_move(); net_restart(0); }
+        }
+        draw();
         return;
     }
     if (i == IT_REPORT) {

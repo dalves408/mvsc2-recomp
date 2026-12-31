@@ -188,6 +188,18 @@ static long cpu_number(int cpu, const char *file)
     return v;
 }
 
+extern DWORD_PTR xbox_HostThreadMask;
+/* A helper started by the graphics commands' thread would stay on that one's core. */
+void port_rest_cores(void)
+{
+    cpu_set_t s;
+    int i;
+    if (!xbox_HostThreadMask) return;
+    CPU_ZERO(&s);
+    for (i = 0; i < (int)(8 * sizeof xbox_HostThreadMask); i++) if (xbox_HostThreadMask >> i & 1) CPU_SET(i, &s);
+    sched_setaffinity(0, sizeof s, &s);
+}
+
 static void pick_core(void)
 {
     cpu_set_t set;
@@ -205,6 +217,31 @@ static void pick_core(void)
     /* The graphics commands: the other fast cores, where there are slow ones to keep them off. */
     for (i = 0; i < 64; i++) if (CPU_ISSET(i, &set) && i != core) { if (cap[i] * 10 >= best * 6) fast |= 1ull << i; else slow |= 1ull << i; }
     if (fast && slow && !getenv("RECOMP_GPU_CPUS")) { snprintf(p, sizeof p, "%llx", fast); setenv("RECOMP_GPU_CPUS", p, 1); }
+#ifdef __ANDROID__
+    /* All alike: nothing tells the system to keep the busy threads apart. On an RK3566 it left the graphics commands on the
+     * game's core half of the time, and elsewhere they lost a third of theirs to small threads (a room's fight: 50 to 58
+     * fps). So, of four cores or more, the game has one, the graphics commands one, and everything started from this thread
+     * the others; the game's own are put on theirs one by one (xbox_GuestThreadPin), the graphics commands' by RECOMP_GPU_CPUS.
+     * A room's game has that from the room's window already, and still has to move itself. */
+    if (fast && !slow && (fast & (fast - 1))) {
+        DWORD_PTR a, b;
+        cpu_set_t rest = set;
+        unsigned long long gpu = fast;
+        const char *was = getenv("RECOMP_GPU_CPUS");
+        int n = 0, top = 0;
+        for (i = 0; i < 64; i++) if (fast >> i & 1) { n++; top = i; }
+        if (n >= 3) gpu = 1ull << top;
+        snprintf(p, sizeof p, "%llx", gpu);
+        if (!was || !strcmp(was, p)) {
+            GetProcessAffinityMask(GetCurrentProcess(), &a, &b);    /* remembers all of them, for xbox_GuestCpuMask */
+            CPU_CLR(core, &rest);
+            if (n >= 3) CPU_CLR(top, &rest);
+            sched_setaffinity(0, sizeof rest, &rest);
+            setenv("RECOMP_GPU_CPUS", p, 1);
+            for (i = 0; i < (int)(8 * sizeof a); i++) if (CPU_ISSET(i, &rest)) xbox_HostThreadMask |= (DWORD_PTR)1 << i;
+        }
+    }
+#endif
 }
 
 static char s_game[1024];
@@ -292,17 +329,19 @@ int mvc2_port_main(int argc, char **argv)
     if (!getenv("RECOMP_NO_HEAP_RECLAIM")) setenv("RECOMP_HEAP_RECLAIM", "1", 1);
 
     {   /* the game files */
+        extern const char *port_storage_big(void);
         char base[1024], *s;
         static const char *const names[] = { "game_files", "game" };
         const char *e = getenv("MVC2_GAME_DIR");
         GetModuleFileNameA(NULL, base, sizeof base);
         if ((s = strrchr(base, '\\')) != NULL) *s = 0;
         if (e && *e) { snprintf(game, sizeof game, "%s", e); load_xbe(game, &xbe, &xbe_size); }
-        for (i = 0; i < 4 && !xbe; i++) {
+        if (!xbe && port_storage_big()[0]) { snprintf(game, sizeof game, "%s/game_files", port_storage_big()); load_xbe(game, &xbe, &xbe_size); }     /* on the SD card */
+        for (i = 0; i < 4 && !xbe && !port_storage_big()[0]; i++) {
             if (i < 2) snprintf(game, sizeof game, "%s/%s", base, names[i]); else snprintf(game, sizeof game, "%s", names[i - 2]);
             load_xbe(game, &xbe, &xbe_size);
         }
-        if (!xbe) snprintf(game, sizeof game, "%s/game_files", base);          /* guest_main asks for the disc */
+        if (!xbe && !port_storage_big()[0]) snprintf(game, sizeof game, "%s/game_files", base);          /* guest_main asks for the disc */
         if (!xbe && getenv("RECOMP_HEADLESS")) { port_fatal("The game files are missing: put your copy of the disc's files in a folder named game_files beside the game."); return 1; }
     }
 
@@ -313,12 +352,15 @@ int mvc2_port_main(int argc, char **argv)
     return port_window_main(guest_main);
 }
 
+static int port_is_child(void) { int i; for (i = 1; i < __argc; i++) if (!strcmp(__argv[i], "--lobby-child")) return 1; return 0; }
+
 static int guest_main(void)
 {
     if (!xbe) {     /* the first start: the files are copied from the player's own disc */
-        extern int port_first_run(const char *dest);
-        if (!port_first_run(game) || !load_xbe(game, &xbe, &xbe_size)) return 1;
+        extern int port_first_run(char *dest, size_t n);
+        if (!port_first_run(game, sizeof game) || !load_xbe(game, &xbe, &xbe_size)) return 1;
     }
+    if (!port_is_child()) { extern int port_storage_page(char *game, size_t n); if (!port_storage_page(game, sizeof game)) return 1; }     /* to the SD card or back, asked for in the menu */
     { extern void mvc2_keymap_init(void); mvc2_keymap_init(); }
     { extern void mvc2_room_init(void); mvc2_room_init(); }
     { extern int mvc2_room_lobby_main(void); if (mvc2_room_role() == 1) return mvc2_room_lobby_main(); }   /* the room's window: the game is a process of its own */

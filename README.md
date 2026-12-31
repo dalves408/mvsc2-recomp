@@ -151,6 +151,8 @@ Play with a controller or on the touch screen. **MENU** opens the settings.
 
 The on-screen controls can be turned off in the GAME tab. **Open border folder**, for your own art beside the picture, is in the VIDEO tab.
 
+**On an SD card:** the first start asks where the game files go. Later, **Move to SD card** in the GAME tab moves them there with the hi-res textures, and **Move to built-in storage** moves them back. Every file is checked before the original is deleted. The app itself, your saves and your settings stay in built-in storage, so taking the card out costs no save.
+
 <details>
 <summary><b>The full feature list</b></summary>
 

@@ -1,0 +1,167 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -29,6 +29,9 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include <time.h>
+ #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
+ #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
+@@ -459,14 +462,18 @@
+ 
+ static void note_texture_use(void)
+ {
++    static int last;                            /* the one found last: often the same again */
+     int i;
+ 
+     if (!s_gpu.texs[0].valid)
+         return;
+-    for (i = 0; i < s_tex_use_count; i++) {
++    i = last < s_tex_use_count && s_tex_use[last].offset == s_gpu.texs[0].offset
++        && s_tex_use[last].color == s_gpu.texs[0].color ? last : 0;
++    for (; i < s_tex_use_count; i++) {
+         if (s_tex_use[i].offset == s_gpu.texs[0].offset
+          && s_tex_use[i].color  == s_gpu.texs[0].color) {
+             s_tex_use[i].batches++;
++            last = i;
+             /* Dump a surface that is redrawn, every Nth time it is bound.
+              *
+              * First use alone cannot tell a decode error that is wrong in
+@@ -631,14 +638,17 @@
+ /* fetch_attr for a whole batch: what does not change from vertex to vertex is worked out once (attr_prepare), and the kinds nearly
+  * every batch has are read straight away. The values are fetch_attr's to the bit; anything out of the ordinary goes to it. */
+ typedef struct { const uint8_t *base; uint64_t end; uint32_t stride, bytes, kind; } AttrFast;
++static float s_part255[256];            /* n / 255.0f: a division takes a small core as long as all the rest of a vertex's colour */
+ static void attr_prepare(const VertexAttr *a, AttrFast *f)
+ {
+     f->kind = 0;
+     if (!a->size || !a->stride) return;
+     f->stride = a->stride; f->bytes = attr_elem_bytes(a);
+     if (a->type == 2 && a->size <= 4) f->kind = a->size;
+-    else if (a->type == 0) f->kind = 5;
+-    else return;
++    else if (a->type == 0) {
++        f->kind = 5;
++        if (!s_part255[255]) { int i; for (i = 0; i < 256; i++) s_part255[i] = (float)i / 255.0f; }
++    } else return;
+     if (s_gpu.inline_active) {
+         f->base = (const uint8_t *)s_gpu.inline_buf + a->offset;
+         f->end = (uint64_t)s_gpu.inline_count * 4;
+@@ -663,7 +673,7 @@
+     case 2: out[0] = v[0]; out[1] = v[1]; out[2] = 0.0f; out[3] = 1.0f; return;
+     case 1: out[0] = v[0]; out[1] = out[2] = 0.0f; out[3] = 1.0f; return;
+     }
+-    out[0] = (float)p[2] / 255.0f; out[1] = (float)p[1] / 255.0f; out[2] = (float)p[0] / 255.0f; out[3] = (float)p[3] / 255.0f;
++    out[0] = s_part255[p[2]]; out[1] = s_part255[p[1]]; out[2] = s_part255[p[0]]; out[3] = s_part255[p[3]];
+ }
+ 
+ static uint32_t surface_bpp(void);
+@@ -2150,8 +2160,15 @@
+      * combiners: does the output colour (rgb) or alpha move with texture 0? */
+     use_rgb = use_a = 1;
+     if (textured && s_gpu.rc_seen) {
++        /* The answer depends on the combiners alone, and most batches leave them
++         * as the last one had them. */
++        static Nv2aCombiner was;
++        static int was_rgb, was_a, known;
+         use_rgb = use_a = 0;
+-        if (s_gpu.rc.stage_program & 0x1F) {
++        if (known && !memcmp(&was, &s_gpu.rc, sizeof was)) {
++            use_rgb = was_rgb;
++            use_a = was_a;
++        } else if (s_gpu.rc.stage_program & 0x1F) {
+             float v0[4] = { 0.3f, 0.6f, 0.9f, 0.5f }, v1[4] = { 0.2f, 0.4f, 0.6f, 0.8f };
+             float fog[4] = { 0.1f, 0.2f, 0.3f, 0.4f }, t[4][4], oa[4], ob[4];
+             int k, j;
+@@ -2168,6 +2185,7 @@
+             if (fabsf(oa[3] - ob[3]) > 0.004f)
+                 use_a = 1;
+         }
++        was = s_gpu.rc; was_rgb = use_rgb; was_a = use_a; known = 1;
+         if (!use_rgb && !use_a)
+             textured = 0;
+     }
+@@ -2348,6 +2366,11 @@
+ 
+ static uint32_t pack_color(const float c[4])
+ {
++#if defined(__aarch64__)
++    /* The same steps, all four at once (no fused multiply-add, as nowhere in this build). */
++    uint32x4_t u = vcvtq_u32_f32(vaddq_f32(vmulq_n_f32(vminq_f32(vmaxq_f32(vld1q_f32(c), vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f)), 255.0f), vdupq_n_f32(0.5f)));
++    return vgetq_lane_u32(u, 3) << 24 | vgetq_lane_u32(u, 0) << 16 | vgetq_lane_u32(u, 1) << 8 | vgetq_lane_u32(u, 2);
++#else
+     int i;
+     uint32_t b[4];
+     for (i = 0; i < 4; i++) {
+@@ -2355,6 +2378,7 @@
+         b[i] = (uint32_t)(f * 255.0f + 0.5f);
+     }
+     return (b[3] << 24) | (b[0] << 16) | (b[1] << 8) | b[2];
++#endif
+ }
+ 
+ static uint32_t modulate(uint32_t t, const float c[4])
+@@ -3118,7 +3142,7 @@
+     uint32_t mask = nv2a_vsh_batch_begin(backend_draws()), vary[NV2A_VSH_INPUTS], nv = 0, a, i;
+     AttrFast fast[NV2A_VSH_INPUTS];
+     static int check = -1;
+-    static uint32_t seen[256][2];                               /* [index's low bits]: 1 + place in s_xf, index */
++    static uint32_t seen[256][2], base;                         /* [index's low bits]: base + 1 + place in s_xf, index */
+ 
+     for (a = 0; a < NV2A_VSH_INPUTS; a++) {
+         if (!(mask & (1u << a)))
+@@ -3131,15 +3155,15 @@
+         }
+     }
+     if (check < 0) check = getenv("RECOMP_ATTR_CHECK") != NULL;
+-    memset(seen, 0, sizeof seen);
++    if (base > 0xFFFFFFFFu - 2u * NV_MAX_INDICES) { memset(seen, 0, sizeof seen); base = 0; }
+     for (i = 0; i < n; i++) {
+         Nv2aVshOutput *out = &s_xf[i];
+         uint32_t ix = s_gpu.idx[i], *c = seen[ix & 255];
+-        if (c[0] && c[1] == ix && !nv2a_vsh_keeps_state()) {                               /* a corner another triangle just had, as the chip's own cache */
+-            *out = s_xf[c[0] - 1];
++        if (c[0] > base && c[1] == ix && !nv2a_vsh_keeps_state()) {                               /* a corner another triangle just had, as the chip's own cache */
++            *out = s_xf[c[0] - base - 1];
+             continue;
+         }
+-        c[0] = i + 1; c[1] = ix;
++        c[0] = base + i + 1; c[1] = ix;
+         for (a = 0; a < nv; a++)
+             attr_read(&s_gpu.attr[vary[a]], &fast[a], ix, in[vary[a]]);
+         if (check) {                                            /* RECOMP_ATTR_CHECK=1: the same as fetch_attr's? */
+@@ -3151,13 +3175,16 @@
+                 if (done % 5000000 == 4999999) fprintf(stderr, "[ATTR] %llu checked, %llu differ\n", done + 1, bad);
+             }
+         }
+-        if (!nv2a_vsh_batch_run(out))
++        if (!nv2a_vsh_batch_run(out)) {
++            base += n;
+             return 0;
++        }
+         if (out->pos[3] == 0.0f && !signbit(out->pos[3]))       /* see transform_vertex */
+             out->pos[3] = 1.0f;
+         out->pos[0] *= s_gpu.aa_sx;
+         out->pos[1] *= s_gpu.aa_sy;
+     }
++    base += n;                                                  /* what this batch noted is no longer above it: no clearing */
+     return 1;
+ }
+ 
+@@ -4266,9 +4293,10 @@
+      * held 0xFF000000 at times, which put the write outside guest memory). */
+     if (subch == 0 && method == 0x1D70) {                    /* fence-exec: see xbox_Nv2aFenceExecMode */
+         extern int xbox_Nv2aFenceExecMode(void);
+-        static int fx_log;
++        static int fx_log, fx_on = -1;
++        if (fx_on < 0) fx_on = getenv("RECOMP_FENCE_LOG") != NULL;
+         if (xbox_Nv2aFenceExecMode() && !s_sem_va) s_sem_va = xbox_Nv2aFenceWordVa();
+-        if (getenv("RECOMP_FENCE_LOG") && fx_log++ < 40)
++        if (fx_on && fx_log++ < 40)
+             fprintf(stderr, "[FENCE] semaphore release param=%08X sem_va=%08X\n", param, s_sem_va);
+     }
+     if (subch == 0 && method == 0x1D70 && s_sem_va) {

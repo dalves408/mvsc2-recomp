@@ -453,11 +453,43 @@ static uint64_t hash_bytes(const uint8_t *p, uint32_t n)
     a ^= (b << 17) | (b >> 47); a *= KH; a ^= (c << 31) | (c >> 33); a *= KH; a ^= (d << 7) | (d >> 57); a *= KH;
     return a ^ (a >> 32);
 }
+/* The same for a look at whether a texture changed, which reads megabytes a frame: with the processor's own checksum
+ * instruction where it has one, about four times the bytes for the work on a small core. Four sums side by side, each of every
+ * fourth 8 bytes, so that none waits for the last. Compared within one run alone, never kept or sent. */
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1 << 7)
+#endif
+__attribute__((target("crc"))) static uint64_t hash_crc(const uint8_t *p, uint32_t n)
+{
+    uint32_t a = 0x243F6A88u, b = 0x85A308D3u, c = 0x13198A2Eu, d = 0x03707344u, i, q = n / 32;
+    uint64_t h;
+    const uint8_t *w = p;
+    for (i = 0; i < q; i++, w += 32) {
+        a = __builtin_arm_crc32cd(a, rd64(w)); b = __builtin_arm_crc32cd(b, rd64(w + 8));
+        c = __builtin_arm_crc32cd(c, rd64(w + 16)); d = __builtin_arm_crc32cd(d, rd64(w + 24));
+    }
+    for (i = q * 32; i < n; i++) a = __builtin_arm_crc32cb(a, p[i]);
+    h = ((uint64_t)a << 32 | b) * KH; h ^= h >> 29;
+    h = (h ^ ((uint64_t)c << 32 | d)) * KH;
+    return h ^ (h >> 29);
+}
+static uint64_t hash_tex(const uint8_t *p, uint32_t n)
+{
+    static int crc = -1;
+    if (crc < 0) crc = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+    return crc ? hash_crc(p, n) : hash_bytes(p, n);
+}
+#else
+#define hash_tex hash_bytes
+#endif
+#define SIG_WHOLE 32768u                /* up to this size sample_sig reads all of it, as hash_tex does */
 static uint64_t sample_sig(const uint8_t *p, uint32_t n)
 {
     uint32_t nw = n / 8, ns, step, i;
     uint64_t a = 0x452821E638D01377ull;
-    if (n <= 32768) return hash_bytes(p, n);
+    if (n <= SIG_WHOLE) return hash_tex(p, n);
     ns = n / 1024; if (ns < 64) ns = 64; if (ns > 512) ns = 512;
     step = nw / ns;
     for (i = 0; i < ns; i++) { a = (a ^ rd64(p + (size_t)i * step * 8)) * KH; a ^= a >> 29; }
@@ -518,12 +550,12 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
         e->used = s_tick; s_from_pack = (int)e->from_pack; return e->tex;
     }
     rb_looked(t, n);
-    if (t->color == 0x0B && t->palette) ph = hash_bytes(mem + t->palette, 1024) * 31u;
+    if (t->color == 0x0B && t->palette) ph = hash_tex(mem + t->palette, 1024) * 31u;
     if (e && e->vframe == s_frame + 1 && sample_sig(mem + t->offset, n) == e->sig && (e->thash ^ ph) == e->hash) { e->used = s_tick; e->walk = g_pb_walks; e->pal = t->palette; s_from_pack = (int)e->from_pack; return e->tex; }
-    th = hash_bytes(mem + t->offset, n); h = th ^ ph;
+    th = hash_tex(mem + t->offset, n); h = th ^ ph;
     if (e) {
         e->used = s_tick;
-        if (e->hash == h) { e->thash = th; e->walk = g_pb_walks; e->pal = t->palette; e->sig = sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; s_from_pack = (int)e->from_pack; return e->tex; }
+        if (e->hash == h) { e->thash = th; e->walk = g_pb_walks; e->pal = t->palette; e->sig = n <= SIG_WHOLE ? th : sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; s_from_pack = (int)e->from_pack; return e->tex; }
         e->redecodes++;
         tex_drop(e);
     } else {
@@ -544,7 +576,7 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
     free(argb);
     st_decodes++;
     e->offset = t->offset; e->w = t->width; e->h = t->height; e->color = t->color; e->pitch = t->pitch; e->hash = h; e->thash = th; e->used = s_tick;
-    e->sig = sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; e->walk = g_pb_walks; e->pal = t->palette;
+    e->sig = n <= SIG_WHOLE ? th : sample_sig(mem + t->offset, n); e->vframe = s_frame + 1; e->walk = g_pb_walks; e->pal = t->palette;
     return e->tex;
 }
 
@@ -737,7 +769,10 @@ static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         layer = 1;
         smp = get_sampler(1u << 16 | 1u << 24, b->texture->addr_u, b->texture->addr_v);
     } else sf_flush();
-    if (textured) for (i = 0; i < kept; i++) { d[i].u /= tw; d[i].v /= th; }       /* in parts of the texture, as the card wants it */
+    if (textured && !((uint32_t)tw & ((uint32_t)tw - 1)) && !((uint32_t)th & ((uint32_t)th - 1))) {      /* powers of two: the same numbers, without dividing */
+        float iu = 1.0f / tw, iv = 1.0f / th;
+        for (i = 0; i < kept; i++) { d[i].u *= iu; d[i].v *= iv; }
+    } else if (textured) for (i = 0; i < kept; i++) { d[i].u /= tw; d[i].v /= th; }       /* in parts of the texture, as the card wants it */
     kind = textured ? flags ? 8 : 4 : 0;
     if (kind == 8) u.flags = flags;
     if (r->alpha_test_enable && r->alpha_func != 0x207) {
@@ -807,6 +842,7 @@ static void rb_rows(uint32_t y, uint32_t to)
 static SDL_Semaphore *s_rbh_go[RB_HELP], *s_rbh_done; static int s_rbh;      /* s_rbh: 1 they help, -1 they could not be made */
 static int SDLCALL rb_helper(void *u)
 {
+    { extern void port_rest_cores(void); port_rest_cores(); }
     uint32_t k = (uint32_t)(uintptr_t)u;
     for (;;) { SDL_WaitSemaphore(s_rbh_go[k]); rb_rows(s_rbj.h * (k + 1) / (RB_HELP + 1), s_rbj.h * (k + 2) / (RB_HELP + 1)); SDL_SignalSemaphore(s_rbh_done); }
     return 0;
@@ -862,6 +898,7 @@ static SDL_Semaphore *s_rb_go, *s_rb_done;
 static int s_rb_busy;
 static int SDLCALL rb_thread(void *u)
 {
+    { extern void port_rest_cores(void); port_rest_cores(); }
     (void)u;
     for (;;) { SDL_WaitSemaphore(s_rb_go); rb_copy(); SDL_SignalSemaphore(s_rb_done); }
     return 0;
@@ -1109,6 +1146,7 @@ static SDL_Semaphore *s_show_go; static int s_show;             /* 1: that threa
 static uint64_t show_now(void) { uint64_t t = SDL_GetTicksNS(); port_window_frame(); t = SDL_GetTicksNS() - t; ft_show += t; return t; }
 static int SDLCALL show_thread(void *u)
 {
+    { extern void port_rest_cores(void); port_rest_cores(); }
     (void)u;
     for (;;) { SDL_WaitSemaphore(s_show_go); while (SDL_TryWaitSemaphore(s_show_go)) {} show_now(); }
     return 0;
@@ -1130,6 +1168,7 @@ static void send_show(void)
 
 static int SDLCALL send_thread(void *u)
 {
+    { extern void port_rest_cores(void); port_rest_cores(); }
     (void)u;
     for (;;) {
         uint64_t t; int show;
@@ -1239,7 +1278,7 @@ static void frame_time(void)
     if (last) {
         uint64_t d = t - last;
         n++; sum_d += ft_draw; sum_f += ft_flip; draws += ft_draws; if (d > slow) slow = d;
-        if (d > 25000000) { late++; if (log) { fprintf(log, "%.3f %.1f ms, %u draws %.1f ms, flip %.1f ms\n", (double)t / 1e9, (double)d / 1e6, ft_draws, (double)ft_draw / 1e6, (double)ft_flip / 1e6); fflush(log); } }
+        if (d > 25000000) { late++; if (log) { fprintf(log, "%.3f %.1f ms, %u draws %.1f ms, flip %.1f ms\n", (double)t / 1e9, (double)d / 1e6, ft_draws, (double)ft_draw / 8e6, (double)ft_flip / 1e6); fflush(log); } }
         if (t - since >= 10000000000ull && n) {
             fprintf(stderr, "[PERF] %.1f fps, %u frames over 25 ms, the slowest %.1f ms; a frame: %u draws %.2f ms, flip %.2f ms (read back %.2f, send %.2f; its thread: the card %.2f, copying %.2f; the send thread %.2f, showing %.2f; %u not fetched)\n",
                     (double)n * 1e9 / (double)(t - since), late, (double)slow / 1e6, draws / n, (double)sum_d / 1e6 / n, (double)sum_f / 1e6 / n, (double)ft_w[0] / 1e6 / n, (double)ft_w[1] / 1e6 / n, (double)ft_rb[0] / 1e6 / n, (double)ft_rb[1] / 1e6 / n, (double)ft_sent / 1e6 / n, (double)ft_show / 1e6 / n, ft_held);
@@ -1249,8 +1288,22 @@ static void frame_time(void)
     last = t; ft_draw = ft_flip = 0; ft_draws = 0;
 }
 static void t_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t flags, uint32_t argb, uint32_t zst) { g_clear(s, rs, flags, argb, zst); }
-static void t_draw(const Nv2aSurface *s, const Nv2aBatch *b) { uint64_t t; t = SDL_GetTicksNS(); g_draw(s, b); ft_draw += SDL_GetTicksNS() - t; ft_draws++; }
-static void t_flip(void) { uint64_t t = SDL_GetTicksNS(); g_flip(); ft_flip += SDL_GetTicksNS() - t; frame_time(); }
+/* Timed in one frame of eight: hundreds of looks at the clock a frame are work too. */
+static void t_draw(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    uint64_t t;
+    ft_draws++;
+    if (s_frame & 7) { g_draw(s, b); return; }
+    t = SDL_GetTicksNS(); g_draw(s, b); ft_draw += (SDL_GetTicksNS() - t) * 8;
+}
+static void t_flip(void)
+{
+    uint64_t t = SDL_GetTicksNS(); g_flip(); ft_flip += SDL_GetTicksNS() - t; frame_time();
+#ifdef MVC2_PROFILE_GEN     /* the counting build (MVC2_PROFILE in CMakeLists.txt): its counts, written now and then */
+    if (s_frame % 600 == 0) { extern void __llvm_profile_set_filename(const char *); extern int __llvm_profile_write_file(void);
+        __llvm_profile_set_filename("p.profraw"); __llvm_profile_write_file(); }
+#endif
+}
 static const Nv2aBackend k_gpu = { t_clear, t_draw, t_flip };
 void port_gpu_install(void) { nv2a_backend_register(&k_gpu); }
 uint32_t port_gpu_flips(void) { return s_frame; }

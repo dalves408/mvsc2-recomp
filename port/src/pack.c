@@ -57,6 +57,7 @@ static void pack_scan_all(void)
     s_npack = 0;
     snprintf(dir, sizeof dir, "%s\\texture_pack", mvc2_data_dir());
     pack_scan(dir, 0);
+    { extern const char *port_storage_big(void); if (port_storage_big()[0]) { snprintf(dir, sizeof dir, "%s\\texture_pack", port_storage_big()); pack_scan(dir, 0); } }
     if (GetModuleFileNameA(NULL, dir, MAX_PATH) && (sl = strrchr(dir, '\\')) != NULL && (size_t)(sl - dir) < MAX_PATH - 20) { strcpy(sl, "\\texture_pack"); pack_scan(dir, 0); }
     if (s_npack) {
         qsort(s_pack, (size_t)s_npack, sizeof *s_pack, pack_cmp);

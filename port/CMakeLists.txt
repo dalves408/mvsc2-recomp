@@ -15,6 +15,21 @@ set(XBOX_POSIX_SDL3 ON CACHE BOOL "" FORCE)
 # No fused multiply-adds anywhere: they round differently, and two games must compute the same.
 add_compile_options(-ffp-contract=off -fno-strict-aliasing -fno-omit-frame-pointer -fsigned-char)
 add_compile_definitions(_GNU_SOURCE XBOX_POSIX_SDL3=1)
+# Which paths of the code are busy, counted in real fights, so that the compiler lays it out for them (it changes no result).
+# MVC2_PROFILE=gen: a build that counts; none: without; else the file with the counts (.profdata), made by the same clang.
+set(MVC2_PROFILE "" CACHE STRING "gen, none or a .profdata file")
+if(ANDROID AND NOT MVC2_PROFILE AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/android/mvc2.profdata)
+    set(MVC2_PROFILE ${CMAKE_CURRENT_SOURCE_DIR}/android/mvc2.profdata)
+endif()
+if(MVC2_PROFILE STREQUAL "gen")
+    add_compile_options(-fprofile-generate)
+    add_link_options(-fprofile-generate)
+    add_compile_definitions(MVC2_PROFILE_GEN=1)
+elseif(MVC2_PROFILE AND NOT MVC2_PROFILE STREQUAL "none")
+    file(SHA256 ${MVC2_PROFILE} PROFILE_ID)              # in the options, so that new counts build everything again
+    add_compile_definitions(MVC2_PROFILE_ID="${PROFILE_ID}")
+    add_compile_options(-fprofile-use=${MVC2_PROFILE} -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+endif()
 if(ANDROID)      # where the game's registers are kept
     add_compile_options(-include ${CMAKE_CURRENT_SOURCE_DIR}/include/recomp_regs.h)
 endif()
@@ -54,7 +69,7 @@ set(MVC2_SOURCES
     ${SRC}/mvc2_ui.c ${SRC}/mvc2_art.c ${SRC}/mvc2_overlay.c ${SRC}/mvc2_prompt.c ${SRC}/mvc2_icons.c ${SRC}/mvc2_find.c ${SRC}/mvc2_panel.c
     ${SRC}/mvc2_room.c ${SRC}/mvc2_phone.c ${SRC}/mvc2_borders.c
     src/main_posix.c src/win_extra.c src/render_null.c src/render_gpu.c src/sprite_filter_gpu.c src/pack.c src/window.c src/stubs.c
-    src/gdi.c src/user.c src/proc.c src/share.c src/texture_job_posix.c src/picture.c src/firstrun_posix.c src/diag_posix.c src/touch.c)
+    src/gdi.c src/user.c src/proc.c src/share.c src/texture_job_posix.c src/picture.c src/firstrun_posix.c src/storage.c src/diag_posix.c src/touch.c)
 option(MVC2_BOT_ONLY "A room's bot: no window, sound or pads, and no SDL library" OFF)
 if(MVC2_BOT_ONLY)
     list(APPEND MVC2_SOURCES src/sdl_none.c)

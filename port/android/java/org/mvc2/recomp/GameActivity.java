@@ -39,6 +39,19 @@ public class GameActivity extends SDLActivity {
         return (f != null ? f : c.getFilesDir()).getAbsolutePath();
     }
 
+    /* The SD card's folder for this app, for the game files when the player wants them there (port/src/storage.c). */
+    private void card() {
+        String at = null;
+        for (File f : getExternalFilesDirs(null))
+            try {
+                if (at == null && f != null && android.os.Environment.isExternalStorageRemovable(f)
+                    && android.os.Environment.MEDIA_MOUNTED.equals(android.os.Environment.getExternalStorageState(f))) at = f.getAbsolutePath();
+            } catch (IllegalArgumentException e) { }        /* gone in between */
+        try {
+            if (at != null) android.system.Os.setenv("MVC2_CARD", at, true); else android.system.Os.unsetenv("MVC2_CARD");
+        } catch (android.system.ErrnoException e) { android.util.Log.w("mvc2", "SD card: " + e); }
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         WindowManager.LayoutParams lp = getWindow().getAttributes();
@@ -53,6 +66,7 @@ public class GameActivity extends SDLActivity {
         Native.sound(this);
         Report.sIn = getApplicationContext();
         Native.setup(base(this), ours || debug ? getIntent().getStringArrayExtra("env") : null);
+        card();
         if (mSurface != null) mSurface.setDefaultFocusHighlightEnabled(false);      /* no frame around the picture */
         if (android.os.Build.VERSION.SDK_INT >= 30)
             getWindow().getDecorView().setOnApplyWindowInsetsListener(new android.view.View.OnApplyWindowInsetsListener() {

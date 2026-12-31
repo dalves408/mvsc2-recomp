@@ -1,0 +1,272 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -928,6 +928,26 @@
+         static NV_TLS uint32_t xo[4096];
+         xbox_swizzle_masks(tex->width, tex->height, &mx, &my);
+         for (x = 0; x < tex->width; x++) xo[x] = swizzle_deposit(x, mx);
++        /* From 16x16 up the low bits lie the same way in all of them: 16 texels a step, from places known beforehand. */
++        if (tex->width >= 16 && tex->height >= 16 && !(tex->width & 15) && xo[1] == 1 && xo[2] == 4 && xo[4] == 16 && xo[8] == 64) {
++#define SWZ16(D, S) D(0, S[0]) D(1, S[1]) D(2, S[4]) D(3, S[5]) D(4, S[16]) D(5, S[17]) D(6, S[20]) D(7, S[21]) \
++                    D(8, S[64]) D(9, S[65]) D(10, S[68]) D(11, S[69]) D(12, S[80]) D(13, S[81]) D(14, S[84]) D(15, S[85])
++            for (y = 0; y < tex->height; y++) {
++                uint32_t oy = swizzle_deposit(y, my), *d = &argb_out[(size_t)y * tex->width];
++                if (pal) for (x = 0; x < tex->width; x += 16, d += 16) {
++                    const uint8_t *s = src + (xo[x] | oy);
++#define SWZ_P(i, v) d[i] = pal[v];
++                    SWZ16(SWZ_P, s)
++                } else {
++                    uint32_t a = tex->color == 0x06 ? 0 : 0xFF000000u;
++                    for (x = 0; x < tex->width; x += 16, d += 16) {
++                        const uint32_t *s = (const uint32_t *)src + (xo[x] | oy);
++#define SWZ_C(i, v) d[i] = v | a;
++                        SWZ16(SWZ_C, s)
++                    }
++                }
++            }
++        } else
+         for (y = 0; y < tex->height; y++) {
+             uint32_t oy = swizzle_deposit(y, my);
+             uint32_t *dst = &argb_out[(size_t)y * tex->width];
+@@ -3350,7 +3370,7 @@
+                         s_xf[i].pos[3]);
+         }
+     }
+-    for (i = 0; i < NV2A_VSH_INPUTS; i++) {
++    if (!(s_gpu.draws & 15u)) for (i = 0; i < NV2A_VSH_INPUTS; i++) {     /* for the report, as draw_primitive's */
+         const VertexAttr *at = &s_gpu.attr[i];
+         uint32_t f = at->type | (at->size << 4) | (i << 8), j;
+         if (!at->size || !at->stride)
+@@ -3568,7 +3588,7 @@
+     /* How many batches carry coordinates at all, and what range they span.
+      * A pipeline that decodes perfectly and draws nothing is indistinguishable
+      * from one that never ran, unless the vertices themselves are measured. */
+-    {
++    if (!(s_gpu.draws & 15u)) {     /* one in sixteen: only the report reads it */
+         float p[4];
+         if (fetch_attr(&s_gpu.attr[0], s_gpu.idx[0], p)) {
+             if (p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f) {
+@@ -4209,6 +4229,38 @@
+     }
+     for (m = NV_TEX_FIRST; m <= NV_TEX_LAST; m += 4)
+         s_kind[m / 4] = 6;
++    s_kind[NV097_SET_BEGIN_END / 4] = 7;
++    s_kind[NV097_DRAW_ARRAYS / 4] = 8;
++    s_kind[0x1E9C / 4] = 9;
++    s_kind[0x1EA0 / 4] = 10;
++    s_kind[0x1EA4 / 4] = 11;
++    s_kind[0x1E98 / 4] = 12;
++    s_kind[0x1E60 / 4] = 13;
++    for (m = 0; m < 4; m++) {
++        s_kind[0x0A20 / 4 + m] = 14;
++        s_kind[0x0AF0 / 4 + m] = 15;
++    }
++}
++
++void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
++
++/* The words of one command of the 3D class, each as nv2a_pb_exec_method would take it, but the ones that are only kept
++ * (most of a frame's state) without a call for each. Returns 0 when they have to go there one by one. */
++int nv2a_pb_exec_run(uint32_t method, int noninc, const uint32_t *p, uint32_t n)
++{
++    uint32_t i, step = noninc ? 0u : 4u;
++
++    if (!s_exec_inited || s_ftrace == 2)
++        return 0;
++    for (i = 0; i < n; i++, method += step) {
++        uint32_t r = (method & 0x1FFCu) / 4;
++        if (s_kind[r] == 3) {
++            s_reg[r] = p[i];
++            *s_kind_at[r] = p[i];
++        } else
++            nv2a_pb_exec_method(0, method, p[i]);
++    }
++    return 1;
+ }
+ 
+ /* The parameters of one command of the 3D class at once: the vertices of an
+@@ -4248,6 +4300,43 @@
+ 
+ static NV_NOINLINE void exec_method_full(uint32_t subch, uint32_t method, uint32_t param);
+ 
++static void begin_end(uint32_t param)
++{
++    if (param) {
++        g_dbg_begin++;
++        s_gpu.prim = param;
++        s_gpu.idx_count = 0;
++        s_gpu.inline_count = 0;
++        s_gpu.imm_count = 0;
++        s_gpu.imm_used = 0;
++        return;
++    }
++    /* Three ways a batch can have arrived, and only one is in use at
++     * a time: vertices completed by SET_VERTEX4F, a payload written
++     * with INLINE_ARRAY, or indices into the title's own arrays. */
++    if (s_gpu.imm_count)
++        draw_immediate();
++    else if (s_gpu.inline_count)
++        draw_inline_array();
++    else
++        draw_primitive();
++    s_gpu.prim = 0;
++    s_gpu.inline_count = 0;
++    s_gpu.imm_count = 0;
++}
++
++static void draw_arrays(uint32_t param)
++{
++    uint32_t start = param & 0x00FFFFFFu;
++    uint32_t count = ((param >> 24) & 0xFFu) + 1u;
++    uint32_t i;
++
++    if (!s_gpu.prim)
++        return;
++    for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
++        s_gpu.idx[s_gpu.idx_count++] = start + i;
++}
++
+ /* What is in the table first, without the stack frame and the tests of the rest. */
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
+@@ -4277,6 +4366,34 @@
+     case 6:
+         tex_stage_method(method, param);
+         return;
++    case 7:
++        begin_end(param);
++        return;
++    case 8:
++        draw_arrays(param);
++        return;
++    case 9:                                 /* these as in the switch of exec_method_full */
++        nv2a_vsh_set_load_slot(param);
++        return;
++    case 10:
++        nv2a_vsh_set_start_slot(param);
++        return;
++    case 11:
++        nv2a_vsh_set_constant_load(param);
++        return;
++    case 12:
++        nv2a_vsh_set_cxt_write(param);
++        return;
++    case 13:
++        s_gpu.rc.control = param;
++        s_gpu.rc_seen = 1;
++        return;
++    case 14:
++        nv2a_vsh_constant_component(59, r & 3u, param);
++        return;
++    case 15:
++        nv2a_vsh_constant_component(58, r & 3u, param);
++        return;
+     case 2:
+         imm_vertex_method(method, param);
+         return;
+@@ -4527,27 +4644,7 @@
+         break;
+ 
+     case NV097_SET_BEGIN_END:
+-        if (param) {
+-            g_dbg_begin++;
+-            s_gpu.prim = param;
+-            s_gpu.idx_count = 0;
+-            s_gpu.inline_count = 0;
+-            s_gpu.imm_count = 0;
+-            s_gpu.imm_used = 0;
+-        } else {
+-            /* Three ways a batch can have arrived, and only one is in use at
+-             * a time: vertices completed by SET_VERTEX4F, a payload written
+-             * with INLINE_ARRAY, or indices into the title's own arrays. */
+-            if (s_gpu.imm_count)
+-                draw_immediate();
+-            else if (s_gpu.inline_count)
+-                draw_inline_array();
+-            else
+-                draw_primitive();
+-            s_gpu.prim = 0;
+-            s_gpu.inline_count = 0;
+-            s_gpu.imm_count = 0;
+-        }
++        begin_end(param);
+         break;
+ 
+     case NV097_INLINE_ARRAY:
+@@ -4557,7 +4654,7 @@
+             s_gpu.inline_buf[s_gpu.inline_count++] = param;
+         break;
+ 
+-    case NV097_DRAW_ARRAYS: {
++    case NV097_DRAW_ARRAYS:
+         /* The method this title actually draws with, and the reason the
+          * executor reported zero draws while geometry was being submitted the
+          * whole time: BEGIN_END arrived, END arrived, and in between came a
+@@ -4566,16 +4663,8 @@
+          *
+          * Expanded into indices because that is what the rasteriser consumes,
+          * and an implicit run is just the indices start..start+count-1. */
+-        uint32_t start = param & 0x00FFFFFFu;
+-        uint32_t count = ((param >> 24) & 0xFFu) + 1u;
+-        uint32_t i;
+-
+-        if (!s_gpu.prim)
+-            break;
+-        for (i = 0; i < count && s_gpu.idx_count < NV_MAX_INDICES; i++)
+-            s_gpu.idx[s_gpu.idx_count++] = start + i;
++        draw_arrays(param);
+         break;
+-    }
+ 
+     case NV097_ARRAY_ELEMENT16:
+         /* Two 16-bit indices per parameter word. */
+diff --git a/src/kernel/nv2a_pb_scan.c b/src/kernel/nv2a_pb_scan.c
+--- a/src/kernel/nv2a_pb_scan.c
++++ b/src/kernel/nv2a_pb_scan.c
+@@ -49,6 +49,7 @@
+  * the executor writes to guest memory. */
+ extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
+ extern int nv2a_pb_exec_bulk(uint32_t method, int noninc, const uint32_t *p, uint32_t n);
++extern int nv2a_pb_exec_run(uint32_t method, int noninc, const uint32_t *p, uint32_t n);
+ extern void nv2a_pb_exec_report(void);
+ static int s_exec_enabled = -1;
+ static int s_scan_enabled = -1;
+@@ -574,11 +575,14 @@
+             int noninc = (w & 0xE0000000u) == 0x40000000u;
+ 
+             uint32_t i = 0;
+-            if (s_exec_enabled && !s_scan_enabled && subch == 0 && count > 1) {
++            if (s_exec_enabled && !s_scan_enabled && subch == 0) {
+                 uint32_t n = (end_va - va) / 4;
+                 if (n > count) n = count;
++                /* 0x1D70 releases a fence: it needs pb_get_at_release, below. */
+                 if (n && PB_READABLE(va + (n - 1) * 4)
+-                    && nv2a_pb_exec_bulk(method, noninc, (const uint32_t *)(mem + va), n)) {
++                    && ((n > 1 && nv2a_pb_exec_bulk(method, noninc, (const uint32_t *)(mem + va), n))
++                        || ((method > 0x1D70u || method + (noninc ? 0u : (n - 1) * 4u) < 0x1D70u)
++                            && nv2a_pb_exec_run(method, noninc, (const uint32_t *)(mem + va), n)))) {
+                     i = n;
+                     va += n * 4;
+                     words += n;
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1542,12 +1542,12 @@
+          * vblank and the DPC's read of PMC_INTR_0 took the vblank away
+          * from the DPC: no ack, no count, and the title's present at
+          * vblank slipped a frame. */
+-        if (xbox_VblankAckHeld()) {
+-            if (NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0)
+-                mask &= ~NV2A_ACK_PMC_INTR_PCRTC;
+-            else if (NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
+-                mask &= ~NV2A_ACK_PCRTC_INTR_VBLANK;
+-        }
++        /* Asked only where it matters, and only when there is something to clear: it reads the clock, on every pass. */
++        if (!(*r & mask))
++            continue;
++        if ((NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0 || NV2A_ACK[i].offset == NV2A_ACK_PCRTC_INTR_0)
++            && xbox_VblankAckHeld())
++            mask &= NV2A_ACK[i].offset == NV2A_ACK_PMC_INTR_0 ? ~NV2A_ACK_PMC_INTR_PCRTC : ~NV2A_ACK_PCRTC_INTR_VBLANK;
+         /* Interlocked: the vblank-ack thread and the guest change other
+          * bits of the same word meanwhile. */
+         if (*r & mask) {

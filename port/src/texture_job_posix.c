@@ -265,12 +265,12 @@ static int current(const char *dir) { char p[1200]; snprintf(p, sizeof p, "%s/ma
 
 static int install(void)
 {
-    extern const char *mvc2_data_dir(void);
+    extern const char *mvc2_data_dir(void), *port_storage_big(void);
     char data[600], pack[700], cache[800], part[900], bin[900], stage[700], staged[800], old[800];
     struct statvfs vf;
     struct stat st;
     int had, known = 0;
-    port_path(mvc2_data_dir(), data, sizeof data);
+    port_path(port_storage_big()[0] ? port_storage_big() : mvc2_data_dir(), data, sizeof data);       /* the SD card, with the game files */
     snprintf(pack, sizeof pack, "%s/texture_pack", data);
     if (current(pack)) return 1;
     snprintf(cache, sizeof cache, "%s/Downloads", data); mkdir(cache, 0755);

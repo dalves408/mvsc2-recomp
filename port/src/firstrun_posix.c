@@ -12,9 +12,12 @@
 #include "manifest.h"
 #include "sha256.h"
 #include "render_gpu.h"
+#include "storage.h"
 
 #define SECTOR 2048ull
 enum { ASK, BUSY, FAILED, READY, GONE };
+enum { FIRST, LOST, MOVE };              /* the page: the first start; the SD card with the game files is not there; moving them */
+static int s_page, s_card;               /* s_card: this first start copies to the SD card */
 static volatile int s_state = ASK;
 static volatile unsigned long long s_done;
 static char s_src[1100], s_err[300], s_dest[1100], s_stage[1100];
@@ -28,7 +31,7 @@ extern HWND xbox_fb_window(void);
 static HWND s_w;
 volatile int port_first_run_open;                       /* no touch controls over this page (touch.c) */
 static UiFonts s_f;
-static RECT s_btn[2];
+static RECT s_btn[3];
 static int s_hot = -1;
 
 /* ---- the disc ------------------------------------------------------------------------------------ */
@@ -299,7 +302,49 @@ static void choose(void)                    /* on the window's thread, as SDL wa
     SDL_ShowOpenFileDialog(picked, NULL, NULL, k, 2, NULL, false);
 #endif
 }
-static void press(int b) { if (s_state == ASK || s_state == FAILED) { if (b == 0) choose(); else s_state = GONE; } }
+/* The first start's files go to the other place; kept once they are there. */
+static void swap_place(void)
+{
+    if (!s_card && !port_storage_card()[0]) return;
+    s_card = !s_card;
+    snprintf(s_dest, sizeof s_dest, "%s/game_files", s_card ? port_storage_card() : port_storage_home());
+    if (port_storage_has_game(s_card ? port_storage_card() : port_storage_home())) s_state = READY;       /* they are there already */
+}
+static int third(void) { return s_page == LOST || (s_page == FIRST && port_storage_card()[0]); }
+static void press(int b)
+{
+    if (s_page == MOVE) {
+        if (s_state == BUSY && b == 1) port_storage_stop = 1;
+        else if (s_state == FAILED && b == 0) s_state = GONE;
+        return;
+    }
+    if (s_state != ASK && s_state != FAILED) return;
+    if (b == 1) s_state = GONE;
+    else if (s_page == LOST) {
+        if (b == 0) { if (!port_storage_missing()) s_state = READY; else { snprintf(s_err, sizeof s_err, "The game files are still not there."); s_state = FAILED; } }
+        else if (b == 2) { s_err[0] = 0; s_state = ASK; s_page = FIRST; s_card = 1; swap_place(); }
+    }
+    else if (b == 0) choose();
+    else if (b == 2 && third()) swap_place();
+}
+static void left_right(void) { if (s_page == FIRST) press(2); }
+
+static const char *const MOVE_WHY[] = { "", "The game files could not be read.", "The files could not be written.", "There is not enough free space.",
+    "A copied file was not the same as its original. The card may be damaged.", "The SD card is not there.", "Stopped." };
+static void *move_thread(void *u)
+{
+    int e = port_storage_move();
+    (void)u;
+    if (e) port_storage_no_move();
+    snprintf(s_err, sizeof s_err, "%s Nothing was changed: the game goes on from where the files are.", MOVE_WHY[e]);
+    s_state = !e ? READY : e == PORT_MOVE_STOPPED ? GONE : FAILED;
+    return NULL;
+}
+static int permille(void)
+{
+    unsigned long long d = s_page == MOVE ? port_storage_done : s_done, t = s_page == MOVE ? port_storage_total : MANIFEST_BYTES;
+    return t ? d >= t ? 1000 : (int)(d * 1000 / t) : 0;
+}
 
 static void paint(HWND h)
 {
@@ -313,16 +358,27 @@ static void paint(HWND h)
     w = r.right; m = ui_px(&s_f, 40);
     ui_background(dc, &r);
     SetRect(&t, 0, 0, w, ui_px(&s_f, 90));
-    ui_header(dc, &s_f, &t, "MARVEL VS. CAPCOM 2   RECOMP    ", "WELCOME", NULL, 0, 0, -1, NULL);
+    ui_header(dc, &s_f, &t, "MARVEL VS. CAPCOM 2   RECOMP    ", s_page == MOVE ? "MOVING THE FILES" : s_page == LOST ? "SD CARD" : "WELCOME", NULL, 0, 0, -1, NULL);
     y = r.bottom * 30 / 100;
     SetRect(&t, m, y, w - m, y + ui_px(&s_f, 90));
-    ui_text(dc, s_f.body, UI_TEXT, &t, s_state == BUSY ? "Copying the game files from your disc. This happens only once."
+    ui_text(dc, s_f.body, UI_TEXT, &t, s_page == MOVE ? s_state == FAILED ? "The files were not moved." : port_storage_to_card() ? "Moving the game files to the SD card. Leave the card in; every file is checked."
+                : "Moving the game files to built-in storage. Leave the card in; every file is checked."
+            : s_page == LOST ? "The game files are on an SD card that is not in this device. Put the card back, then choose Try again. Your saves are safe in built-in storage."
+            : s_state == BUSY ? "Copying the game files from your disc. This happens only once."
             : "The game needs the files from your own copy of the Xbox disc (NTSC-U, CC-007). Choose your disc image (.iso or .xiso). This happens only once.", DT_LEFT | DT_WORDBREAK);
     y += ui_px(&s_f, 100);
     if (s_state == BUSY) {
         SetRect(&t, m, y, w - m, y + ui_px(&s_f, 34));
-        snprintf(line, sizeof line, "%d%%", (int)(s_done * 100 / MANIFEST_BYTES));
-        ui_progress(dc, &s_f, &t, (int)(s_done * 1000 / MANIFEST_BYTES), line);
+        snprintf(line, sizeof line, "%d%%", permille() / 10);
+        ui_progress(dc, &s_f, &t, permille(), line);
+        if (s_page == MOVE) {
+            int bw = ui_px(&s_f, 300);
+            y += ui_px(&s_f, 70);
+            SetRect(&s_btn[1], (w - bw) / 2, y, (w + bw) / 2, y + ui_px(&s_f, 48));
+            ui_button(dc, &s_f, &s_btn[1], "CANCEL", 1, 0, s_hot == 1);
+            EndPaint(h, &ps);
+            return;
+        }
         name = strrchr(s_src, '/');
         SetRect(&t, m, y + ui_px(&s_f, 44), w - m, y + ui_px(&s_f, 74));
         if (strncmp(s_src, "content:", 8)) ui_text(dc, s_f.fine, UI_DIM, &t, name ? name + 1 : s_src, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -334,8 +390,16 @@ static void paint(HWND h)
         y += ui_px(&s_f, 70);
         SetRect(&s_btn[0], k, y, k + bw, y + ui_px(&s_f, 48));
         SetRect(&s_btn[1], k + bw + g, y, k + 2 * bw + g, y + ui_px(&s_f, 48));
-        ui_button(dc, &s_f, &s_btn[0], "CHOOSE DISC IMAGE", 0, 1, s_hot == 0);
-        ui_button(dc, &s_f, &s_btn[1], "QUIT", 1, 0, s_hot == 1);
+        if (s_page == MOVE) SetRect(&s_btn[0], (w - bw) / 2, y, (w + bw) / 2, y + ui_px(&s_f, 48));
+        ui_button(dc, &s_f, &s_btn[0], s_page == MOVE ? "CONTINUE" : s_page == LOST ? "TRY AGAIN" : "CHOOSE DISC IMAGE", 0, 1, s_hot == 0);
+        if (s_page == MOVE) SetRectEmpty(&s_btn[1]);
+        else ui_button(dc, &s_f, &s_btn[1], "QUIT", 1, 0, s_hot == 1);
+        if (third()) {
+            y += ui_px(&s_f, 64);
+            SetRect(&s_btn[2], k, y, k + 2 * bw + g, y + ui_px(&s_f, 48));
+            snprintf(line, sizeof line, "< FILES GO TO: %s, %llu GB FREE >", s_card ? "SD CARD" : "BUILT-IN STORAGE", port_storage_free(s_card ? port_storage_card() : port_storage_home()) >> 30);
+            ui_button(dc, &s_f, &s_btn[2], s_page == LOST ? "SET UP AGAIN WITH THE DISC IMAGE" : line, 0, 0, s_hot == 2);
+        } else SetRectEmpty(&s_btn[2]);
     }
     EndPaint(h, &ps);
 }
@@ -362,19 +426,19 @@ static LRESULT CALLBACK page_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             MoveWindow(h, 0, 0, r.right, r.bottom, TRUE);
         }
         memset(&x, 0, sizeof x);
-        if (!xbox_InputHostState(0, &x)) { int on = x.b & 0x3000; if (on && !pad) press(on & 0x1000 ? 0 : 1); pad = on; }
+        if (!xbox_InputHostState(0, &x)) { int on = x.b & 0x700C; if (on && !pad) { if (on & 0x3000) press(on & 0x1000 ? 0 : 1); else if (on & 0x4000) press(2); else left_right(); } pad = on; }
         /* drawn again only when something on it changed: the whole page in software is a core's work at 20 a second */
-        now = s_state * 10000 + (s_state == BUSY ? (int)(s_done * 1000 / MANIFEST_BYTES) : (int)strlen(s_err));
+        now = (s_page * 2 + s_card) * 100000 + s_state * 10000 + (s_state == BUSY ? permille() : (int)strlen(s_err));
         if (now != drawn) { drawn = now; InvalidateRect(h, NULL, FALSE); }
         return 0; }
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN:
-        for (i = 0; i < 2; i++) if (PtInRect(&s_btn[i], p)) hot = i;
+        for (i = 0; i < 3; i++) if (PtInRect(&s_btn[i], p)) hot = i;
         if (hot != s_hot) { s_hot = hot; InvalidateRect(h, NULL, FALSE); }
         if (m == WM_LBUTTONDOWN && hot >= 0) press(hot);
         return 0;
     case WM_KEYDOWN:
-        if (w == VK_RETURN) press(0); else if (w == VK_ESCAPE) press(1);
+        if (w == VK_RETURN) press(0); else if (w == VK_ESCAPE) press(1); else if (w == VK_LEFT || w == VK_RIGHT) left_right(); else if (w == VK_DOWN) press(2);
         return 0;
     }
     return DefWindowProcA(h, m, w, l);
@@ -389,15 +453,9 @@ static int beside(char *dir, size_t n)       /* the AppImage's own folder */
     return 1;
 }
 
-/* On the game's thread. 1: the files are there; 0: the player gave up. */
-int port_first_run(const char *dest)
+static void page_open(void)
 {
     WNDCLASSA wc;
-    char base[1100], dir[1200], src[1200], *s;
-    int ok;
-    port_path(dest, s_dest, sizeof s_dest);
-    snprintf(base, sizeof base, "%s", s_dest);
-    if ((s = strrchr(base, '/')) != NULL) *s = 0;
     ui_fonts_make(&s_f, 1.0f);
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = page_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "Mvc2FirstRun";
@@ -406,8 +464,42 @@ int port_first_run(const char *dest)
     port_first_run_open = 1;
     SetTimer(s_w, 1, 50, NULL);
     SetFocus(s_w);
+}
+static void page_close(void)
+{
+    KillTimer(s_w, 1);
+    DestroyWindow(s_w);
+    port_first_run_open = 0;
+}
+
+/* The move the menu asked for (storage.c). game: the folder's name, changed with it. 0: end. */
+int port_storage_page(char *game, size_t n)
+{
+    pthread_t t;
+    if (!port_storage_moving()) return 1;
+    s_page = MOVE; s_state = BUSY; s_err[0] = 0;
+    page_open();
+    if (pthread_create(&t, NULL, move_thread, NULL)) { port_storage_no_move(); s_state = GONE; } else pthread_detach(t);
+    while (s_state != READY && s_state != GONE) Sleep(30);
+    page_close();
+    snprintf(game, n, "%s/game_files", port_storage_big()[0] ? port_storage_big() : port_storage_home());
+    return 1;
+}
+
+/* On the game's thread. 1: the files are there (dest: where); 0: the player gave up. */
+int port_first_run(char *dest, size_t n)
+{
+    char base[1100], dir[1200], src[1200], *s;
+    int ok;
+    port_path(dest, s_dest, sizeof s_dest);
+    snprintf(base, sizeof base, "%s", s_dest);
+    if ((s = strrchr(base, '/')) != NULL) *s = 0;
+    s_page = port_storage_missing() ? LOST : FIRST;
+    page_open();
+    if (s_page == LOST) goto wait;
     snprintf(dir, sizeof dir, "%s/Game Files", base);
     if (find_in(dir, src, sizeof src) || find_in(base, src, sizeof src) || (getenv("APPIMAGE") && beside(dir, sizeof dir) && find_in(dir, src, sizeof src))) start(src);
+wait:
     while (s_state != READY && s_state != GONE) {
         char p[1100];
         Sleep(30);
@@ -415,8 +507,8 @@ int port_first_run(const char *dest)
         if (p[0] && s_state != BUSY) start(p);
     }
     ok = s_state == READY;
-    KillTimer(s_w, 1);
-    DestroyWindow(s_w);
-    port_first_run_open = 0;
+    page_close();
+    if (ok && s_page == FIRST && (s_card || port_storage_big()[0])) port_storage_use(s_card ? port_storage_card() : "");
+    if (ok && s_page == FIRST) snprintf(dest, n, "%s", s_dest);
     return ok;
 }
