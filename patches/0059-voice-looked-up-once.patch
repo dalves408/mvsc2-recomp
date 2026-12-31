@@ -1,0 +1,514 @@
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -124,6 +124,25 @@
+                 v | ((val << ctz32(mask)) & mask));
+ }
+ 
++/* The voice the frame thread is on: where its fields are, looked up once a voice a frame (mcpx_apu_vp_frame). It reads
++ * some sixty of them, and finding the page for each was a quarter of the sound thread on a phone. Only the frame
++ * thread may use these two: the front end's methods run on the title's threads. As in the Halo 2 port. */
++static uint8_t *s_vs;
++
++static inline uint32_t vs_get(MCPXAPUState *d, uint16_t v, hwaddr offset, uint32_t mask)
++{
++    if (!s_vs) return voice_get_mask(d, v, offset, mask);
++    return (*(volatile uint32_t *)(s_vs + offset) & mask) >> ctz32(mask);
++}
++
++static inline void vs_set(MCPXAPUState *d, uint16_t v, hwaddr offset, uint32_t mask, uint32_t val)
++{
++    volatile uint32_t *p;
++    if (!s_vs) { voice_set_mask(d, v, offset, mask, val); return; }
++    p = (volatile uint32_t *)(s_vs + offset);
++    *p = (*p & ~mask) | ((val << ctz32(mask)) & mask);
++}
++
+ /* ============================================================
+  * Voice off / lock
+  * ============================================================ */
+@@ -666,7 +685,7 @@
+  * frame). */
+ #define FE_LOCK_WAIT_US     3000
+ #define FE_LOCK_FRAME_US    4000      /* all waits in one frame together */
+-static unsigned s_fe_lock_waits, s_fe_lock_wait_max_us;
++static unsigned s_fe_lock_waits, s_fe_lock_wait_max_us, s_fe_lock_late;    /* late: locked after the wait, waited for again */
+ static unsigned char s_fe_lock_gave_up[MCPX_HW_MAX_VOICES];
+ static LONGLONG s_fe_frame_waited_us;
+ 
+@@ -794,32 +813,32 @@
+                            uint32_t lvl_reg, uint32_t lvl_mask,
+                            uint32_t count_mask, uint32_t cur_mask)
+ {
+-    uint8_t cur = (uint8_t)voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask);
++    uint8_t cur = (uint8_t)vs_get(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask);
+     switch (cur) {
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_OFF:
+-        voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, 0);
+-        voice_set_mask(d, v, lvl_reg, lvl_mask, 0xFF);
++        vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, 0);
++        vs_set(d, v, lvl_reg, lvl_mask, 0xFF);
+         return 1.0f;
+ 
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_DELAY: {
+         uint16_t count =
+-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
+-        voice_set_mask(d, v, lvl_reg, lvl_mask, 0x00);
++            (uint16_t)vs_get(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
++        vs_set(d, v, lvl_reg, lvl_mask, 0x00);
+         if (count == 0) {
+             cur++;
+-            voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
++            vs_set(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
+         } else {
+             count--;
+         }
+-        voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
++        vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
+         return 0.0f;
+     }
+ 
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_ATTACK: {
+         uint16_t count =
+-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
++            (uint16_t)vs_get(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
+         uint16_t attack_rate =
+-            (uint16_t)voice_get_mask(d, v, reg_0, NV_PAVS_VOICE_CFG_ENV0_EA_ATTACKRATE);
++            (uint16_t)vs_get(d, v, reg_0, NV_PAVS_VOICE_CFG_ENV0_EA_ATTACKRATE);
+         float value;
+         if (attack_rate == 0) {
+             value = 255.0f;
+@@ -830,44 +849,44 @@
+                 value = 255.0f;
+             }
+         }
+-        voice_set_mask(d, v, lvl_reg, lvl_mask, (uint32_t)value);
++        vs_set(d, v, lvl_reg, lvl_mask, (uint32_t)value);
+         if (count == (uint32_t)(attack_rate * 16)) {
+             cur++;
+-            voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
++            vs_set(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
+             uint16_t hold_time =
+-                (uint16_t)voice_get_mask(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_HOLDTIME);
++                (uint16_t)vs_get(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_HOLDTIME);
+             count = hold_time * 16;
+         } else {
+             count++;
+         }
+-        voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
++        vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
+         return value / 255.0f;
+     }
+ 
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_HOLD: {
+         uint16_t count =
+-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
+-        voice_set_mask(d, v, lvl_reg, lvl_mask, 0xFF);
++            (uint16_t)vs_get(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
++        vs_set(d, v, lvl_reg, lvl_mask, 0xFF);
+         if (count == 0) {
+             cur++;
+-            voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
++            vs_set(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
+             uint16_t decay_rate =
+-                (uint16_t)voice_get_mask(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE);
++                (uint16_t)vs_get(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE);
+             count = decay_rate * 16;
+         } else {
+             count--;
+         }
+-        voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
++        vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
+         return 1.0f;
+     }
+ 
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_DECAY: {
+         uint16_t count =
+-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
++            (uint16_t)vs_get(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
+         uint16_t decay_rate =
+-            (uint16_t)voice_get_mask(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE);
++            (uint16_t)vs_get(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_DECAYRATE);
+         uint8_t sustain_level =
+-            (uint8_t)voice_get_mask(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL);
++            (uint8_t)vs_get(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL);
+         float value;
+         if (decay_rate == 0) {
+             value = 0.0f;
+@@ -877,37 +896,37 @@
+         }
+         if (value <= (sustain_level + 0.2f) || (value > 255.0f)) {
+             cur++;
+-            voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
++            vs_set(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, cur);
+         } else {
+             count--;
+-            voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
+-            voice_set_mask(d, v, lvl_reg, lvl_mask, (uint32_t)value);
++            vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
++            vs_set(d, v, lvl_reg, lvl_mask, (uint32_t)value);
+         }
+         return value / 255.0f;
+     }
+ 
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_SUSTAIN: {
+         uint8_t sustain_level =
+-            (uint8_t)voice_get_mask(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL);
+-        voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, 0x00);
+-        voice_set_mask(d, v, lvl_reg, lvl_mask, sustain_level);
++            (uint8_t)vs_get(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL);
++        vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, 0x00);
++        vs_set(d, v, lvl_reg, lvl_mask, sustain_level);
+         return sustain_level / 255.0f;
+     }
+ 
+     case NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE: {
+         uint16_t count =
+-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
+-        uint16_t release_rate = (uint16_t)voice_get_mask(d, v, rr_reg, rr_mask);
++            (uint16_t)vs_get(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask);
++        uint16_t release_rate = (uint16_t)vs_get(d, v, rr_reg, rr_mask);
+         if (release_rate == 0) count = 0;
+         float value = 0;
+         if (count == 0) {
+-            voice_set_mask(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, ++cur);
++            vs_set(d, v, NV_PAVS_VOICE_PAR_STATE, cur_mask, ++cur);
+         } else {
+             float pos = clampf(1 - count / (release_rate * 16.0f), 0, 1);
+-            uint8_t lvl = (uint8_t)voice_get_mask(d, v, lvl_reg, lvl_mask);
++            uint8_t lvl = (uint8_t)vs_get(d, v, lvl_reg, lvl_mask);
+             value = powf((float)M_E, -6.91f * pos) * lvl;
+             count--;
+-            voice_set_mask(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
++            vs_set(d, v, NV_PAVS_VOICE_CUR_ECNT, count_mask, count);
+         }
+         return value / 255.0f;
+     }
+@@ -1266,33 +1285,33 @@
+                        int num_samples_requested)
+ {
+     assert(v < MCPX_HW_MAX_VOICES);
+-    bool stereo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
++    bool stereo = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
+     unsigned int channels = stereo ? 2 : 1;
+-    unsigned int sample_size = voice_get_mask(
++    unsigned int sample_size = vs_get(
+         d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE);
+     unsigned int container_sizes[4] = { 1, 2, 0, 4 };
+-    unsigned int container_size_index = voice_get_mask(
++    unsigned int container_size_index = vs_get(
+         d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE);
+     unsigned int container_size = container_sizes[container_size_index];
+-    bool stream = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
++    bool stream = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_DATA_TYPE) != 0;
+-    bool paused = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
++    bool paused = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
+                                  NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
+-    bool loop = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
++    bool loop = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                                NV_PAVS_VOICE_CFG_FMT_LOOP) != 0;
+-    uint32_t ebo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_NEXT,
++    uint32_t ebo = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_PAR_NEXT,
+                                   NV_PAVS_VOICE_PAR_NEXT_EBO);
+-    uint32_t cbo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
++    uint32_t cbo = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
+                                   NV_PAVS_VOICE_PAR_OFFSET_CBO);
+-    uint32_t lbo = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CUR_PSH_SAMPLE,
++    uint32_t lbo = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CUR_PSH_SAMPLE,
+                                   NV_PAVS_VOICE_CUR_PSH_SAMPLE_LBO);
+-    uint32_t ba = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CUR_PSL_START,
++    uint32_t ba = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CUR_PSL_START,
+                                  NV_PAVS_VOICE_CUR_PSL_START_BA);
+     unsigned int samples_per_block =
+-        1 + voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
++        1 + vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                            NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK);
+-    bool persist = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
++    bool persist = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                                   NV_PAVS_VOICE_CFG_FMT_PERSIST) != 0;
+ 
+     int ssl_index = 0, ssl_seg = 0, page = 0, count = 0;
+@@ -1306,14 +1325,14 @@
+     uint32_t adpcm_block[36 * ADPCM_MAX_BLOCKS / 4];
+     int16_t adpcm_decoded[65 * ADPCM_MAX_BLOCKS * 2];
+ 
+-    voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
++    vs_set(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
+                    NV_PAVS_VOICE_PAR_STATE_NEW_VOICE, 0);
+ 
+     if (paused) return -1;
+ 
+     if (stream) {
+         if (!persist) {
+-            int eacur = voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
++            int eacur = vs_get(d, (uint16_t)v, NV_PAVS_VOICE_PAR_STATE,
+                                        NV_PAVS_VOICE_PAR_STATE_EACUR);
+             if (eacur < NV_PAVS_VOICE_PAR_STATE_EFCUR_RELEASE) {
+                 voice_off(d, (uint16_t)v);
+@@ -1328,7 +1347,7 @@
+         count = d->vp.ssl[v].count[ssl_index];
+ 
+         if (count == 0) {
+-            voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
++            vs_set(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
+                            NV_PAVS_VOICE_PAR_OFFSET_CBO, 0);
+             d->vp.ssl[v].ssl_seg = 0;
+             if (!persist) {
+@@ -1382,6 +1401,8 @@
+ 
+     int sample_count = 0;
+     hwaddr stat_addr = 0;
++    const uint8_t *in_page = NULL;          /* PCM: the page the last sample came from, and its number */
++    uint32_t in_page_no = 0;
+     if (xbox_apu_no_mix && cbo <= ebo) {    /* nobody listens: only the position moves */
+         sample_count = num_samples_requested;
+         if ((uint32_t)sample_count > ebo - cbo + 1)
+@@ -1432,10 +1453,23 @@
+             }
+         } else {
+             hwaddr addr;
++            uint32_t linear_addr = (stream ? (uint32_t)segment_offset : ba) + cbo * (uint32_t)block_size;
++            if (sample_size == NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16
++                    && (linear_addr & 0xFFFu) + channels * container_size <= 0x1000u) {
++                const uint8_t *in;
++                if (!in_page || in_page_no != linear_addr >> 12) {
++                    in_page_no = linear_addr >> 12;
++                    in_page = mcpx_apu_phys(stream ? (hwaddr)(linear_addr & ~0xFFFu)
++                                                   : get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, linear_addr & ~0xFFFu));
++                }
++                in = in_page + (linear_addr & 0xFFFu);
++                samples[sample_count][0] = int16_to_float(*(const int16_t *)in);
++                samples[sample_count][1] = stereo ? int16_to_float(*(const int16_t *)(in + container_size)) : samples[sample_count][0];
++                continue;
++            }
+             if (stream) {
+-                addr = segment_offset + cbo * block_size;
++                addr = linear_addr;
+             } else {
+-                uint32_t linear_addr = ba + cbo * (uint32_t)block_size;
+                 addr = get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF,
+                                     linear_addr);
+             }
+@@ -1475,7 +1509,7 @@
+     }
+ 
+     vp_stat_samples(v, samples, sample_count, stat_addr,
+-                    voice_get_mask(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
++                    vs_get(d, (uint16_t)v, NV_PAVS_VOICE_CFG_FMT,
+                                    0xFFFFFFFF));
+     if (!stream && loop && !adpcm && sample_count > 0)
+         vp_ring_check(d, v, ba, ebo, (uint32_t)block_size,
+@@ -1504,7 +1538,7 @@
+         }
+     }
+ 
+-    voice_set_mask(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
++    vs_set(d, (uint16_t)v, NV_PAVS_VOICE_PAR_OFFSET,
+                    NV_PAVS_VOICE_PAR_OFFSET_CBO, cbo);
+     return sample_count;
+ }
+@@ -1593,7 +1627,7 @@
+         /* Nothing new and nothing left to interpolate: the voice has stopped
+          * or its stream is empty. voice_process treats 0 as an underrun and
+          * a negative as the end; the voice's active bit says which. */
+-        int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
++        int active = vs_get(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                     NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+         return active ? 0 : -1;
+     }
+@@ -1610,10 +1644,10 @@
+                           uint16_t v, int voice_list)
+ {
+     assert(v < MCPX_HW_MAX_VOICES);
+-    bool stereo = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
++    bool stereo = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                  NV_PAVS_VOICE_CFG_FMT_STEREO) != 0;
+     unsigned int channels = stereo ? 2 : 1;
+-    bool paused = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
++    bool paused = vs_get(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                  NV_PAVS_VOICE_PAR_STATE_PAUSED) != 0;
+ 
+     struct McpxApuDebugVoice *dbg = &g_dbg.vp.v[v];
+@@ -1632,9 +1666,9 @@
+     if (ef_value < 0.0f) ef_value = 0.0f;
+     if (ef_value > 1.0f) ef_value = 1.0f;
+ 
+-    int16_t p = (int16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
++    int16_t p = (int16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                                          NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
+-    int8_t ps = (int8_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
++    int8_t ps = (int8_t)vs_get(d, v, NV_PAVS_VOICE_CFG_ENV0,
+                                         NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
+     float rate = 1.0f / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
+     dbg->rate = rate;
+@@ -1651,20 +1685,20 @@
+     float samples[NUM_SAMPLES_PER_FRAME][2];
+     memset(samples, 0, sizeof(samples));
+ 
+-    bool multipass = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
++    bool multipass = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                     NV_PAVS_VOICE_CFG_FMT_MULTIPASS) != 0;
+     dbg->multipass = multipass;
+ 
+     if (multipass) {
+         /* Read from multipass bin */
+-        int mp_bin = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
++        int mp_bin = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                     NV_PAVS_VOICE_CFG_FMT_MULTIPASS_BIN);
+         dbg->multipass_bin = (uint8_t)mp_bin;
+         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+             samples[i][0] = mixbins[mp_bin][i];
+             samples[i][1] = mixbins[mp_bin][i];
+         }
+-        bool clear_mix = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT,
++        bool clear_mix = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT,
+                                         NV_PAVS_VOICE_CFG_FMT_CLEAR_MIX) != 0;
+         if (clear_mix) {
+             memset(&mixbins[mp_bin][0], 0, sizeof(mixbins[0]));
+@@ -1672,7 +1706,7 @@
+     } else {
+         int empty = 0;
+         for (int sample_count = 0; sample_count < NUM_SAMPLES_PER_FRAME;) {
+-            int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
++            int active = vs_get(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                         NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+             if (!active) return;
+             int count = voice_resample(d, v, &samples[sample_count],
+@@ -1687,21 +1721,21 @@
+         }
+     }
+ 
+-    int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
++    int active = vs_get(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                 NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+     if (!active) return;
+     if (xbox_apu_no_mix) return;    /* nobody listens: the voice has moved on, and that is all the title can see */
+ 
+     /* Get volume bins */
+     int bin[8];
+-    bin[0] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
+-    bin[1] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
+-    bin[2] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
+-    bin[3] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
+-    bin[4] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
+-    bin[5] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
+-    bin[6] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN);
+-    bin[7] = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN);
++    bin[0] = vs_get(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V0BIN);
++    bin[1] = vs_get(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V1BIN);
++    bin[2] = vs_get(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V2BIN);
++    bin[3] = vs_get(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V3BIN);
++    bin[4] = vs_get(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V4BIN);
++    bin[5] = vs_get(d, v, NV_PAVS_VOICE_CFG_VBIN, NV_PAVS_VOICE_CFG_VBIN_V5BIN);
++    bin[6] = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V6BIN);
++    bin[7] = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT, NV_PAVS_VOICE_CFG_FMT_V7BIN);
+ 
+     if (v < MCPX_HW_MAX_3D_VOICES) {
+         bin[0] = d->vp.hrtf_submix[0];
+@@ -1711,18 +1745,18 @@
+     }
+ 
+     uint16_t vol[8];
+-    vol[0] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
+-    vol[1] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
+-    vol[2] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
+-    vol[3] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
+-    vol[4] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
+-    vol[5] = (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
+-    vol[6] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8);
+-    vol[6] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4);
+-    vol[6] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
+-    vol[7] = (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8);
+-    vol[7] |= (uint16_t)(voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4);
+-    vol[7] |= (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
++    vol[0] = (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME0);
++    vol[1] = (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME1);
++    vol[2] = (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME2);
++    vol[3] = (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME3);
++    vol[4] = (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME4);
++    vol[5] = (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME5);
++    vol[6] = (uint16_t)(vs_get(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME6_B11_8) << 8);
++    vol[6] |= (uint16_t)(vs_get(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME6_B7_4) << 4);
++    vol[6] |= (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME6_B3_0);
++    vol[7] = (uint16_t)(vs_get(d, v, NV_PAVS_VOICE_TAR_VOLC, NV_PAVS_VOICE_TAR_VOLC_VOLUME7_B11_8) << 8);
++    vol[7] |= (uint16_t)(vs_get(d, v, NV_PAVS_VOICE_TAR_VOLB, NV_PAVS_VOICE_TAR_VOLB_VOLUME7_B7_4) << 4);
++    vol[7] |= (uint16_t)vs_get(d, v, NV_PAVS_VOICE_TAR_VOLA, NV_PAVS_VOICE_TAR_VOLA_VOLUME7_B3_0);
+ 
+     for (int i = 0; i < 8; i++) {
+         dbg->bin[i] = (uint8_t)bin[i];
+@@ -1742,7 +1776,7 @@
+     }
+ 
+     /* Low-pass filter */
+-    int fmode = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_MISC,
++    int fmode = vs_get(d, v, NV_PAVS_VOICE_CFG_MISC,
+                                NV_PAVS_VOICE_CFG_MISC_FMODE);
+     bool lpf = false;
+     if (v < MCPX_HW_MAX_3D_VOICES) {
+@@ -1752,11 +1786,11 @@
+     }
+     if (lpf) {
+         for (int ch = 0; ch < 2; ch++) {
+-            int16_t fc = (int16_t)voice_get_mask(
++            int16_t fc = (int16_t)vs_get(
+                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
+                 NV_PAVS_VOICE_TAR_FCA_FC0);
+             float fc_f = clampf(powf(2, fc / 4096.0f), 0.003906f, 1.0f);
+-            uint16_t q = (uint16_t)voice_get_mask(
++            uint16_t q = (uint16_t)vs_get(
+                 d, v, NV_PAVS_VOICE_TAR_FCA + (ch % channels) * 4,
+                 NV_PAVS_VOICE_TAR_FCA_FC1);
+             float q_f = clampf(q / (1.0f * 0x8000), 0.079407f, 1.0f);
+@@ -1778,7 +1812,7 @@
+     }
+     if (v < MCPX_HW_MAX_3D_VOICES && g_config.audio.hrtf && hrtf_on) {
+         uint16_t hrtf_handle =
+-            (uint16_t)voice_get_mask(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
++            (uint16_t)vs_get(d, v, NV_PAVS_VOICE_CFG_HRTF_TARGET,
+                                      NV_PAVS_VOICE_CFG_HRTF_TARGET_HANDLE);
+         if (hrtf_handle != HRTF_NULL_HANDLE) {
+             hrtf_filter_process(&d->vp.filters[v].hrtf, samples, samples);
+@@ -1909,6 +1943,15 @@
+                 if (apu_fe_lock_on())
+                     fe_lock_wait(d, v);
+                 voice_spin_lock(d, v);
++                /* The title can take the voice between the wait and the spin lock. Skipping it then was one mixing step of
++                 * silence, a tick in the music (CvS2, about once a minute): let it go and wait as above instead. The wait
++                 * ends itself: once this frame's share is used up the voice counts as held for long. */
++                while (apu_fe_lock_on() && is_voice_locked(d, v) && !s_fe_lock_gave_up[v] && s_fe_frame_waited_us < FE_LOCK_FRAME_US) {
++                    voice_spin_unlock(d, v);
++                    s_fe_lock_late++;
++                    fe_lock_wait(d, v);
++                    voice_spin_lock(d, v);
++                }
+                 if (apu_statelog_on()) {
+                     static uint8_t seen[MCPX_HW_MAX_VOICES], lockrep[MCPX_HW_MAX_VOICES];
+                     uint32_t st = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE, 0xFFFFFFFFu);
+@@ -1937,9 +1980,12 @@
+                     } else
+                         lockrep[v] = 0;
+                 }
+-                if (!(apu_fe_lock_on() && is_voice_locked(d, v)))
++                if (!(apu_fe_lock_on() && is_voice_locked(d, v))) {
++                    hwaddr at = d->regs[NV_PAPU_VPVADDR] + v * NV_PAVS_SIZE;
++                    s_vs = (at & 0xFFFu) + NV_PAVS_SIZE <= 0x1000u ? mcpx_apu_phys(at) : NULL;
+                     voice_process(d, mixbins, d->vp.sample_buf, v, list);
+-                else
++                    s_vs = NULL;
++                } else
+                     s_fe_lock_skips++;
+                 voice_spin_unlock(d, v);
+             }
+@@ -1953,8 +1999,8 @@
+         static unsigned frames, last;
+         static unsigned last_waits;
+         if (++frames % 90000u == 0 && (s_fe_lock_skips != last || s_fe_lock_waits != last_waits)) {
+-            fprintf(stderr, "[APU] voice-lock skips %u (+%u), waits %u (+%u, longest %u us)\n", s_fe_lock_skips,
+-                    s_fe_lock_skips - last, s_fe_lock_waits, s_fe_lock_waits - last_waits, s_fe_lock_wait_max_us);
++            fprintf(stderr, "[APU] voice-lock skips %u (+%u), waits %u (+%u, longest %u us), %u caught late\n", s_fe_lock_skips,
++                    s_fe_lock_skips - last, s_fe_lock_waits, s_fe_lock_waits - last_waits, s_fe_lock_wait_max_us, s_fe_lock_late);
+             last = s_fe_lock_skips;
+             last_waits = s_fe_lock_waits;
+         }

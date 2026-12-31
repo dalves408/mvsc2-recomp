@@ -49,6 +49,15 @@ Edit-Sub 'sub_002893C0' 'mvc2_kick_flush_wait' {
   param($c)
   return (Sub1 $c '(loc_00289400: ;(\r?\n))' ('$1    { extern void mvc2_kick_flush_wait(uint32_t); mvc2_kick_flush_wait(eax); }$2') 'flush_wait')
 }
+# The same wait stands alone (sub_00289390: before D3D waits for a fence, and in sub_0028E*) and in a second kick (sub_002894A0):
+# bare loops there kept the game thread's core at full speed until the pushbuffer thread came round. From the CvS2 port.
+Edit-Sub 'sub_002894A0' '/* mvc2: the lone kick waits */' {
+  param($c)
+  $re = '(loc_[0-9A-F]{8}: ;\r?\n)(?=    _fa = \(uint32_t\)\(MEM32\(eax \+ 0x100410\)\) & 0xFFFFFFFFu; _fb = \(uint32_t\)\(0x10000\))'
+  $n = [regex]::Matches($c, $re).Count
+  if ($n -ne 2) { throw "lone kick waits: $n places, expected 2" }
+  return [regex]::Replace($c, $re, '$1    { extern void mvc2_kick_flush_wait(uint32_t); mvc2_kick_flush_wait(eax); } /* mvc2: the lone kick waits */' + "`n")
+}
 # D3D's wait for a fence (src/recomp_manual.c, mvc2_fence_wait): yields, and does not wait for ever for one that is lost.
 Edit-Sub 'sub_002895C0' 'mvc2_fence_wait' {
   param($c)

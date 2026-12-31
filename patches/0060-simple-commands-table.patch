@@ -1,0 +1,144 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -4116,9 +4116,73 @@
+ 
+ static int s_exec_inited;
+ 
++#if defined(_MSC_VER)
++#define NV_NOINLINE __declspec(noinline)
++#else
++#define NV_NOINLINE __attribute__((noinline))
++#endif
++
+ /* What the switch in nv2a_pb_exec_method made of a method: 1 not modelled, 2 an immediate-mode vertex's (every value
+- * alike in both), 0 not known yet or anything else. Those two are most of the words of a game that draws sprites. */
++ * alike in both), 0 not known yet or anything else. Those two are most of the words of a game that draws sprites.
++ * And from the start (kind_init): 3 a value that is only kept, at s_kind_at; 4 and 5 a vertex array's offset and format;
++ * 6 a texture stage's. Halo 2's table, which made its drawing thread 5 % faster on a phone. RECOMP_PB_METHOD_FAST=0: without. */
+ static uint8_t s_kind[0x2000 / 4];
++static uint32_t *s_kind_at[0x2000 / 4];
++
++static void kind_store(uint32_t method, uint32_t *at, uint32_t n)
++{
++    uint32_t i;
++    for (i = 0; i < n; i++) {
++        s_kind[method / 4 + i] = 3;
++        s_kind_at[method / 4 + i] = at + i;
++    }
++}
++
++static void kind_init(void)
++{
++    const char *e = getenv("RECOMP_PB_METHOD_FAST");
++    uint32_t m;
++
++    if ((e && e[0] == '0') || getenv("RECOMP_PB_EXEC_VERBOSE"))
++        return;
++    kind_store(NV097_SET_COLOR_CLEAR_VALUE, &s_gpu.clear_color, 1);
++    kind_store(NV097_SET_BLEND_ENABLE, &s_gpu.blend_enable, 1);
++    kind_store(NV097_SET_BLEND_EQUATION, &s_gpu.blend_equation, 1);
++    kind_store(NV097_SET_BLEND_COLOR, &s_gpu.blend_color, 1);
++    kind_store(NV097_SET_BLEND_FUNC_SFACTOR, &s_gpu.blend_sfactor, 1);
++    kind_store(NV097_SET_BLEND_FUNC_DFACTOR, &s_gpu.blend_dfactor, 1);
++    kind_store(0x0358, &s_gpu.color_mask, 1);
++    kind_store(0x0288, &s_gpu.rc.final0, 1);
++    kind_store(0x028C, &s_gpu.rc.final1, 1);
++    kind_store(0x1E20, &s_gpu.rc.final_c0, 1);
++    kind_store(0x1E24, &s_gpu.rc.final_c1, 1);
++    kind_store(0x1E70, &s_gpu.rc.stage_program, 1);
++    kind_store(0x17F8, &s_gpu.clip_plane_mode, 1);
++    kind_store(0x0300, &s_gpu.alpha_test, 1);
++    kind_store(0x033C, &s_gpu.alpha_func, 1);
++    kind_store(0x0340, &s_gpu.alpha_ref, 1);
++    kind_store(0x02A4, &s_gpu.fog_enable, 1);
++    kind_store(0x02A8, &s_gpu.fog_color, 1);
++    kind_store(0x029C, &s_gpu.fog_mode, 1);
++    kind_store(0x030C, &s_gpu.depth_test, 1);
++    kind_store(0x0354, &s_gpu.depth_func, 1);
++    kind_store(0x035C, &s_gpu.depth_mask, 1);
++    kind_store(0x0214, &s_gpu.zeta_offset, 1);
++    kind_store(0x1D8C, &s_gpu.zstencil_clear, 1);
++    kind_store(0x1E94, &s_gpu.xf_mode, 1);
++    kind_store(0x0260, s_gpu.rc.alpha_icw, 8);
++    kind_store(0x0AC0, s_gpu.rc.color_icw, 8);
++    kind_store(0x1E40, s_gpu.rc.color_ocw, 8);
++    kind_store(0x0AA0, s_gpu.rc.alpha_ocw, 8);
++    kind_store(0x0A60, s_gpu.rc.factor0, 8);
++    kind_store(0x0A80, s_gpu.rc.factor1, 8);
++    for (m = 0; m < NV_VERTEX_ATTRS; m++) {
++        s_kind[NV097_SET_VERTEX_DATA_ARRAY_OFFSET / 4 + m] = 4;
++        s_kind[NV097_SET_VERTEX_DATA_ARRAY_FORMAT / 4 + m] = 5;
++    }
++    for (m = NV_TEX_FIRST; m <= NV_TEX_LAST; m += 4)
++        s_kind[m / 4] = 6;
++}
+ 
+ /* The parameters of one command of the 3D class at once: the vertices of an
+  * INLINE_ARRAY, and vertex programs and constants. They are most of a frame's
+@@ -4155,8 +4219,47 @@
+     return 0;
+ }
+ 
++static NV_NOINLINE void exec_method_full(uint32_t subch, uint32_t method, uint32_t param);
++
++/* What is in the table first, without the stack frame and the tests of the rest. */
+ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+ {
++    uint32_t r = (method & 0x1FFCu) / 4;
++    VertexAttr *a;
++
++    if (subch != 0 || !s_kind[r] || s_ftrace == 2) {
++        exec_method_full(subch, method, param);
++        return;
++    }
++    s_reg[r] = param;
++    switch (s_kind[r]) {
++    case 3:
++        *s_kind_at[r] = param;
++        return;
++    case 4:
++        s_gpu.attr[r - NV097_SET_VERTEX_DATA_ARRAY_OFFSET / 4].offset = dma_resolve(param);
++        return;
++    case 5:
++        a = &s_gpu.attr[r - NV097_SET_VERTEX_DATA_ARRAY_FORMAT / 4];
++        a->type   =  param        & 0x0F;
++        a->size   = (param >> 4)  & 0x0F;
++        if (a->size == 7)                       /* SIZE_3W */
++            a->size = 3;
++        a->stride = (param >> 8)  & 0xFF;
++        return;
++    case 6:
++        tex_stage_method(method, param);
++        return;
++    case 2:
++        imm_vertex_method(method, param);
++        return;
++    default:
++        note_unhandled(method, param);
++    }
++}
++
++static NV_NOINLINE void exec_method_full(uint32_t subch, uint32_t method, uint32_t param)
++{
+ 
+     /* BACK_END_WRITE_SEMAPHORE_RELEASE. The title's pointer already names the
+      * semaphore word; SET_SEMAPHORE_OFFSET is not added (in X-Men Legends it
+@@ -4193,16 +4296,10 @@
+         }
+         s_gpu.min_x = s_gpu.min_y = 1e30f;
+         s_gpu.max_x = s_gpu.max_y = -1e30f;
++        kind_init();
+     }
+     if (subch == 0)                        /* the 3D class's register file */
+         s_reg[(method & 0x1FFCu) / 4] = param;
+-    if (subch == 0 && s_ftrace != 2 && s_kind[(method & 0x1FFCu) / 4]) {
+-        if (s_kind[(method & 0x1FFCu) / 4] == 2)
+-            imm_vertex_method(method, param);
+-        else
+-            note_unhandled(method, param);
+-        return;
+-    }
+     /* Vertex programs and constants, most of the words of a frame that draws
+      * many small things: not through all the tests below. */
+     if (subch == 0 && method >= 0x0B00 && method < 0x0C00) {

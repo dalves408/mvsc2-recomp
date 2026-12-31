@@ -11,7 +11,7 @@
 </div>
 
 > [!TIP]
-> **The public server is live.** Update to 1.1.3, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+> **The public server is live.** Update to 1.1.4, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
 
 <table>
 <tr>
@@ -387,7 +387,7 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
 python scripts\build_texture_pack.py --source <folder of .dds files> --revision 1
-python scripts\build_installer.py --version 1.1.3
+python scripts\build_installer.py --version 1.1.4
 ```
 
 This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.

@@ -23,7 +23,7 @@ extern volatile uint32_t g_nv2a_flip_va;
 #define MAX_TEX 768
 #define FMT SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM
 
-typedef struct { uint32_t va, w, h, bpp, pitch, used, sampled; int dirty, shown_dirty;
+typedef struct { uint32_t va, w, h, bpp, pitch, used, sampled; int dirty, shown_dirty, sent; uint32_t drawn;
                  SDL_GPUTexture *tex, *down; SDL_GPUTransferBuffer *rb; int pend; uint32_t pva, ppitch, pbpp; } Rt;
 typedef struct { uint32_t va, w, h, used; SDL_GPUTexture *tex; } Ds;
 typedef struct { uint32_t offset, w, h, color, pitch, used, vframe, redecodes, tw, th, from_pack, walk, pal; uint64_t hash, thash, sig; SDL_GPUTexture *tex; } TexEnt;
@@ -517,6 +517,7 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
     if (e && e->walk == g_pb_walks && e->pal == t->palette && e->vframe == s_frame + 1) {
         e->used = s_tick; s_from_pack = (int)e->from_pack; return e->tex;
     }
+    rb_looked(t, n);
     if (t->color == 0x0B && t->palette) ph = hash_bytes(mem + t->palette, 1024) * 31u;
     if (e && e->vframe == s_frame + 1 && sample_sig(mem + t->offset, n) == e->sig && (e->thash ^ ph) == e->hash) { e->used = s_tick; e->walk = g_pb_walks; e->pal = t->palette; s_from_pack = (int)e->from_pack; return e->tex; }
     th = hash_bytes(mem + t->offset, n); h = th ^ ph;
@@ -529,7 +530,6 @@ static SDL_GPUTexture *get_tex(const Nv2aTexture *t, Rt *cur)
         if (f < 0) { f = lru; tex_drop(&s_tx[f]); }
         e = &s_tx[f]; idx[k] = (uint16_t)f; e->redecodes = 0;
     }
-    rb_looked(t, n);
     if (!(argb = malloc((size_t)t->width * t->height * 4))) return s_white;
     if (!nv2a_backend_decode_texture(t, argb)) { fprintf(stderr, "[GPU] texture format %02X %ux%u not known\n", t->color, t->width, t->height); free(argb); return s_white; }
     e->from_pack = 0;
@@ -634,7 +634,7 @@ static void g_clear(const Nv2aSurface *s, const Nv2aRenderState *rs, uint32_t fl
     sf_flush();
     if (!(rt = get_rt(s))) return;
     if (flags & 3) ds = get_ds(s, rs->zeta_va, rt);
-    if (flags & 0xF0) rt->dirty = rt->shown_dirty = 1;
+    if (flags & 0xF0) { rt->dirty = rt->shown_dirty = 1; rt->drawn = s_frame; }
     if (!ds) flags &= ~3u;
     if (!(flags & 0xF3)) return;
     if (!(flags & 0xF0) && zs_clear(rt, ds, flags & 3, zst)) return;
@@ -747,7 +747,7 @@ static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
     if (!(pipe = get_pipe(r, layer || ds != NULL, layer, kind)) || !smp || !tex) return;
     s_nv += kept;
-    rt->dirty = rt->shown_dirty = 1;
+    rt->dirty = rt->shown_dirty = 1; rt->drawn = s_frame;
     st_draws++; st_tris += kept / 3;
     if (s_ncmd) {       /* the same again: one draw */
         c = &s_cmd[s_ncmd - 1];
@@ -884,33 +884,48 @@ static void rb_finish(void)
     else rb_copy();
 }
 
-/* At a flip: the last frame's picture is in the game's memory before the next is fetched. On a phone whose card's memory is slow to read
- * (s_rbh: Adreno 506, where sending, drawing and copying a picture back is 25 ms of all cores' time) that is most of the work, and for
- * nothing as long as the game does not look: there one picture is fetched every RB_EVERY flips, the longest waiting first, and nobody
- * waits for it before the next is due. Should the game use such a picture's memory (rb_looked), every one is fetched again from then on. */
-#define RB_EVERY 4
-static int s_rb_hold, s_rb_all; static unsigned ft_held;
-static int rb_seldom(void) { return s_rbh > 0 && !s_rb_all; }
+/* When a picture goes into the game's memory. On the console the card draws there; here it has to be copied, and four phone cores did
+ * little else in a fight, for a game that does not look: with rubbish in place of every picture a whole recorded match is the same. So:
+ *  - a target that is drawn again and again is not copied;
+ *  - one the game has stopped drawing to (RB_STILL flips) is, once: its last picture is where the console would have it;
+ *  - one whose memory the game makes a texture of (rb_looked) is copied there and then, and from then on all are, at every flip;
+ *  - all are before the targets change their size (rt_seed reads them there).
+ * MVC2_READBACK=1: all of them from the start, as before 1.1.4. */
+#define RB_STILL 4u
+static int s_rb_all = -1, s_rb_hold, s_rb_now;      /* now: every one at the next flip, the targets are about to be made anew */ static unsigned ft_held;
 static void rb_turn(void)
 {
-    static unsigned since;
-    send_wait();
-    if (rb_seldom() && ++since < RB_EVERY) { s_rb_hold = 1; ft_held++; return; }
-    since = 0; s_rb_hold = 0;
+    if (s_rb_all < 0) { const char *e = getenv("MVC2_READBACK"); s_rb_all = e && *e == '1'; }
+    send_wait(); s_rb_hold = 0;
+    if (!s_rb_all && !s_rb_now && s_rb_busy) {           /* a copy is still on its way: nobody waits for it, the next one does */
+        if (!SDL_TryWaitSemaphore(s_rb_done)) { s_rb_hold = 1; ft_held++; return; }
+        s_rb_busy = 0;
+    }
     rb_finish();
 }
 static void rb_looked(const Nv2aTexture *t, uint32_t n)         /* a texture is made from the game's memory: a target's? */
 {
     int i;
-    if (!rb_seldom()) return;
+    if (s_rb_all) return;
     for (i = 0; i < MAX_RT; i++) {
-        const Rt *r = &s_rt[i];
+        Rt *r = &s_rt[i];
         uint32_t a = r->va & 0x03FFFFFFu, b = t->offset & 0x03FFFFFFu;
-        if (r->tex && r->dirty && a < b + n && b < a + r->pitch * r->h) {
-            s_rb_all = 1;
-            fprintf(stderr, "[GPU] the game uses the picture at %08X (%ux%u) as a texture of %ux%u: every picture is fetched from now on\n", r->va, r->w, r->h, t->width, t->height);
-            return;
-        }
+        SDL_GPUCommandBuffer *cb; SDL_GPUCopyPass *cp; SDL_GPUTextureRegion rg; SDL_GPUTextureTransferInfo ti;
+        if (!r->tex || !r->dirty || a >= b + n || b >= a + r->pitch * r->h) continue;
+        s_rb_all = 1;
+        fprintf(stderr, "[GPU] the game uses the picture at %08X (%ux%u) as a texture of %ux%u: every picture is fetched from now on\n", r->va, r->w, r->h, t->width, t->height);
+        rb_finish();
+        if (!r->sent || (!r->rb && !(r->rb = port_download_buffer(g_port_gpu, r->w * r->h * 4))) || !(cb = SDL_AcquireGPUCommandBuffer(g_port_gpu))) return;
+        if (r->down) blit(cb, r->tex, SZ(r->w), SZ(r->h), r->down, r->w, r->h);
+        cp = SDL_BeginGPUCopyPass(cb);
+        memset(&rg, 0, sizeof rg); memset(&ti, 0, sizeof ti);
+        rg.texture = r->down ? r->down : r->tex; rg.w = r->w; rg.h = r->h; rg.d = 1; ti.transfer_buffer = r->rb;
+        SDL_DownloadFromGPUTexture(cp, &rg, &ti);
+        SDL_EndGPUCopyPass(cp);
+        r->pend = 1; r->pva = r->va; r->ppitch = r->pitch; r->pbpp = r->bpp;
+        s_rb_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cb);
+        rb_copy();
+        return;
     }
 }
 
@@ -1137,22 +1152,16 @@ static void play(int flip)
     J->up = s_up; J->nup = s_nup; J->cup = s_cup; J->grave = s_grave; J->ngrave = s_ngrave;
     s_cmd = o.cmd; s_ncmd = 0; s_ccmd = o.ccmd; s_v = o.v; s_nv = 0; s_cv = o.cv; s_ub = o.ub; s_nub = 0; s_cub = o.cub;
     s_up = o.up; s_nup = 0; s_cup = o.cup; s_grave = o.grave; s_ngrave = 0;
+    for (j = 0; j < MAX_RT; j++) if (s_rt[j].tex && s_rt[j].dirty) s_rt[j].sent = 1;
     J->scale = s_scale; J->sf = s_sf; J->smooth = s_smooth; J->sharpen = s_sharpen; J->show = NULL; J->nrb = 0;
     if (flip) {
         for (j = 0; j < MAX_RT; j++) if (s_rt[j].tex && s_rt[j].va == g_nv2a_flip_va) {
             if (s_rt[j].shown_dirty) { J->show = s_rt[j].tex; J->show_w = SZ(s_rt[j].w); J->show_h = SZ(s_rt[j].h); s_rt[j].shown_dirty = 0; }
             break;
         }
-        int one = -1;
-        if (rb_seldom()) {                              /* the one fetched longest ago */
-            static uint32_t at[MAX_RT];
-            for (j = 0; j < MAX_RT; j++) if (s_rt[j].tex && s_rt[j].dirty && (one < 0 || at[j] < at[one])) one = j;
-            if (one >= 0 && !s_rb_hold) at[one] = s_frame;
-        }
         for (j = 0; j < MAX_RT && !s_rb_hold; j++) {    /* what the game may read: written to its memory at the next flip */
             Rt *r = &s_rt[j];
-            if (one >= 0 && j != one) continue;
-            if (!r->tex || !r->dirty) continue;
+            if (!r->tex || !r->dirty || (!s_rb_all && !s_rb_now && r->drawn + RB_STILL > s_frame)) continue;
             r->dirty = 0;
             if (r->sampled + 2 >= s_frame) continue;
             if (!r->rb && !(r->rb = port_download_buffer(g_port_gpu, r->w * r->h * 4))) continue;
@@ -1199,7 +1208,9 @@ static void g_flip(void)
         if (s_want_scale != 4) want = (float)s_want_scale;
         else if (h > 0 && still >= 20) want = SDL_clamp((float)h / 480.0f, 1.0f, 4.5f);
     }
-    if (want != s_scale && want >= 1.0f) {
+    if (want != s_scale && want >= 1.0f && !s_rb_all && !s_rb_now) s_rb_now = 1;
+    else if (want != s_scale && want >= 1.0f) {
+        s_rb_now = 0;
         for (i = 0; i < MAX_RT; i++) rt_release(&s_rt[i]);
         for (i = 0; i < MAX_DS; i++) { bury(s_ds[i].tex); memset(&s_ds[i], 0, sizeof s_ds[i]); }
         s_scale = want; s_resets++;
