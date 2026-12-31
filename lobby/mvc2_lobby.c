@@ -331,6 +331,7 @@ static void settings_defaults(void)
     snprintf(S.web_access, sizeof S.web_access, "local");
     S.mod_ban_mins = 1440;
     S.unlock_all = 1;
+    S.arcade_rules = 2;
     S.auto_versus = 1;
     S.resume_secs = 60;
     S.early_leave_secs = 30;

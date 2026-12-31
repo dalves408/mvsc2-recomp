@@ -1,7 +1,7 @@
 /* mvc2_rules.c - "Fight rules": which version of the game a fight plays like: 0 Xbox, 1 arcade, 2 US Dreamcast (the disc
  * tournaments were played on).
  *
- * The setting is settings.ini [game] arcade_rules (config.exe, the F1 menu, RecompLauncher's settings), 0 unless the
+ * The setting is settings.ini [game] arcade_rules (config.exe, the F1 menu, RecompLauncher's settings), 2 unless the
  * player changes it. It is read once at start, so a fight never changes its rules half way. In a room the server's
  * arcade_rules setting decides (--rules, mvc2_room.c); in a direct match the two games must agree (mvc2_netplay.c).
  *
@@ -49,8 +49,8 @@ int mvc2_rules_setting(void)
     int v;
     char path[MAX_PATH];
     ini_path(path, sizeof path);
-    v = GetPrivateProfileIntA("game", "arcade_rules", 0, path);
-    return v >= 0 && v <= 2 ? v : 0;
+    v = GetPrivateProfileIntA("game", "arcade_rules", 2, path);
+    return v >= 0 && v <= 2 ? v : 2;
 }
 
 void mvc2_rules_set(int v)

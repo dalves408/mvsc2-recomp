@@ -156,6 +156,8 @@ These settings are read on the **first run only**. After that, change them on th
 | `MVC2_LOBBY_ADMIN_PASSWORD` | The operator's first password, instead of a random one in the log |
 | `MVC2_LOBBY_BIND` | Answer on this one address of the computer only (from the version after 1.1.3) |
 
+**Fight rules:** a room plays by the US Dreamcast rules unless you choose Xbox or Arcade on the web page's settings (from the version after 1.1.3). A room set up before keeps what its settings say.
+
 To build the image yourself, from a copy of this repository:
 
 ```sh

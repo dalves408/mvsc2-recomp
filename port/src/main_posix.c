@@ -323,6 +323,7 @@ static int guest_main(void)
     { extern void mvc2_room_init(void); mvc2_room_init(); }
     { extern int mvc2_room_lobby_main(void); if (mvc2_room_role() == 1) return mvc2_room_lobby_main(); }   /* the room's window: the game is a process of its own */
     { extern void mvc2_unlocks_init(void); mvc2_unlocks_init(); }
+    { extern void mvc2_rules_init(void); mvc2_rules_init(); }
     { extern void mvc2_net_init(void); mvc2_net_init(); }
     { extern void mvc2_vibrate_init(void); mvc2_vibrate_init(); }
     { extern void mvc2_bot_init(void); mvc2_bot_init(); }

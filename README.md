@@ -295,8 +295,8 @@ Your save isn't changed. The game still records only what you've bought yourself
 
 The Xbox version changed a few things in the fight. **Fight rules** chooses the version fights play like:
 
+- **US Dreamcast** (the default): the disc tournaments were generally played on.
 - **Xbox**: as this version was made.
-- **US Dreamcast**: the disc tournaments were generally played on.
 - **Arcade**: the original arcade game.
 
 **US Dreamcast and Arcade** both undo these Xbox changes:
@@ -316,7 +316,7 @@ The Xbox version changed a few things in the fight. **Fight rules** chooses the 
 - Guile's Somersault Strike as a delayed or team hyper throws slower or faster blades, depending on the strength of the attack before it, and Sakura's delayed and team hypers keep the strength of her last attack.
 - A projectile or helper that is hit doesn't stop for the pause of the hit.
 
-It is Xbox unless you change it, in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings, and takes effect the next time the game starts. For a direct online match both players need the same choice. In a room, the server decides (`arcade_rules` in its settings: 0 Xbox, 1 Arcade, 2 US Dreamcast).
+It is US Dreamcast unless you change it, in the Extras tab of `config.exe`, the F1 menu, or RecompLauncher's settings, and takes effect the next time the game starts. For a direct online match both players need the same choice. In a room, the server decides (`arcade_rules` in its settings: 0 Xbox, 1 Arcade, 2 US Dreamcast, the default).
 
 ## Custom music
 

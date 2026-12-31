@@ -267,8 +267,8 @@ static void load_extras(void)
     char path[MAX_PATH];
     ini_path(path, sizeof path, 0);
     s_unlock_on = GetPrivateProfileIntA("game", "unlock_all", 0, path) != 0;
-    s_rules_on = GetPrivateProfileIntA("game", "arcade_rules", 0, path);
-    if (s_rules_on < 0 || s_rules_on > 2) s_rules_on = 0;
+    s_rules_on = GetPrivateProfileIntA("game", "arcade_rules", 2, path);
+    if (s_rules_on < 0 || s_rules_on > 2) s_rules_on = 2;
     s_rumble_on = GetPrivateProfileIntA("input", "rumble_strong", 1, path) != 0;
 }
 
@@ -622,9 +622,10 @@ static void do_reset(void)
         s_bsel = border_default();
         status("Default video settings restored. Click Save to keep them.");
     } else if (s_page == PAGE_EXTRAS) {
-        s_unlock_on = s_rules_on = 0;
+        s_unlock_on = 0;
+        s_rules_on = 2;
         s_rumble_on = 1;
-        status("Unlock everything off, Fight rules Xbox, Strong rumble on. Click Save to keep it.");
+        status("Unlock everything off, Fight rules US Dreamcast, Strong rumble on. Click Save to keep it.");
     } else if (s_page == PAGE_NETPLAY) {
         snprintf(s_net_port, sizeof s_net_port, "7000");
         s_net_delay = 0;

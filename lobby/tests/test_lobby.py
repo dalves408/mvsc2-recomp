@@ -117,7 +117,7 @@ def inputs(match, first, count, fb=4):
 def main():
     data = tempfile.mkdtemp(prefix='mvc2lobby_')
     with open(os.path.join(data, 'lobby.ini'), 'w') as f:       # the next match at once; leaving early loses too
-        f.write('winner_secs=0\nearly_leave_secs=0\nchat_burst=5\nchat_window=5\narcade_rules=2\nport=%d\n' % PORT)
+        f.write('winner_secs=0\nearly_leave_secs=0\nchat_burst=5\nchat_window=5\nport=%d\n' % PORT)
     srv = subprocess.Popen([EXE, '--data', data, '--port', str(PORT)], env=dict(os.environ, MVC2_LOBBY_BIND='127.0.0.1'), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, bufsize=1)
     out = []
