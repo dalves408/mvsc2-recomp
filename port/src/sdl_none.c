@@ -74,4 +74,4 @@ NONE(SDL_SetWindowSize) NONE(SDL_SetWindowTitle) NONE(SDL_ShowCursor) NONE(SDL_S
 NONE(SDL_SignalSemaphore) NONE(SDL_SubmitGPUCommandBuffer) NONE(SDL_SubmitGPUCommandBufferAndAcquireFence)
 NONE(SDL_UnmapGPUTransferBuffer) NONE(SDL_UpdateGamepads) NONE(SDL_UploadToGPUBuffer) NONE(SDL_UploadToGPUTexture)
 NONE(SDL_WaitAndAcquireGPUSwapchainTexture) NONE(SDL_WaitEventTimeout) NONE(SDL_WaitForGPUFences)
-NONE(SDL_WaitSemaphore) NONE(SDL_WasInit) NONE(SDL_WindowSupportsGPUPresentMode)
+NONE(SDL_TryWaitSemaphore) NONE(SDL_GetNumLogicalCPUCores) NONE(SDL_WaitSemaphore) NONE(SDL_WasInit) NONE(SDL_WindowSupportsGPUPresentMode)
