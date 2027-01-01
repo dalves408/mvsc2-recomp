@@ -727,28 +727,35 @@ static void draw_controls(HDC dc, const UiFonts *f, int w)
     }
 }
 
+/* The button: no pack yet, or an older one than this build brings. */
+static int tex_button(void) { return !s_tex_installed || tj_update() || tj_state() == TJ_RUNNING; }
+
 static void draw_textures(HDC dc, const UiFonts *f, int w)
 {
+    char get[400], upd[400];
     RECT sec, box;
     int x0 = px(44), x1 = w - px(44), y;
     SetRect(&sec, x0, px(124), x1, px(154));
     ui_section(dc, f, &sec, "HI-RES TEXTURES");
     SetRect(&box, x0, px(166), x1, px(400));
-    y = box.top + ui_note_box(dc, f, &box, s_tex_installed
+    snprintf(get, sizeof get, "The hi-res texture pack replaces the game's menus, backgrounds, stages and other art with sharper versions. "
+             "It is not installed. The button below downloads it (%d MB) and installs it into the game folder; "
+             "if it stops, the next run resumes the download. The game's F1 menu can do the same.", tj_mb());
+    snprintf(upd, sizeof upd, "A better hi-res texture pack is ready: truer colors, and drawings closer to the original art. "
+             "The button below downloads it (%d MB) and replaces the installed one.", tj_mb());
+    y = box.top + ui_note_box(dc, f, &box, s_tex_installed && tj_update() ? upd : s_tex_installed
         ? "The hi-res texture pack is installed. It replaces the game's menus, backgrounds, stages and other art with "
           "sharper versions. Switch it on or off here; the F1 menu in the game has the same switch."
-        : "The hi-res texture pack replaces the game's menus, backgrounds, stages and other art with sharper versions. "
-          "It is not installed. The button below downloads it (635 MB) and installs it into the game folder (1.3 GB); "
-          "if it stops, the next run resumes the download. The game's F1 menu can do the same.") + px(14);
+        : get) + px(14);
     option_row(dc, f, x0, x1, y, px(36), 0, "Use the hi-res textures");
     y += px(56);
     SetRectEmpty(&s_dl_r);
-    if (!s_tex_installed) {
+    if (tex_button()) {
         int st = tj_state();
         char line[200];
         RECT bar;
         SetRect(&s_dl_r, x0, y, x0 + px(300), y + px(40));
-        ui_button(dc, f, &s_dl_r, st == TJ_RUNNING ? "STOP" : "DOWNLOAD AND INSTALL", st != TJ_RUNNING, 0, s_hover_dl);
+        ui_button(dc, f, &s_dl_r, st == TJ_RUNNING ? "STOP" : s_tex_installed ? "DOWNLOAD THE UPDATE" : "DOWNLOAD AND INSTALL", st != TJ_RUNNING, 0, s_hover_dl);
         if (st != TJ_IDLE) {
             tj_text(line, sizeof line);
             SetRect(&bar, s_dl_r.right + px(16), y, x1, y + px(40));
@@ -1141,7 +1148,7 @@ static void key_nav(HWND h, int vk)
     else if (vk == VK_DOWN) s_sel = s_sel < 0 ? 0 : (s_sel + 1) % n;
     else if (s_sel >= 0 && (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_RETURN || vk == VK_SPACE))
         row_step(s_page, s_sel, vk == VK_LEFT ? -1 : 1);
-    else if (s_page == PAGE_TEXTURES && !s_tex_installed && vk == VK_RETURN)
+    else if (s_page == PAGE_TEXTURES && tex_button() && vk == VK_RETURN)
         tex_job_toggle(s_main);
 }
 

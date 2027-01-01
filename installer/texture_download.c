@@ -318,13 +318,14 @@ static int file_sha256(const wchar_t *path, wchar_t hex[65])
     return ok;
 }
 
-/* dir holds this pack (its manifest.txt is the pinned one). */
-static int pack_is_current(const wchar_t *dir)
+/* dir holds the pack with this manifest.txt. */
+static int pack_is(const wchar_t *dir, const wchar_t *sha)
 {
     wchar_t path[CAP], hex[65];
     if (swprintf_s(path, CAP, L"%s\\manifest.txt", dir) < 0 || !file_sha256(path, hex)) return 0;
-    return !_wcsicmp(hex, TP_MANIFEST_SHA256);
+    return !_wcsicmp(hex, sha);
 }
+static int pack_is_current(const wchar_t *dir) { return pack_is(dir, TP_MANIFEST_SHA256); }
 
 static void del_tree(const wchar_t *dir)
 {
@@ -395,7 +396,7 @@ static DWORD WINAPI run_install(void *unused)
         goto out;
     }
     if (GetFileAttributesW(pack) != INVALID_FILE_ATTRIBUTES) {
-        known = pack_is_current(pack);      /* an earlier, unfinished copy is not "known": it is kept */
+        known = pack_is(pack, TP_OLD_MANIFEST_SHA256);      /* revision 1, as it was installed; anything else is kept */
         if (!MoveFileW(pack, backup)) {
             del_tree(stage);
             error_text = "The old texture_pack folder could not be moved (is a file in it open?).";

@@ -586,7 +586,7 @@ static const char *set_text(int i)
     case IT_TURN: return v ? "Auto" : "Landscape";
     case IT_AUTO: return !v ? "Off" : s_auto_on && s_auto_level ? "On (turned down now)" : "On";
     case IT_HIRES:
-        if (pack_ok()) return SET_OFFON[v];
+        if (pack_ok() && tj_state() != TJ_RUNNING) return tj_update() ? (v ? "On (update ready)" : "Off (update ready)") : SET_OFFON[v];
         {   /* short enough for the row; the hint under the menu has the whole line */
             static char t[48];
             int st = tj_state();
@@ -1290,14 +1290,17 @@ static void draw_settings(void)
         s_btn_r[0] = b0; s_btn_r[1] = b1;
         SetRect(&hint, x0, b0.bottom + ui_px(&f, 6), x1, dy + dh - ui_px(&f, 4));
     }
-    if (s_sel == IT_HIRES && !pack_ok()) {
+    if (s_sel == IT_HIRES && (!pack_ok() || tj_update())) {
         char line[200], msg[400];
         int st = tj_state(), ps = mvc2_prompt_style();
         const char *ok = ps == PR_KEYS ? "{k:Enter}" : "{A}";
         tj_text(line, sizeof line);
-        if (st == TJ_IDLE)
-            snprintf(msg, sizeof msg, "The hi-res texture pack is not installed. %s downloads it (635 MB) and installs it "
-                     "while you play; the game uses it from the next stage or menu.", ok);
+        if (st == TJ_IDLE && pack_ok())
+            snprintf(msg, sizeof msg, "A better hi-res texture pack is ready: truer colors, and drawings closer to the original art. %s downloads it "
+                     "(%d MB) and replaces yours while you play. Left and right switch the textures on and off.", ok, tj_mb());
+        else if (st == TJ_IDLE)
+            snprintf(msg, sizeof msg, "The hi-res texture pack is not installed. %s downloads it (%d MB) and installs it "
+                     "while you play; the game uses it from the next stage or menu.", ok, tj_mb());
         else if (st == TJ_RUNNING)
             snprintf(msg, sizeof msg, "Hi-res texture pack: %s. It carries on while you play; %s stops it (the download so "
                      "far is kept).", line, ok);
@@ -1651,7 +1654,8 @@ static void select_row(int it)
 }
 
 /* Enter, A or a click on the value: a setting moves on, a button-like line acts. */
-static int enter_dir(int i) { return set_count(i) && !is_act_row(i) ? +1 : 0; }
+static int pack_offer(int i) { return i == IT_HIRES && (tj_update() || tj_state() == TJ_RUNNING); }      /* Enter gets the newer pack, or stops it */
+static int enter_dir(int i) { return set_count(i) && !pack_offer(i) && !is_act_row(i) ? +1 : 0; }
 
 static void settings_change(int i, int dir)
 {
@@ -1730,7 +1734,7 @@ static void settings_change(int i, int dir)
         draw();
         return;
     }
-    if (i == IT_HIRES && !n) {                      /* no pack: Enter / A starts or stops its download */
+    if (i == IT_HIRES && (!n || (dir == 0 && pack_offer(i)))) {     /* no pack, or an older one: Enter / A starts or stops the download */
         if (dir == 0) {
             if (tj_state() == TJ_RUNNING) tj_stop(); else tj_start();
             fprintf(stderr, "[TEXTURES] download %s from the F1 menu\n", tj_state() == TJ_RUNNING ? "started" : "stopping");

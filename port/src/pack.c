@@ -10,7 +10,7 @@
 
 typedef struct { uint64_t hash, alpha; char path[MAX_PATH]; } PackEnt;
 static PackEnt *s_pack;
-static int s_npack, s_pack_cap, s_pack_scanned, s_bc7 = -1;
+static int s_npack, s_pack_cap, s_pack_scanned, s_bc7 = -1, s_astc;
 
 static int is_ext(const char *n, const char *e) { size_t l = strlen(n); return l > 4 && !_stricmp(n + l - 4, e); }
 
@@ -90,20 +90,33 @@ static uint64_t hash_of(const uint32_t *argb, uint32_t w, uint32_t h, uint32_t s
     return x ^ (x >> 32);
 }
 
-/* The pack is BC7, which some phones' graphics cannot read: there the game keeps its own textures. */
+/* The pack is BC7 for PCs and ASTC for phones and tablets, many of which read no BC7. A pack of either kind works wherever the card reads it. */
 int port_pack_usable(void)
 {
     if (s_bc7 < 0 && g_port_gpu) {
         s_bc7 = SDL_GPUTextureSupportsFormat(g_port_gpu, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
-        if (!s_bc7) fprintf(stderr, "[GPU] no BC7 textures on this card\n");
+        s_astc = SDL_GPUTextureSupportsFormat(g_port_gpu, SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER)
+              && SDL_GPUTextureSupportsFormat(g_port_gpu, SDL_GPU_TEXTUREFORMAT_ASTC_6x6_UNORM, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        fprintf(stderr, "[GPU] packed textures this card reads:%s%s%s\n", s_bc7 ? " BC7" : "", s_astc ? " ASTC" : "", s_bc7 || s_astc ? "" : " none");
     }
-    return s_bc7 != 0;
+    return s_bc7 > 0 || s_astc;
+}
+
+/* Can this device show the pack this build downloads? ASTC on Android, BC7 elsewhere (cmake/texture_payload.cmake). */
+int port_pack_ours(void)
+{
+    port_pack_usable();
+#ifdef __ANDROID__
+    return s_astc > 0;
+#else
+    return s_bc7 > 0;
+#endif
 }
 
 /* A .dds with a DX10 header, mips as stored: no decoding and no mip generation. */
 static SDL_GPUTexture *from_dds(const char *path, PortUpload up)
 {
-    enum { HDR = 4 + 124 + 20, BC7 = 98, BGRA = 87 };
+    enum { HDR = 4 + 124 + 20, BC7 = 98, BGRA = 87, ASTC4 = 134, ASTC6 = 150 };       /* DXGI's numbers; ASTC's were once set aside there */
     FILE *f = fopen(path, "rb");
     SDL_GPUTexture *t = NULL;
     uint8_t *buf = NULL;
@@ -115,11 +128,13 @@ static SDL_GPUTexture *from_dds(const char *path, PortUpload up)
         memcpy(&h, buf + 12, 4); memcpy(&w, buf + 16, 4); memcpy(&mips, buf + 28, 4); memcpy(&fmt, buf + 128, 4);
         if (!mips) mips = 1;
         port_pack_usable();
-#define LEVEL(a, b) (fmt == BC7 ? (((a) + 3) / 4) * (((b) + 3) / 4) * 16 : (a) * (b) * 4)
-        if (((fmt == BC7 && s_bc7) || fmt == BGRA) && mips <= 16 && w && h && w <= 16384 && h <= 16384) {
+#define SIDE (fmt == ASTC6 ? 6u : 4u)
+#define LEVEL(a, b) (fmt != BGRA ? (((a) + SIDE - 1) / SIDE) * (((b) + SIDE - 1) / SIDE) * 16 : (a) * (b) * 4)
+        if (((fmt == BC7 && s_bc7 > 0) || ((fmt == ASTC4 || fmt == ASTC6) && s_astc) || fmt == BGRA) && mips <= 16 && w && h && w <= 16384 && h <= 16384) {
             for (m = 0, mw = w, mh = h; m < mips; m++) { need += LEVEL(mw, mh); mw = mw > 1 ? mw / 2 : 1; mh = mh > 1 ? mh / 2 : 1; }
             if (need <= (uint32_t)(size - HDR)
-                && (t = port_gpu_texture(w, h, fmt == BC7 ? SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, mips)) != NULL) {
+                && (t = port_gpu_texture(w, h, fmt == BC7 ? SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM : fmt == ASTC4 ? SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM
+                                             : fmt == ASTC6 ? SDL_GPU_TEXTUREFORMAT_ASTC_6x6_UNORM : SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER, mips)) != NULL) {
                 const uint8_t *q = buf + HDR;
                 for (m = 0, mw = w, mh = h; m < mips; m++) { up(t, mw, mh, m, q, LEVEL(mw, mh)); q += LEVEL(mw, mh); mw = mw > 1 ? mw / 2 : 1; mh = mh > 1 ? mh / 2 : 1; }
             }

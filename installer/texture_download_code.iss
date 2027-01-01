@@ -409,14 +409,15 @@ begin
   Result := not TextureTransferCancelled;
 end;
 
-{ An existing texture_pack this Setup recognises (an earlier copy of this revision) can be deleted after the swap;
+{ An existing texture_pack this Setup recognises (an earlier copy of this revision, or revision 1) can be deleted after the swap;
   anything else the player put there is kept beside it. }
 function TextureKnownPack(PackDir: String): Boolean;
 begin
   Result := False;
   if not FileExists(PackDir + '\manifest.txt') then Exit;
   try
-    Result := CompareText(GetSHA256OfFile(PackDir + '\manifest.txt'), '{#TextureManifestSHA256}') = 0;
+    Result := (CompareText(GetSHA256OfFile(PackDir + '\manifest.txt'), '{#TextureManifestSHA256}') = 0) or
+      (CompareText(GetSHA256OfFile(PackDir + '\manifest.txt'), '{#TextureOldManifestSHA256}') = 0);
   except
     Result := False;
   end;

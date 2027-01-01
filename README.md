@@ -342,7 +342,7 @@ In an online room, the server's log also gets one line when your game crashes, f
 ## Known issues
 
 - **Not fully tested:** a full Arcade run, two players on one PC, saves across sessions, memory units, and Intel GPUs on the current build.
-- **Linux and Android are new.** Tested on one Linux laptop and five Android devices. Not yet tested: Steam Deck. A phone whose graphics chip can't read BC7 textures keeps the original stages with the hi-res pack.
+- **Linux and Android are new.** Tested on one Linux laptop and five Android devices. Not yet tested: Steam Deck.
 - **Online play is new,** and has been tested between a few PCs so far. Please report a match that goes wrong (see Reporting a problem).
 - **Watching on a slow PC:** if the PC is badly overloaded, a spectator's game can close as the next match loads. Join the room again.
 - **Slow PCs:** an i7-2860QM with a GTX 560M runs fights at about 58 FPS at Original. Higher render scales may drop below 60, and the game then runs slower, because its speed is tied to its frame rate.

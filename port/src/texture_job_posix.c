@@ -27,7 +27,7 @@
 /* win_extra.h's; windows.h and the LZMA SDK name the same types differently */
 const char *port_path(const char *path, char *out, size_t n);
 int port_rmtree(const char *p);
-int port_pack_usable(void);                    /* pack.c */
+int port_pack_ours(void);                      /* pack.c */
 static uint64_t GetTickCount64(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u; }
 
 enum { CHECKING, DOWNLOADING, VERIFYING, EXTRACTING, INSTALLING };
@@ -276,7 +276,7 @@ static int install(void)
     snprintf(cache, sizeof cache, "%s/Downloads", data); mkdir(cache, 0755);
     snprintf(cache, sizeof cache, "%s/Downloads/%s", data, TP_SHA256_A); mkdir(cache, 0755);
     snprintf(part, sizeof part, "%s/texture.bin.part", cache); snprintf(bin, sizeof bin, "%s/texture.bin", cache);
-    if (!statvfs(data, &vf) && (uint64_t)vf.f_bavail * vf.f_frsize < TP_DOWNLOAD_BYTES + TP_EXTRACTED_BYTES + (64u << 20) && stat(bin, &st)) return fail("Not enough free space: the texture pack needs about 2 GB while it installs.");
+    if (!statvfs(data, &vf) && (uint64_t)vf.f_bavail * vf.f_frsize < TP_DOWNLOAD_BYTES + TP_EXTRACTED_BYTES + (64u << 20) && stat(bin, &st)) { char t[120]; snprintf(t, sizeof t, "Not enough free space: the texture pack needs about %.1f GB while it installs.", (TP_DOWNLOAD_BYTES + TP_EXTRACTED_BYTES) / 1e9 + .05); return fail(t); }
     if (!file_is(bin, TP_DOWNLOAD_BYTES, TP_SHA256_A, 1)) {
         if (s_stop) return 0;
         unlink(bin);
@@ -299,7 +299,7 @@ static int install(void)
     if (!current(staged)) { port_rmtree(stage); return s_stop ? 0 : fail("The unpacked texture pack failed its check."); }
     had = !stat(pack, &st);
     if (had) {
-        known = current(pack);
+        snprintf(part, sizeof part, "%s/manifest.txt", pack); known = file_is(part, 0, TP_OLD_MANIFEST_SHA256_A, 0);       /* revision 1, as it was installed; anything else is kept */
         snprintf(old, sizeof old, "%s.previous-%d", pack, (int)getpid());
         if (rename(pack, old)) { port_rmtree(stage); return fail("The old texture_pack folder could not be moved."); }
     }
@@ -324,7 +324,7 @@ void tj_start(void)
     pthread_t t;
     if (s_state == TJ_RUNNING) return;
     s_err[0] = 0; s_stop = 0;
-    if (!port_pack_usable()) { fail("This device's graphics cannot show the hi-res textures (no BC7)."); s_state = TJ_FAILED; return; }
+    if (!port_pack_ours()) { fail("This device's graphics cannot show the hi-res textures."); s_state = TJ_FAILED; return; }
     phase(CHECKING, 0, 0);
     s_state = TJ_RUNNING;
     if (pthread_create(&t, NULL, job, NULL)) { fail("The download could not be started."); s_state = TJ_FAILED; return; }
@@ -332,6 +332,19 @@ void tj_start(void)
 }
 void tj_stop(void) { if (s_state == TJ_RUNNING) s_stop = 1; }
 int  tj_state(void) { return s_state; }
+int  tj_update(void)
+{
+    extern const char *mvc2_data_dir(void), *port_storage_big(void);
+    static int known = -1;
+    if (s_state == TJ_DONE) return 0;
+    if (known < 0) {
+        char p[700];
+        port_path(port_storage_big()[0] ? port_storage_big() : mvc2_data_dir(), p, 600); strcat(p, "/texture_pack/README.txt");
+        known = tj_older(p);
+    }
+    return known;
+}
+int  tj_mb(void) { return (int)((TP_DOWNLOAD_BYTES + 500000) / 1000000); }
 
 int tj_permille(void)
 {

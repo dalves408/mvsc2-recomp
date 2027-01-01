@@ -776,9 +776,11 @@ static void g_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     kind = textured ? flags ? 8 : 4 : 0;
     if (kind == 8) u.flags = flags;
     if (r->alpha_test_enable && r->alpha_func != 0x207) {
-        kind += r->alpha_func == 0x204 ? 1 : r->alpha_func == 0x206 ? 2 : 3;
-        u.aref = (float)(r->alpha_ref & 0xFF);
-        if ((kind & 3) == 3) u.afunc = r->alpha_func;
+        uint32_t func = r->alpha_func, ref = r->alpha_ref & 0xFF;
+        if (textured && s_from_pack && (func == 0x206 ? ref && ref < 5 : ref < 4 && (func == 0x205 || func == 0x204))) { func = 0x204; ref = 4; }     /* compressing makes 1 of many a 0: src/gpu_backend.c */
+        kind += func == 0x204 ? 1 : func == 0x206 ? 2 : 3;
+        u.aref = (float)ref;
+        if ((kind & 3) == 3) u.afunc = func;
     }
     if (!(pipe = get_pipe(r, layer || ds != NULL, layer, kind)) || !smp || !tex) return;
     s_nv += kept;

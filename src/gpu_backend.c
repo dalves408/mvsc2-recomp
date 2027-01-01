@@ -1323,9 +1323,12 @@ static void gb_draw_impl(const Nv2aSurface *s, const Nv2aBatch *b)
         {
             int ti;
             s_tex_from_pack = 0;
-            for (ti = 0; s_sf && ti < MAX_TEX; ti++)
+            for (ti = 0; (s_sf || s_hires) && ti < MAX_TEX; ti++)
                 if (s_tx[ti].srv == srv) { s_tex_from_pack = (int)s_tx[ti].from_pack; break; }
         }
+        /* The game leaves out what is not there at all (transparency 0): else it would hide what comes behind it. Compressing a pack makes 1 of
+         * many a 0, so of a pack's pictures all below 5 of 255 is left out. */
+        if (s_tex_from_pack && (cb.afunc == 0x206 ? cb.aref > 0.0f && cb.aref < 5.0f : cb.aref < 4.0f && (cb.afunc == 0x205 || cb.afunc == 0x204))) { cb.afunc = 0x204; cb.aref = 4.0f; }
         smp = get_sampler(b->texture);
         cb.textured = (srv != s_white_srv) ? 1 : 0; cb.pad = (s_noalpha ? 1u : 0u) | ((b->texture->use_mask & 1) ? 0u : 2u) | ((b->texture->use_mask & 2) ? 0u : 4u);
         cb.tw = (float)b->texture->width; cb.th = (float)b->texture->height;

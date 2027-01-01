@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "texture_job.h"
+#include "texture_payload.h"
 
 static CRITICAL_SECTION s_cs;
 static LONG s_cs_ready;
@@ -164,6 +165,19 @@ void tj_stop(void)
 }
 
 int tj_state(void) { return (int)s_state; }
+int tj_update(void)
+{
+    static int known = -1;
+    if (s_state == TJ_DONE) return 0;
+    if (known < 0) {
+        char p[MAX_PATH + 40], *q;
+        DWORD n = GetModuleFileNameA(NULL, p, MAX_PATH);
+        known = 0;
+        if (n && n < MAX_PATH && (q = strrchr(p, '\\')) != NULL) { strcpy(q + 1, "texture_pack\\README.txt"); known = tj_older(p); }
+    }
+    return known;
+}
+int tj_mb(void) { return (int)((TP_DOWNLOAD_BYTES + 500000) / 1000000); }
 
 int tj_permille(void)
 {
