@@ -41,7 +41,6 @@
 #include "mvc2_datadir.h"
 
 #define TITLE "Marvel vs. Capcom 2 - Settings"
-#define TEX_URL "https://github.com/dalves408/mvsc2-recomp/releases/tag/textures-1"
 #define STRIP "MARVEL VS. CAPCOM 2   RECOMP"
 
 /* ---- keyboard actions (shared with the game through mvc2_keymap.h) ------------------------------ */

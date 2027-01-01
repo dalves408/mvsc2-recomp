@@ -141,9 +141,16 @@ begin
 #endif
 end;
 
+{ A part's file name: the end of its link, so that a part downloaded by hand is found beside Setup }
+function TexturePartNameOf(Part: Integer): String;
+begin
+  Result := TexturePartUrl(Part);
+  while Pos('/', Result) > 0 do Delete(Result, 1, Pos('/', Result));
+end;
+
 function TexturePartName: String;
 begin
-  Result := Format('texture-%.2d.bin', [TexturePart]);
+  Result := TexturePartNameOf(TexturePart);
 end;
 
 function TextureLocalPart: String;
@@ -157,7 +164,7 @@ var I: Integer;
 begin
   Result := True;
   for I := 1 to {#TexturePartCount} do
-    if not FileExists(AddBackslash(ExpandConstant('{src}')) + Format('texture-%.2d.bin', [I])) then
+    if not FileExists(AddBackslash(ExpandConstant('{src}')) + TexturePartNameOf(I)) then
       Result := False;
 end;
 

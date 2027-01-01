@@ -3,7 +3,7 @@
     python scripts/build_installer.py --version 1.0.0
 
 Output in installer/Output: MvC2-Setup-<version>.exe, MvC2-v<version>-Windows-x64.zip and
-MvC2-HiRes-Textures-<revision>-Setup.exe, each with a .sha256, and the texture pack's texture-*.bin parts.
+MvC2-HiRes-Textures-<revision>-Setup.exe, each with a .sha256, and the texture pack's .bin files.
 Both contain code translated from the game, so they stay out of git.
 """
 import argparse
@@ -255,9 +255,10 @@ def main():
     addon = OUTPUT / f'MvC2-HiRes-Textures-{revision}-Setup.exe'
     print(f'Texture addon: {addon}')
     print(f'SHA-256: {write_sha256(addon)}')
-    parts = sorted((ROOT / 'out' / 'texture-release' / f'revision-{revision}').glob('texture-*.bin'))
-    if not parts:
-        sys.exit(f'no texture-*.bin for revision {revision}: run scripts/build_texture_pack.py first')
+    names = re.findall(r'#define Texture(?:URL\d|AndroidURL) "[^"]*/([^"/]+)"', payload)
+    parts = [p for p in (ROOT / 'out' / 'texture-release' / f'revision-{revision}' / n for n in names) if p.is_file()]
+    if len(parts) != len(names):
+        sys.exit(f'not every .bin of {names} for revision {revision}: run scripts/build_texture_pack.py first')
     for part in parts:
         shutil.copyfile(part, OUTPUT / part.name)
         print(f'{part.name}: {part.stat().st_size:,} bytes')

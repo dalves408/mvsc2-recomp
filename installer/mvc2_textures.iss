@@ -42,7 +42,7 @@ SolidCompression=yes
 WizardStyle=modern dark polar hidebevels
 
 [Messages]
-WelcomeLabel2=Add the hi-res textures to Marvel vs. Capcom 2.%n%nSetup uses the texture-*.bin file beside this EXE if it is there; otherwise it downloads it (about {#TextureDownloadBytes / 1000000} MB). An interrupted download resumes when you run Setup again.%n%nRequires game version 1.0.0 or newer.
+WelcomeLabel2=Add the hi-res textures to Marvel vs. Capcom 2.%n%nSetup uses the pack's .bin file beside this EXE if it is there; otherwise it downloads it (about {#TextureDownloadBytes / 1000000} MB). An interrupted download resumes when you run Setup again.%n%nRequires game version 1.0.0 or newer.
 SelectDirLabel3=Choose your installed Marvel vs. Capcom 2 game folder.
 ButtonInstall=&Extract
 ReadyLabel1=Ready to extract the hi-res texture pack.

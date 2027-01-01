@@ -11,7 +11,7 @@
 </div>
 
 > [!TIP]
-> **The public server is live.** Update to 1.1.4, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+> **The public server is live.** Update to 1.1.5, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
 
 <table>
 <tr>
@@ -47,7 +47,7 @@ Everything is on the [Releases](https://github.com/dalves408/mvsc2-recomp/releas
 
 The game is **portable**: everything it needs and everything it saves stays in its own folder. Your saves, settings and logs are in `data` inside it (`recompdata` when RecompLauncher installed the game, which brings over what was in `data` the first time), and there is no uninstaller, no entry in Windows' Apps list and nothing in the registry. To move the game, move the folder; to remove it, delete the folder and its Start menu and desktop shortcuts. Choose a folder you can write to (Setup refuses Program Files). Saves from 1.0.0 to 1.0.2, kept in `%LOCALAPPDATA%\MvC2Recomp`, aren't carried over.
 
-Both Setups use a `texture-01.bin` placed beside them instead of downloading it, resume an interrupted download, and check the file's size and SHA-256 before installing. After a successful install they delete the download unless you choose to keep it for repairs (`/KEEPTEXTUREBIN=1` when installing silently).
+Both Setups use the pack's `.bin` file (`MvC2-Textures-2-PC-DDS.bin`) placed beside them instead of downloading it, resume an interrupted download, and check the file's size and SHA-256 before installing. After a successful install they delete the download unless you choose to keep it for repairs (`/KEEPTEXTUREBIN=1` when installing silently).
 
 </details>
 
@@ -388,11 +388,11 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
-python scripts\build_texture_pack.py --source <folder of .dds files> --revision 1
-python scripts\build_installer.py --version 1.1.4
+python scripts\build_texture_pack.py --pc <folder of BC7 files> --android <folder of ASTC files> --revision 2
+python scripts\build_installer.py --version 1.1.5
 ```
 
-This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into 7z `.bin` parts under 2 GB each and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
+This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into two 7z `.bin` files, BC7 for PCs and ASTC for Android, and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
 
 Keep the ZIP named `MvC2-v<version>-Windows-x64.zip`: RecompLauncher reads its `recomplauncher.json`, and Decomp Buddy picks the download for Windows by the `windows` in its name (it does not run installers, so it must not pick the Setup). `.decompbuddy.json` holds the game's Decomp Buddy page text and art. After publishing a release, tell Decomp Buddy so it checks now instead of within a day (it sends only the project link):
 
