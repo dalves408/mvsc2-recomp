@@ -65,6 +65,8 @@ Source: "{#BuildDir}\SDL3.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "borders\*"; DestDir: "{app}\borders"; Flags: ignoreversion
 ; custom music: how to add your own songs; the songs and music.ini in that folder are the player's and are left alone
 Source: "music\README.txt"; DestDir: "{app}\music"; Flags: ignoreversion
+; mods (other voices, pictures, menu words): how to add one; the folders in there are the player's and are left alone
+Source: "mods\README.txt"; DestDir: "{app}\mods"; Flags: ignoreversion
 ; the import tool only runs during setup; it is not installed
 Source: "{#BuildDir}\mvc2_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 ; the hi-res texture pack's download helper, run from Setup's temp folder when the texture task is chosen
@@ -79,6 +81,12 @@ Source: "{#BuildDir}\mvc2_server_cli.exe"; DestDir: "{app}"; Flags: ignoreversio
 [Dirs]
 ; an empty folder the game needs for its sound effects and voices; here too so Repair and updates fix an older install
 Name: "{app}\game_files\media\sounds"
+
+; The emulated disk's image files of versions up to 1.1.5: 5 GB by their size, nothing of the player's in them.
+[InstallDelete]
+Type: files; Name: "{app}\data\Partitions\Partition?.img"
+Type: files; Name: "{app}\recompdata\Partitions\Partition?.img"
+Type: files; Name: "{localappdata}\MvC2Recomp\Partitions\Partition?.img"
 
 [Icons]
 Name: "{autoprograms}\Marvel vs. Capcom 2"; Filename: "{app}\mvc2_recomp.exe"; WorkingDir: "{app}"

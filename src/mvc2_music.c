@@ -679,8 +679,8 @@ void mvc2_music_init(const char *game_dir)
     DWORD t0 = GetTickCount();
     WCHAR *sl;
 
-    if (!GetModuleFileNameW(NULL, s_dir, MAX_PATH - 8) || (sl = wcsrchr(s_dir, L'\\')) == NULL) wcscpy(s_dir, L".\\music");
-    else wcscpy(sl, L"\\music");
+    if (!GetModuleFileNameW(NULL, s_dir, MAX_PATH - 8) || (sl = wcsrchr(s_dir, L'\\')) == NULL) { s_dir[0] = 0; wcsncat(s_dir, L".\\music", 16); }
+    else { *sl = 0; wcsncat(s_dir, L"\\music", 16); }   /* not wcscpy: on Linux its letters are 32-bit */
     snprintf(afs_a, MAX_PATH, "%s\\xbox\\AFS00.AFS", game_dir);
     MultiByteToWideChar(CP_ACP, 0, afs_a, -1, afs, MAX_PATH);
 

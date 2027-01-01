@@ -334,6 +334,7 @@ void port_ship_files(void)
     snprintf(from, sizeof from, "%s/usr/share/mvc2-recomp", a);
     ship(from, "borders");
     ship(from, "music");
+    ship(from, "mods");
 }
 
 /* ---- settings files ---------------------------------------------------------------------------------------------- */

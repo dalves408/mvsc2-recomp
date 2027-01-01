@@ -16,11 +16,11 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 
-/* The player's music and border pictures in Android's Files app: file managers may not look into Android/data (Android 11
- * and later). Only those two folders; a document's id is its path under the game's folder ("" for the top). */
+/* The player's music, border pictures and mods in Android's Files app: file managers may not look into Android/data (Android 11
+ * and later). Only those three folders; a document's id is its path under the game's folder ("" for the top). */
 public class Files extends DocumentsProvider {
     private static final String AT = "org.mvc2.recomp.files", NAME = "Marvel vs. Capcom 2";
-    private static final String[] TOPS = { "music", "borders" };
+    private static final String[] TOPS = { "music", "borders", "mods" };
     private static final String[] ROOT = { Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_TITLE, Root.COLUMN_SUMMARY, Root.COLUMN_FLAGS, Root.COLUMN_ICON };
     private static final String[] DOC = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED };
 
@@ -80,7 +80,7 @@ public class Files extends DocumentsProvider {
     @Override public boolean onCreate() { return true; }
     @Override public Cursor queryRoots(String[] want) {
         MatrixCursor c = new MatrixCursor(want != null ? want : ROOT);
-        c.newRow().add(Root.COLUMN_ROOT_ID, "mvc2").add(Root.COLUMN_DOCUMENT_ID, "/").add(Root.COLUMN_TITLE, NAME).add(Root.COLUMN_SUMMARY, "Music and borders")
+        c.newRow().add(Root.COLUMN_ROOT_ID, "mvc2").add(Root.COLUMN_DOCUMENT_ID, "/").add(Root.COLUMN_TITLE, NAME).add(Root.COLUMN_SUMMARY, "Music, borders and mods")
             .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD).add(Root.COLUMN_ICON, getContext().getApplicationInfo().icon);
         return c;
     }

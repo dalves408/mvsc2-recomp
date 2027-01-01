@@ -53,3 +53,42 @@ const char *mvc2_data_dir(void)
     }
     return dir;
 }
+
+#ifdef MVC2_RELEASE
+/* The emulated disk's image files, Partition0.img to Partition5.img: up to 1.1.5 each start made them, 5 GB by their size
+ * with nothing of the player's in them (issue #43). The disk is in memory now, and the toolkit removes the ones in the
+ * folder in use (xbox_path_init). These are the folders the game used before: under the user profile up to 1.0.2, and
+ * "data" beside a game that has RecompLauncher's folder since. */
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+static void images_gone(const char *base, const char *rest)
+{
+    char p[1200];
+    int i;
+    if (!base || !*base) return;
+    for (i = 0; i < 6; i++) {
+        if (snprintf(p, sizeof p, "%s%s/Partition%d.img", base, rest, i) >= (int)sizeof p) return;
+#ifdef _WIN32
+        DeleteFileA(p);
+#else
+        unlink(p);
+#endif
+    }
+}
+void mvc2_old_disk_images(void)
+{
+    char dir[1024] = "", *s;
+#ifdef _WIN32
+    if (GetModuleFileNameA(NULL, dir, sizeof dir) && (s = strrchr(dir, '\\')) != NULL) { *s = 0; images_gone(dir, "/data/Partitions"); }
+    images_gone(getenv("LOCALAPPDATA"), "/MvC2Recomp/Partitions");
+#elif !defined(__ANDROID__)
+    const char *ai = getenv("APPIMAGE");
+    if (ai && *ai && snprintf(dir, sizeof dir, "%s", ai) < (int)sizeof dir && (s = strrchr(dir, '/')) != NULL) { *s = 0; images_gone(dir, "/MvC2Recomp/data/Partitions"); }
+    images_gone(getenv("XDG_DATA_HOME"), "/MvC2Recomp/data/Partitions");
+    images_gone(getenv("HOME"), "/.local/share/MvC2Recomp/data/Partitions");
+#else
+    (void)dir; (void)s;
+#endif
+}
+#endif

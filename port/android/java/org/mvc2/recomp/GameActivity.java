@@ -79,6 +79,7 @@ public class GameActivity extends SDLActivity {
         layer();
         ship("borders");
         ship("music");
+        ship("mods");
         setScreenRate(60);
         online(true);
     }

@@ -1,0 +1,774 @@
+The emulated hard disk is in memory: no PartitionN.img files (5 GB by their size) in the save folder, and the old ones go.
+
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -10,6 +10,7 @@
+     kernel_rtl.c
+     kernel_memory.c
+     kernel_file.c
++    kernel_vdisk.c
+     kernel_missing.c
+     kernel_thread.c
+     kernel_sync.c
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -585,6 +585,22 @@
+ };
+ int xbox_path_tree(const char *xbox_path);
+ 
++/* The disk's raw devices, emulated in memory (kernel_vdisk.c). The path layer
++ * translates \Device\Harddisk0\PartitionN to a name no host file has;
++ * xbox_path_device gives N back from it, or -1 for any other host path. */
++#define XBOX_VDISK_PARTS 6
++int      xbox_path_device(const xbox_host_char *host_path);
++const xbox_host_char *xbox_path_save_dir(void);
++void     xbox_vdisk_init(const uint64_t sectors[XBOX_VDISK_PARTS], const unsigned char table[512], uint32_t table_offset);
++int      xbox_vdisk_poke(int part, uint64_t off, const void *from, uint32_t n);
++uint64_t xbox_vdisk_size(int part);
++HANDLE   xbox_vdisk_open(int part);
++int      xbox_vdisk_part(HANDLE h);             /* -1: not a device handle */
++int      xbox_vdisk_close(HANDLE h);            /* 0: not a device handle */
++NTSTATUS xbox_vdisk_io(HANDLE h, int write, void *buf, uint32_t len, const LARGE_INTEGER *off, PXBOX_IO_STATUS_BLOCK ios);
++NTSTATUS xbox_vdisk_query(HANDLE h, PXBOX_IO_STATUS_BLOCK ios, void *out, XBOX_FILE_INFORMATION_CLASS what);
++NTSTATUS xbox_vdisk_set(HANDLE h, PXBOX_IO_STATUS_BLOCK ios, const void *in, XBOX_FILE_INFORMATION_CLASS what);
++
+ /* 1 when the directory holding host_path exists (kernel_file.c, per backend). */
+ int xbox_host_parent_exists(const xbox_host_char *host_path);
+ 
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -5392,8 +5392,8 @@
+     if (ioctl == IOCTL_DISK_GET_PARTITION_INFO) {
+         /* PARTITION_INFORMATION: StartingOffset and PartitionLength as
+          * LARGE_INTEGERs, then HiddenSectors, PartitionNumber, and three
+-         * bytes of type/flags -- 32 bytes. The length is the image's own
+-         * size, which kernel_path.c set from the partition table. */
++         * bytes of type/flags -- 32 bytes. The length is the device's own
++         * size, from the partition table. */
+         HANDLE h = bridge_resolve_handle(STACK_ARG(0));
+         LARGE_INTEGER size;
+ 
+@@ -5403,7 +5403,9 @@
+             return;
+         }
+         size.QuadPart = 0;
+-        if (h && h != INVALID_HANDLE_VALUE)
++        if (xbox_vdisk_part(h) >= 0)
++            size.QuadPart = (LONGLONG)xbox_vdisk_size(xbox_vdisk_part(h));
++        else if (h && h != INVALID_HANDLE_VALUE)
+             GetFileSizeEx(h, &size);
+         BRIDGE_MEM32(out_va +  0) = 0;                       /* StartingOffset */
+         BRIDGE_MEM32(out_va +  4) = 0;
+--- a/src/kernel/kernel_file.c
++++ b/src/kernel/kernel_file.c
+@@ -633,28 +633,16 @@
+     }
+     file_op_note("open", 0, win_path);
+ 
+-    /* A partition device opened as a directory.
+-     *
+-     * The path layer maps \Device\Harddisk0\PartitionN to a PartitionN.img
+-     * backing file, but a title asking for free space opens the partition with
+-     * FILE_DIRECTORY_FILE | FILE_OPEN_FOR_FREE_SPACE_QUERY -- it wants the
+-     * volume, not the bytes. Opening a regular file as a directory fails, and
+-     * the title reads STATUS_OBJECT_PATH_NOT_FOUND as "no such volume".
+-     *
+-     * Half-Life 2's CRT probes partition0 this way during startup and treats
+-     * the failure as fatal. Redirecting to the directory that holds the image
+-     * gives a handle that is valid for exactly what the caller is going to do
+-     * with it, which is NtQueryVolumeInformationFile. */
+-    if ((CreateOptions & XBOX_FILE_DIRECTORY_FILE) &&
+-        GetFileAttributesW(win_path) != INVALID_FILE_ATTRIBUTES &&
+-        !(GetFileAttributesW(win_path) & FILE_ATTRIBUTE_DIRECTORY)) {
+-        WCHAR *slash = wcsrchr(win_path, L'\\');
+-        if (slash && slash != win_path) {
+-            *slash = 0;
+-            xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
+-                     "NtCreateFile: directory open of a device image, "
+-                     "using its containing directory instead");
+-        }
++    /* A raw disk device (kernel_vdisk.c). Opened as a directory, for a
++     * free-space query, it is the save folder instead. */
++    if (xbox_path_device(win_path) >= 0) {
++        if (CreateOptions & XBOX_FILE_DIRECTORY_FILE)
++            wcscpy_s(win_path, MAX_PATH, xbox_path_save_dir());
++        else if ((*FileHandle = xbox_vdisk_open(xbox_path_device(win_path))) != NULL) {
++            if (IoStatusBlock) { IoStatusBlock->Status = STATUS_SUCCESS; IoStatusBlock->Information = 1; }
++            return STATUS_SUCCESS;
++        } else
++            return STATUS_UNSUCCESSFUL;
+     }
+ 
+     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
+@@ -755,6 +743,12 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        NTSTATUS st = xbox_vdisk_io(FileHandle, 0, Buffer, Length, ByteOffset, IoStatusBlock);
++        if (st == STATUS_SUCCESS && Event) SetEvent(Event);
++        return st;
++    }
++
+     {
+         WCHAR rp[MAX_PATH];
+         DWORD n = GetFinalPathNameByHandleW(FileHandle, rp, MAX_PATH, 0);
+@@ -813,6 +807,12 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        NTSTATUS st = xbox_vdisk_io(FileHandle, 1, Buffer, Length, ByteOffset, IoStatusBlock);
++        if (st == STATUS_SUCCESS && Event) SetEvent(Event);
++        return st;
++    }
++
+     overwrite_settle(FileHandle);
+     if (ByteOffset && ByteOffset->QuadPart >= 0) {
+         memset(&ov, 0, sizeof(ov));
+@@ -841,6 +841,8 @@
+ {
+     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
+     if (Handle && Handle != INVALID_HANDLE_VALUE) {
++        if (xbox_vdisk_close(Handle))
++            return STATUS_SUCCESS;
+         overwrite_settle(Handle);
+         rc_forget(Handle);
+         xbox_dir_context_drop(Handle);
+@@ -869,6 +871,9 @@
+     if (!IoStatusBlock || !FileInformation)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0)
++        return xbox_vdisk_query(FileHandle, IoStatusBlock, FileInformation, FileInformationClass);
++
+     /* Not for a position query: XAPI SetEndOfFile makes one before it
+      * sets the end of file, and a pending overwrite must survive it. */
+     if (FileInformationClass != XboxFilePositionInformation)
+@@ -954,6 +959,9 @@
+     if (!IoStatusBlock || !FileInformation)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0)
++        return xbox_vdisk_set(FileHandle, IoStatusBlock, FileInformation, FileInformationClass);
++
+     switch (FileInformationClass) {
+         case XboxFilePositionInformation: {
+             PXBOX_FILE_POSITION_INFORMATION info = (PXBOX_FILE_POSITION_INFORMATION)FileInformation;
+@@ -1104,6 +1112,13 @@
+         return STATUS_INVALID_PARAMETER;
+     if (!translate_obj_path(ObjectAttributes, win_path, MAX_PATH))
+         return STATUS_OBJECT_PATH_NOT_FOUND;
++    if (xbox_path_device(win_path) >= 0) {
++        memset(FileInformation, 0, sizeof *FileInformation);
++        FileInformation->EndOfFile.QuadPart = (LONGLONG)xbox_vdisk_size(xbox_path_device(win_path));
++        FileInformation->AllocationSize = FileInformation->EndOfFile;
++        FileInformation->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++        return STATUS_SUCCESS;
++    }
+ 
+     if (!GetFileAttributesExW(win_path, GetFileExInfoStandard, &fad)) {
+         DWORD err = GetLastError();
+@@ -1539,21 +1554,18 @@
+ 
+     file_op_note("open", 0, host_path);
+     int fd;
+-    /* A partition device opened as a directory: the volume, for a free-space
+-     * query, rather than the image's bytes. As in the Win32 backend, the
+-     * directory holding the image answers that. */
+-    if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
+-        struct stat st;
+-        if (stat(host_path, &st) == 0 && S_ISREG(st.st_mode)) {
+-            char *slash = strrchr(host_path, '/');
+-            if (slash && slash != host_path) {
+-                *slash = '\0';
+-                xbox_log(XBOX_LOG_INFO, XBOX_LOG_FILE,
+-                         "NtCreateFile: directory open of a device image, "
+-                         "using its containing directory instead");
+-            }
+-        }
++    /* A raw disk device (kernel_vdisk.c). Opened as a directory, for a
++     * free-space query, it is the save folder instead. */
++    if (xbox_path_device(host_path) >= 0) {
++        if (CreateOptions & XBOX_FILE_DIRECTORY_FILE)
++            snprintf(host_path, sizeof host_path, "%s", xbox_path_save_dir());
++        else if ((*FileHandle = xbox_vdisk_open(xbox_path_device(host_path))) != NULL) {
++            if (IoStatusBlock) { IoStatusBlock->Status = STATUS_SUCCESS; IoStatusBlock->Information = 1; }
++            return STATUS_SUCCESS;
++        } else
++            return STATUS_UNSUCCESSFUL;
+     }
++
+     if (CreateOptions & XBOX_FILE_DIRECTORY_FILE) {
+         if (CreateDisposition == XBOX_FILE_CREATE || CreateDisposition == XBOX_FILE_OPEN_IF)
+             mkdir(host_path, 0755);   /* EEXIST is fine */
+@@ -1678,6 +1690,12 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        NTSTATUS st = xbox_vdisk_io(FileHandle, 0, Buffer, Length, ByteOffset, IoStatusBlock);
++        if (st == STATUS_SUCCESS && Event) SetEvent(Event);
++        return st;
++    }
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0) {
+         IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+@@ -1727,6 +1745,12 @@
+     if (!IoStatusBlock)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0) {
++        NTSTATUS st = xbox_vdisk_io(FileHandle, 1, Buffer, Length, ByteOffset, IoStatusBlock);
++        if (st == STATUS_SUCCESS && Event) SetEvent(Event);
++        return st;
++    }
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0) {
+         IoStatusBlock->Status = STATUS_INVALID_HANDLE;
+@@ -1755,6 +1779,8 @@
+ {
+     XBOX_TRACE(XBOX_LOG_FILE, "NtClose(handle=%p)", Handle);
+     if (Handle && Handle != INVALID_HANDLE_VALUE) {
++        if (xbox_vdisk_close(Handle))
++            return STATUS_SUCCESS;
+         overwrite_settle(w32_handle_fd(Handle));
+         /* Before CloseHandle: once the object is freed its address can come
+          * back as the next handle, which must not inherit this search. */
+@@ -1784,6 +1810,9 @@
+     if (!IoStatusBlock || !FileInformation)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0)
++        return xbox_vdisk_query(FileHandle, IoStatusBlock, FileInformation, FileInformationClass);
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0)
+         return STATUS_INVALID_HANDLE;
+@@ -1861,6 +1890,9 @@
+     if (!IoStatusBlock || !FileInformation)
+         return STATUS_INVALID_PARAMETER;
+ 
++    if (xbox_vdisk_part(FileHandle) >= 0)
++        return xbox_vdisk_set(FileHandle, IoStatusBlock, FileInformation, FileInformationClass);
++
+     int fd = w32_handle_fd(FileHandle);
+     if (fd < 0)
+         return STATUS_INVALID_HANDLE;
+@@ -2061,6 +2093,13 @@
+         return STATUS_INVALID_PARAMETER;
+     if (!posix_obj_path(ObjectAttributes, host_path, MAX_PATH))
+         return STATUS_OBJECT_PATH_NOT_FOUND;
++    if (xbox_path_device(host_path) >= 0) {
++        memset(FileInformation, 0, sizeof *FileInformation);
++        FileInformation->EndOfFile.QuadPart = (LONGLONG)xbox_vdisk_size(xbox_path_device(host_path));
++        FileInformation->AllocationSize = FileInformation->EndOfFile;
++        FileInformation->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++        return STATUS_SUCCESS;
++    }
+     if (stat(host_path, &st) != 0)
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+--- a/src/kernel/kernel_path.c
++++ b/src/kernel/kernel_path.c
+@@ -229,13 +229,12 @@
+ 
+ /*
+  * The raw disk device, \Device\Harddisk0\Partition0, and the partition
+- * devices after it. Both backends back them with image files in the save dir.
++ * devices after it. Both backends emulate them in memory (kernel_vdisk.c).
+  *
+  * A title opens it to read the Xbox partition table at sector 4 (offset 0x800)
+  * and find the cache partitions behind X:, Y: and Z: -- XAPI's utility-drive
+  * mount does exactly that, and DSTEAL_JP calls HalReturnToFirmware when the
+- * read fails. A directory cannot answer a 512-byte read at a file offset, so
+- * the device is backed by an image file instead.
++ * read fails.
+  *
+  * The table is the standard retail geometry. This is emulating a device that
+  * has to be there, not fabricating anything the title owns.
+@@ -245,9 +244,9 @@
+ 
+ /* Each partition device's size in 512-byte sectors, matching the table, so a
+  * title that asks the device how big it is gets an answer consistent with
+- * the table it just read. Partition0 is the whole disk and is not sized. */
+-static const uint64_t s_part_sectors[6] = {
+-    0,             /* 0: whole disk                   */
++ * the table it just read. Partition0 is the whole disk, to the end of E:. */
++static const uint64_t s_part_sectors[XBOX_VDISK_PARTS] = {
++    0x009C4800ull, /* 0: whole disk                   */
+     0x00465400ull, /* 1: E: game and saves            */
+     0x000FA000ull, /* 2: C: system                    */
+     0x00177000ull, /* 3: X: cache                     */
+@@ -384,26 +383,7 @@
+ static WCHAR s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
+ static BOOL  s_initialized = FALSE;
+ 
+-#define XBOX_DISK_IMAGE_NAME   L"Partition0.img"
+-
+-static void xbox_write_partition_table(const WCHAR *path)
+-{
+-    unsigned char sector[512];
+-    HANDLE h;
+-    DWORD written;
+-    LARGE_INTEGER off;
+-
+-    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (h == INVALID_HANDLE_VALUE)
+-        return;
+-
+-    xbox_build_partition_table(sector);
+-    off.QuadPart = XBOX_PART_TABLE_OFFSET;
+-    if (SetFilePointerEx(h, off, NULL, FILE_BEGIN))
+-        WriteFile(h, sector, sizeof(sector), &written, NULL);
+-    CloseHandle(h);
+-}
++#define XBOX_DEVICE_PREFIX L"\\\\?\\XboxDisk\\Partition"
+ 
+ static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD n)
+ {
+@@ -411,10 +391,20 @@
+ 
+     if (!digit)
+         return FALSE;
+-    swprintf_s(out, n, L"%s\\Partition%c.img", s_save_dir, (WCHAR)digit);
++    swprintf_s(out, n, XBOX_DEVICE_PREFIX L"%c", (WCHAR)digit);
+     return TRUE;
+ }
+ 
++int xbox_path_device(const xbox_host_char *host_path)
++{
++    size_t n = sizeof(XBOX_DEVICE_PREFIX) / sizeof(WCHAR) - 1;
++    if (wcsncmp(host_path, XBOX_DEVICE_PREFIX, n) || host_path[n] < L'0' || host_path[n] >= L'0' + XBOX_VDISK_PARTS)
++        return -1;
++    return host_path[n] - L'0';
++}
++
++const xbox_host_char *xbox_path_save_dir(void) { return s_save_dir; }
++
+ void xbox_path_init(const char* game_dir, const char* save_dir)
+ {
+     WCHAR save_base[MAX_PATH];
+@@ -452,9 +442,7 @@
+ 
+     /* Absolute, because SHCreateDirectoryExW below only accepts a fully
+      * qualified path: handed the relative "saves" a host passes, it fails with
+-     * ERROR_BAD_PATHNAME and creates nothing. The partition images then cannot
+-     * be created either, and a title that opens \Device\Harddisk0\Partition1\
+-     * at boot gets STATUS_OBJECT_PATH_NOT_FOUND and quits to the dashboard.
++     * ERROR_BAD_PATHNAME and creates nothing.
+      * It only ever worked where someone had made the directory by hand. */
+     {
+         WCHAR full[MAX_PATH];
+@@ -482,32 +470,17 @@
+             swprintf_s(dir, MAX_PATH, L"%s\\%s", s_save_dir, subs[i]);
+             SHCreateDirectoryExW(NULL, dir, NULL);
+         }
+-        swprintf_s(image, MAX_PATH, L"%s\\%s", s_save_dir, XBOX_DISK_IMAGE_NAME);
+-        xbox_write_partition_table(image);
+-        /* The other partition devices, sized to the same geometry the table
+-         * above describes, so a title that asks the device how big it is gets
+-         * an answer consistent with the table it just read. Marked sparse
+-         * first: the cache partitions are 750 MB each and none of that is
+-         * touched until something writes to it. */
+         {
+-            for (int p = 1; p <= 5; p++) {
+-                HANDLE h;
+-                DWORD ret;
+-                LARGE_INTEGER end;
+-
+-                swprintf_s(image, MAX_PATH, L"%s\\Partition%d.img",
+-                           s_save_dir, p);
+-                h = CreateFileW(image, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+-                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+-                if (h == INVALID_HANDLE_VALUE)
+-                    continue;
+-                DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0,
+-                                &ret, NULL);
+-                end.QuadPart = (LONGLONG)(s_part_sectors[p] * 512ull);
+-                if (SetFilePointerEx(h, end, NULL, FILE_BEGIN))
+-                    SetEndOfFile(h);
+-                CloseHandle(h);
+-            }
++            unsigned char sector[512];
++            xbox_build_partition_table(sector);
++            xbox_vdisk_init(s_part_sectors, sector, XBOX_PART_TABLE_OFFSET);
++        }
++        /* The image files an earlier version kept here held a blank format
++         * and nothing else. Only in a folder of the title's own: others may
++         * use the ones in the default folder. */
++        for (int p = 0; save_dir && p < XBOX_VDISK_PARTS; p++) {
++            swprintf_s(image, MAX_PATH, L"%s\\Partition%d.img", s_save_dir, p);
++            DeleteFileW(image);
+         }
+     }
+ 
+@@ -597,7 +570,7 @@
+     }
+ 
+     if (xbox_partition_device_path(xbox_path, host_path_buf, buf_size)) {
+-        fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
++        fprintf(stderr, "  [PATH] %s -> disk device\n", xbox_path);
+         fflush(stderr);
+         return TRUE;
+     }
+@@ -744,6 +717,18 @@
+         xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "mkdir %s: %s", tmp, strerror(errno));
+ }
+ 
++#define XBOX_DEVICE_PREFIX "/dev/null/XboxDisk/Partition"
++
++int xbox_path_device(const xbox_host_char *host_path)
++{
++    size_t n = sizeof(XBOX_DEVICE_PREFIX) - 1;
++    if (strncmp(host_path, XBOX_DEVICE_PREFIX, n) || host_path[n] < '0' || host_path[n] >= '0' + XBOX_VDISK_PARTS)
++        return -1;
++    return host_path[n] - '0';
++}
++
++const xbox_host_char *xbox_path_save_dir(void) { return s_save_dir; }
++
+ void xbox_path_init(const char* game_dir, const char* save_dir)
+ {
+     if (game_dir) {
+@@ -773,16 +758,14 @@
+     strip_trailing_slash(s_game_dir);
+     strip_trailing_slash(s_save_dir);
+ 
+-    /* The save-side directories and the partition device images, as the
+-     * Win32 backend makes them. Without Partition0.img a title's
+-     * utility-drive mount fails to read the partition table, and a title
+-     * that treats that as fatal quick-reboots. */
++    /* The save-side directories and the disk, as the Win32 backend makes
++     * them. */
+     {
+         static const char *subs[] = { "TitleData", "UserData", "Cache",
+                                       "SystemData" };
+         char path[MAX_PATH];
+         unsigned char sector[512];
+-        int fd;
++        int own = save_dir != NULL;
+ 
+         mkdir_p(s_save_dir);
+         for (int i = 0; i < (int)(sizeof(subs) / sizeof(subs[0])); i++) {
+@@ -790,34 +773,15 @@
+             mkdir_p(path);
+         }
+ 
+-        snprintf(path, sizeof(path), "%s/Partition0.img", s_save_dir);
+-        fd = open(path, O_WRONLY | O_CREAT, 0644);
+-        if (fd >= 0) {
+-            xbox_build_partition_table(sector);
+-            if (pwrite(fd, sector, sizeof(sector), XBOX_PART_TABLE_OFFSET)
+-                    != (ssize_t)sizeof(sector))
+-                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH,
+-                         "%s: partition table write failed: %s",
+-                         path, strerror(errno));
+-            close(fd);
+-        } else {
+-            xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "%s: %s",
+-                     path, strerror(errno));
+-        }
+-
+-        /* The other partition devices, sized to the table. ftruncate leaves
+-         * a hole on the filesystems this runs on, so the 750 MB cache
+-         * partitions cost nothing until something writes to them. An image
+-         * that is already there keeps its contents; only the size is set. */
+-        for (int part = 1; part <= 5; part++) {
++        xbox_build_partition_table(sector);
++        xbox_vdisk_init(s_part_sectors, sector, XBOX_PART_TABLE_OFFSET);
++#if defined(__ANDROID__)
++        own = 1;                /* an app's folders are never shared */
++#endif
++        /* An earlier version's image files; see the Win32 backend. */
++        for (int part = 0; own && part < XBOX_VDISK_PARTS; part++) {
+             snprintf(path, sizeof(path), "%s/Partition%d.img", s_save_dir, part);
+-            fd = open(path, O_WRONLY | O_CREAT, 0644);
+-            if (fd < 0)
+-                continue;
+-            if (ftruncate(fd, (off_t)(s_part_sectors[part] * 512ull)) != 0)
+-                xbox_log(XBOX_LOG_WARN, XBOX_LOG_PATH, "%s: ftruncate: %s",
+-                         path, strerror(errno));
+-            close(fd);
++            unlink(path);
+         }
+     }
+ 
+@@ -877,9 +841,8 @@
+     {
+         int digit = xbox_partition_device_digit(xbox_path);
+         if (digit) {
+-            snprintf(host_path_buf, buf_size, "%s/Partition%c.img",
+-                     s_save_dir, digit);
+-            fprintf(stderr, "  [PATH] %s -> partition image\n", xbox_path);
++            snprintf(host_path_buf, buf_size, XBOX_DEVICE_PREFIX "%c", digit);
++            fprintf(stderr, "  [PATH] %s -> disk device\n", xbox_path);
+             fflush(stderr);
+             return TRUE;
+         }
+--- a/src/kernel/kernel_vdisk.c
++++ b/src/kernel/kernel_vdisk.c
+@@ -0,0 +1,260 @@
++/*
++ * kernel_vdisk.c -- the hard disk's raw devices, emulated in memory.
++ *
++ * \Device\Harddisk0\Partition0 is the whole disk and Partition1-5 are the
++ * partitions behind E:, C:, X:, Y: and Z:. A title opens them as devices: to
++ * read the partition table, and to check and format a cache partition (XAPI's
++ * utility-drive mount). Files on those partitions do not go through here: the
++ * path rules (kernel_path.c) put them in plain host folders.
++ *
++ * These used to be PartitionN.img files in the save folder, 5 GB by their
++ * size and almost nothing on the disk, as long as the disk can hold a sparse
++ * file: on exFAT (most SD cards), or once the folder had been copied, they
++ * took the 5 GB. Now a device is a set of 4 KB pages in memory, which read as
++ * zeroes until written. Nothing of it outlives the run: a cache partition
++ * starts unformatted, as on a first start, and the title formats it.
++ *
++ * A device handle is a host event object (signalled, so that a wait on it
++ * returns at once), registered here; the NtXxxFile calls in kernel_file.c ask
++ * xbox_vdisk_part() first.
++ */
++#include "kernel.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define VD_PAGE        4096u
++#define VD_CHUNK_PAGES 1024u
++#define VD_MAX_HANDLES 64
++
++typedef struct {
++    uint8_t ***chunks;                  /* [chunk][page] -> 4 KB, NULL = zeroes */
++    uint32_t nchunks;
++} vdisk;
++
++typedef struct {
++    HANDLE   h;
++    int      part;
++    uint64_t pos;
++} vd_handle;
++
++static vdisk            s_disk[XBOX_VDISK_PARTS];
++static uint64_t         s_size[XBOX_VDISK_PARTS];   /* the device's own size, in bytes */
++static uint64_t         s_length0;                  /* how far Partition0 reads */
++static vd_handle        s_handles[VD_MAX_HANDLES];
++static CRITICAL_SECTION s_cs;
++static int              s_ready;
++static volatile LONG    s_open;                     /* device handles open now: nearly always none */
++
++/* From xbox_path_init, before the title runs. Sizes in 512-byte sectors. */
++void xbox_vdisk_init(const uint64_t sectors[XBOX_VDISK_PARTS], const unsigned char table[512], uint32_t table_offset)
++{
++    int i;
++    if (s_ready) return;
++    InitializeCriticalSection(&s_cs);
++    for (i = 0; i < XBOX_VDISK_PARTS; i++) s_size[i] = sectors[i] * 512ull;
++    s_ready = 1;
++    xbox_vdisk_poke(0, table_offset, table, 512);
++    s_length0 = table_offset + 512u;
++}
++
++static uint64_t vd_length(int part) { return part == 0 ? s_length0 : s_size[part]; }
++
++uint64_t xbox_vdisk_size(int part)
++{
++    return s_ready && part >= 0 && part < XBOX_VDISK_PARTS ? vd_length(part) : 0;
++}
++
++/* The page that holds byte `off`, made (zeroed) when `make`. */
++static uint8_t *vd_page(int part, uint64_t off, int make)
++{
++    vdisk *d = &s_disk[part];
++    uint64_t page = off / VD_PAGE;
++    uint32_t c = (uint32_t)(page / VD_CHUNK_PAGES), i = (uint32_t)(page % VD_CHUNK_PAGES);
++    if (!d->chunks) {
++        if (!make) return NULL;
++        d->nchunks = (uint32_t)((s_size[part] / VD_PAGE + VD_CHUNK_PAGES) / VD_CHUNK_PAGES);
++        d->chunks = (uint8_t ***)calloc(d->nchunks, sizeof *d->chunks);
++        if (!d->chunks) return NULL;
++    }
++    if (c >= d->nchunks) return NULL;
++    if (!d->chunks[c]) {
++        if (!make) return NULL;
++        d->chunks[c] = (uint8_t **)calloc(VD_CHUNK_PAGES, sizeof **d->chunks);
++        if (!d->chunks[c]) return NULL;
++    }
++    if (!d->chunks[c][i] && make)
++        d->chunks[c][i] = (uint8_t *)calloc(1, VD_PAGE);
++    return d->chunks[c][i];
++}
++
++static int all_zero(const uint8_t *p, uint32_t n)
++{
++    while (n && !*p) { p++; n--; }
++    return n == 0;
++}
++
++/* 0 when there is no memory for it. */
++int xbox_vdisk_poke(int part, uint64_t off, const void *from, uint32_t n)
++{
++    const uint8_t *src = (const uint8_t *)from;
++    while (n) {
++        uint32_t in = (uint32_t)(off % VD_PAGE), k = VD_PAGE - in;
++        uint8_t *p = vd_page(part, off, 0);
++        if (k > n) k = n;
++        if (!p && !all_zero(src, k) && (p = vd_page(part, off, 1)) == NULL) return 0;
++        if (p) memcpy(p + in, src, k);
++        off += k; src += k; n -= k;
++    }
++    return 1;
++}
++
++static void vd_copy_out(int part, uint64_t off, uint8_t *dst, uint32_t n)
++{
++    while (n) {
++        uint32_t in = (uint32_t)(off % VD_PAGE), k = VD_PAGE - in;
++        const uint8_t *p = vd_page(part, off, 0);
++        if (k > n) k = n;
++        if (p) memcpy(dst, p + in, k); else memset(dst, 0, k);
++        off += k; dst += k; n -= k;
++    }
++}
++
++HANDLE xbox_vdisk_open(int part)
++{
++    HANDLE h;
++    int i;
++    if (!s_ready || part < 0 || part >= XBOX_VDISK_PARTS) return NULL;
++    h = CreateEventW(NULL, TRUE, TRUE, NULL);
++    if (!h) return NULL;
++    EnterCriticalSection(&s_cs);
++    for (i = 0; i < VD_MAX_HANDLES && s_handles[i].h; i++) { }
++    if (i < VD_MAX_HANDLES) {
++        s_handles[i].h = h; s_handles[i].part = part; s_handles[i].pos = 0;
++        InterlockedIncrement(&s_open);
++    }
++    LeaveCriticalSection(&s_cs);
++    if (i < VD_MAX_HANDLES) return h;
++    CloseHandle(h);
++    return NULL;
++}
++
++static vd_handle *vd_find(HANDLE h)
++{
++    int i;
++    for (i = 0; i < VD_MAX_HANDLES; i++)
++        if (s_handles[i].h == h) return &s_handles[i];
++    return NULL;
++}
++
++int xbox_vdisk_part(HANDLE h)
++{
++    vd_handle *v;
++    int part;
++    if (!s_open || !h || h == INVALID_HANDLE_VALUE) return -1;      /* every file read asks */
++    EnterCriticalSection(&s_cs);
++    v = vd_find(h);
++    part = v ? v->part : -1;
++    LeaveCriticalSection(&s_cs);
++    return part;
++}
++
++int xbox_vdisk_close(HANDLE h)
++{
++    vd_handle *v;
++    if (!s_open || !h || h == INVALID_HANDLE_VALUE) return 0;
++    EnterCriticalSection(&s_cs);
++    v = vd_find(h);
++    if (v) { memset(v, 0, sizeof *v); InterlockedDecrement(&s_open); }
++    LeaveCriticalSection(&s_cs);
++    if (!v) return 0;
++    CloseHandle(h);
++    return 1;
++}
++
++/* A read or a write at `off`, or at the handle's place when off is NULL or negative. Nothing is read past the end, and
++ * a write is cut at the end of the device. */
++NTSTATUS xbox_vdisk_io(HANDLE h, int write, void *buf, uint32_t len, const LARGE_INTEGER *off, PXBOX_IO_STATUS_BLOCK ios)
++{
++    NTSTATUS st = STATUS_SUCCESS;
++    uint64_t at, end;
++    uint32_t n = 0;
++    vd_handle *v;
++    EnterCriticalSection(&s_cs);
++    v = vd_find(h);
++    if (!v) st = STATUS_INVALID_HANDLE;
++    else {
++        at = off && off->QuadPart >= 0 ? (uint64_t)off->QuadPart : v->pos;
++        end = write ? s_size[v->part] : vd_length(v->part);
++        if (at < end) n = len > end - at ? (uint32_t)(end - at) : len;
++        if (len && !n) st = write ? STATUS_UNSUCCESSFUL : STATUS_END_OF_FILE;
++        else if (!write) vd_copy_out(v->part, at, (uint8_t *)buf, n);
++        else if (!xbox_vdisk_poke(v->part, at, buf, n)) { st = STATUS_UNSUCCESSFUL; n = 0; }
++        else if (v->part == 0 && at + n > s_length0) s_length0 = at + n;
++        v->pos = at + n;
++    }
++    LeaveCriticalSection(&s_cs);
++    ios->Status = st;
++    ios->Information = n;
++    return st;
++}
++
++/* NtQueryInformationFile on a device: a fixed size, no times. */
++NTSTATUS xbox_vdisk_query(HANDLE h, PXBOX_IO_STATUS_BLOCK ios, void *out, XBOX_FILE_INFORMATION_CLASS what)
++{
++    uint64_t size = 0, pos = 0;
++    vd_handle *v;
++    EnterCriticalSection(&s_cs);
++    v = vd_find(h);
++    if (v) { size = vd_length(v->part); pos = v->pos; }
++    LeaveCriticalSection(&s_cs);
++    if (!v) return STATUS_INVALID_HANDLE;
++    switch (what) {
++    case XboxFileBasicInformation: {
++        PXBOX_FILE_BASIC_INFORMATION i = (PXBOX_FILE_BASIC_INFORMATION)out;
++        memset(i, 0, sizeof *i);
++        i->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++        ios->Information = sizeof *i;
++        break;
++    }
++    case XboxFileStandardInformation: {
++        PXBOX_FILE_STANDARD_INFORMATION i = (PXBOX_FILE_STANDARD_INFORMATION)out;
++        memset(i, 0, sizeof *i);
++        i->AllocationSize.QuadPart = i->EndOfFile.QuadPart = (LONGLONG)size;
++        i->NumberOfLinks = 1;
++        ios->Information = sizeof *i;
++        break;
++    }
++    case XboxFilePositionInformation: {
++        PXBOX_FILE_POSITION_INFORMATION i = (PXBOX_FILE_POSITION_INFORMATION)out;
++        i->CurrentByteOffset.QuadPart = (LONGLONG)pos;
++        ios->Information = sizeof *i;
++        break;
++    }
++    case XboxFileNetworkOpenInformation: {
++        PXBOX_FILE_NETWORK_OPEN_INFORMATION i = (PXBOX_FILE_NETWORK_OPEN_INFORMATION)out;
++        memset(i, 0, sizeof *i);
++        i->AllocationSize.QuadPart = i->EndOfFile.QuadPart = (LONGLONG)size;
++        i->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++        ios->Information = sizeof *i;
++        break;
++    }
++    default:
++        return STATUS_NOT_IMPLEMENTED;
++    }
++    ios->Status = STATUS_SUCCESS;
++    return STATUS_SUCCESS;
++}
++
++/* NtSetInformationFile: only the place changes; the rest is accepted, as a device of fixed size would. */
++NTSTATUS xbox_vdisk_set(HANDLE h, PXBOX_IO_STATUS_BLOCK ios, const void *in, XBOX_FILE_INFORMATION_CLASS what)
++{
++    vd_handle *v;
++    EnterCriticalSection(&s_cs);
++    v = vd_find(h);
++    if (v && what == XboxFilePositionInformation)
++        v->pos = (uint64_t)((const XBOX_FILE_POSITION_INFORMATION *)in)->CurrentByteOffset.QuadPart;
++    LeaveCriticalSection(&s_cs);
++    ios->Status = STATUS_SUCCESS;
++    return STATUS_SUCCESS;
++}

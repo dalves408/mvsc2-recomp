@@ -82,6 +82,9 @@ extern void mvc2_unlocks_set(int on);
 extern int mvc2_rules_setting(void), mvc2_fight_rules(void);
 extern void mvc2_rules_set(int v);
 extern const char *mvc2_rules_name(int v);
+extern int mvc2_mods_count(void), mvc2_mods_setting(void), mvc2_mods_active(void);   /* mvc2_mods.c: 0 none, else a mod */
+extern void mvc2_mods_set(int i);
+extern const char *mvc2_mods_name(int i);
 extern int mvc2_rumble_strong_setting(void);
 extern void mvc2_rumble_strong_set(int on);
 #ifdef __ANDROID__
@@ -316,6 +319,7 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
        IT_REPORT,                                                 /* GAME, Android: the logs in one file, to send */
        IT_STORAGE,                                                /* GAME, Android: the big files to the SD card, or back */
        IT_MUSICDIR, IT_BORDERDIR,                                 /* GAME and VIDEO, Android: those folders in the Files app */
+       IT_MOD, IT_MODDIR,                                         /* GAME: the mod used (mvc2_mods.c); Android: its folder */
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
@@ -337,6 +341,7 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "Report a problem",
     "Move to SD card",
     "Open music folder", "Open border folder",
+    "Mod", "Open mods folder",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
@@ -406,9 +411,9 @@ static int tab_rows(int *out)
 #ifdef __ANDROID__
                                  IT_TOUCH, IT_TURN,
 #endif
-                                 IT_RUMBLE, IT_UNLOCK, IT_RULES,
+                                 IT_RUMBLE, IT_UNLOCK, IT_RULES, IT_MOD,
 #ifdef __ANDROID__
-                                 IT_LAYOUT, IT_REPORT, IT_MUSICDIR,
+                                 IT_LAYOUT, IT_REPORT, IT_MUSICDIR, IT_MODDIR,
 #endif
                                };
         for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
@@ -463,7 +468,7 @@ extern int  mvc2_fw_state(void);
 extern int  mvc2_fw_busy(void);
 extern void mvc2_fw_check(void);
 extern void mvc2_fw_open(void);
-static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF || i == IT_REPORT || i == IT_LAYOUT || i == IT_STORAGE || i == IT_MUSICDIR || i == IT_BORDERDIR; }
+static int is_button_row(int i) { return i == IT_FW || i == IT_FIND || i == IT_NSTART || i == IT_JOIN || i == IT_LEAVE || i == IT_BDEF || i == IT_REPORT || i == IT_LAYOUT || i == IT_STORAGE || i == IT_MUSICDIR || i == IT_BORDERDIR || i == IT_MODDIR; }
 
 /* A text line's text and its size. */
 static char *text_of(int i, size_t *cap)
@@ -508,6 +513,7 @@ static int set_count(int i)
     case IT_RES: return RES_N;
     case IT_SPRITE: return 4;
     case IT_RULES: return 3;
+    case IT_MOD: return mvc2_mods_count() ? mvc2_mods_count() + 1 : 0;   /* Off, then each */
     case IT_SMOOTH: case IT_SHARPEN: return s_sprite ? 3 : 0;
     case IT_UP: case IT_FS: case IT_STRETCH: case IT_VSYNC: case IT_AUTO: case IT_RUMBLE: case IT_UNLOCK: case IT_TOUCH: case IT_TURN: return 2;
     case IT_HIRES: return pack_ok() ? 2 : 0;
@@ -542,6 +548,7 @@ static int set_get(int i)
 #endif
     case IT_UNLOCK: return mvc2_unlocks_setting();
     case IT_RULES: return mvc2_rules_setting();
+    case IT_MOD: return mvc2_mods_setting();
     case IT_BORDER: return mvc2_border_current() + 1;
     case IT_MUSIC: return (mvc2_music_volume() + 2) / 5;
     case IT_SFX: return (mvc2_sfx_volume() + 2) / 5;
@@ -602,6 +609,12 @@ static const char *set_text(int i)
     case IT_RULES: {
         static char t[48];
         snprintf(t, sizeof t, "%s%s", mvc2_rules_name(v), v == mvc2_fight_rules() ? "" : ": restart the game");
+        return t;
+    }
+    case IT_MOD: {
+        static char t[100];
+        if (!mvc2_mods_count()) return "None found";
+        snprintf(t, sizeof t, "%s%s", mvc2_mods_name(v), v == mvc2_mods_active() ? "" : ": restart the game");
         return t;
     }
     case IT_DELAY: {
@@ -711,6 +724,7 @@ static void set_put(int i, int v)
 #endif
     case IT_UNLOCK: mvc2_unlocks_set(v); break;
     case IT_RULES: mvc2_rules_set(v); break;
+    case IT_MOD: mvc2_mods_set(v); break;
     case IT_BORDER: mvc2_border_select(v - 1); break;
     case IT_MUSIC: mvc2_music_volume_set(v * 5); break;
     case IT_SFX: mvc2_sfx_volume_set(v * 5); break;
@@ -1032,6 +1046,23 @@ static void settings_hint(char *msg, size_t n)
         snprintf(msg, n, "%s%s to open the music folder in Android's Files app: put your own songs there (ogg, mp3, wav), named as its "
                  "README says. They play from the game's next start.", who, ok);
         return;
+    case IT_MOD:
+        if (mvc2_mods_count())
+            snprintf(msg, n, "Other voices, pictures or menu words, from the mods folder. It changes at the game's next start. Your game files "
+                     "stay as they are, and you can play online with anyone, with or without the mod (menu words: offline only).");
+        else
+#ifdef __ANDROID__
+            snprintf(msg, n, "Other voices, pictures or menu words. None yet: unpack a mod made for this game, then put its folder in the mods "
+                     "folder (Open mods folder below).");
+#else
+            snprintf(msg, n, "Other voices, pictures or menu words. None yet: unpack a mod made for this game into the mods folder beside the "
+                     "game, a folder for each mod.");
+#endif
+        return;
+    case IT_MODDIR:
+        snprintf(msg, n, "%s%s to open the mods folder in Android's Files app: put an unpacked mod's folder there. The game uses it from "
+                 "its next start.", who, ok);
+        return;
     case IT_BORDERDIR:
         snprintf(msg, n, "%s%s to open the borders folder in Android's Files app: put your own pictures there (png, jpg), then pick one "
                  "at Border.", who, ok);
@@ -1187,7 +1218,7 @@ static void draw_settings(void)
                 if (bi % 2 == 1) SetRect(&row, x1 - half, top, x1, bot);             /* the second of a pair */
                 else if (bi + 1 < nbtn) SetRect(&row, x0, top, x0 + half, bot);       /* the first of a pair */
                 else SetRect(&row, x0 + (x1 - x0 - half) / 2, top, x0 + (x1 - x0 - half) / 2 + half, bot);   /* alone */
-                snprintf(lab, sizeof lab, "%s", it == IT_BDEF || it == IT_REPORT || it == IT_LAYOUT || it == IT_MUSICDIR || it == IT_BORDERDIR ? SET_LABEL[it] : set_text(it));
+                snprintf(lab, sizeof lab, "%s", it == IT_BDEF || it == IT_REPORT || it == IT_LAYOUT || it == IT_MUSICDIR || it == IT_BORDERDIR || it == IT_MODDIR ? SET_LABEL[it] : set_text(it));
                 CharUpperA(lab);
                 ui_button(c.mdc, &f, &row, lab, 0, it == s_sel, it == s_hover && it != s_sel && !row_disabled(it));
                 if (row_disabled(it)) {             /* nothing to do yet: dimmed */
@@ -1692,8 +1723,8 @@ static void settings_change(int i, int dir)
         return;
     }
 #ifdef __ANDROID__
-    if (i == IT_MUSICDIR || i == IT_BORDERDIR) {
-        if (dir == 0) { port_android_folder(i == IT_MUSICDIR ? "music" : "borders"); s_folder = 1; }
+    if (i == IT_MUSICDIR || i == IT_BORDERDIR || i == IT_MODDIR) {
+        if (dir == 0) { port_android_folder(i == IT_MUSICDIR ? "music" : i == IT_MODDIR ? "mods" : "borders"); s_folder = 1; }
         return;
     }
     if (i == IT_LAYOUT) {

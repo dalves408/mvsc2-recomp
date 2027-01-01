@@ -23,7 +23,7 @@ for l in "$BUILD/libmain.so" "$SDL_LIB"; do $STRIP --strip-debug -o "$OUT/stage/
 if [ -f "$APP/../../private/public_server.txt" ] && grep -a -q -F "$(tr -d '\r\n ' < "$APP/../../private/public_server.txt")" "$OUT/stage/lib/arm64-v8a/libmain.so"; then echo "the public server's address is readable in the program"; exit 1; fi
 SYNC=$(python3 "$APP/../../scripts/build_id.py" --shared "$OUT/stage/lib/arm64-v8a/libmain.so")
 [ "${SYNC_ID:-$SYNC}" = "$SYNC" ] || { echo "this game's sync ID is $SYNC, not $SYNC_ID: it could not play the other systems' games"; exit 1; }
-mkdir -p "$OUT/stage/assets"; cp -r "$APP/../../installer/borders" "$APP/../../installer/music" "$OUT/stage/assets/"
+mkdir -p "$OUT/stage/assets"; cp -r "$APP/../../installer/borders" "$APP/../../installer/music" "$APP/../../installer/mods" "$OUT/stage/assets/"
 (cd "$OUT" && python3 - <<'PY'
 import os, zipfile
 with zipfile.ZipFile('unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:

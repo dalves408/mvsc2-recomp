@@ -392,7 +392,7 @@ static DWORD WINAPI mvc2_scan_thread(LPVOID u)
 /* The player build (cmake -DMVC2_RELEASE=ON). The game files sit next to the exe, whatever folder it was started from;
  * saves, settings and logs go to the data folder beside it (mvc2_paths.c: the install is portable); the developer switches (RECOMP_*) from outside are ignored. */
 static char s_player_ini[MAX_PATH];     /* settings.ini: [display] fullscreen, window_scale (config.exe writes it too) */
-static char s_partition_dir[MAX_PATH];  /* the emulated disk's sparse images, kept out of SaveData */
+static char s_partition_dir[MAX_PATH];  /* the emulated disk's folders, kept out of SaveData */
 
 static void player_save_fullscreen(int fullscreen)
 {
@@ -614,12 +614,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         extern void xbox_path_init(const char *game_dir, const char *save_dir);
 #ifdef MVC2_RELEASE
         xbox_path_init(YOUR_GAME_DIR, s_partition_dir);
+        { extern void mvc2_old_disk_images(void); mvc2_old_disk_images(); }
 #else
         xbox_path_init(YOUR_GAME_DIR, NULL);
 #endif
         /* The game files in memory: on a slow or network drive one read stalled the game for 10 s and more (issue #12). */
         /* Custom music (issue #14): the music archive rebuilt with the player's songs, before the preload reads the game folder. */
         { extern void mvc2_music_init(const char *game_dir); mvc2_music_init(YOUR_GAME_DIR); }
+        { extern void mvc2_mods_init(const char *game_dir); mvc2_mods_init(YOUR_GAME_DIR); }     /* other voices, pictures and menu words (mvc2_mods.c) */
         { extern void xbox_FilePreload(const char *dir); xbox_FilePreload(YOUR_GAME_DIR); }
     }
 

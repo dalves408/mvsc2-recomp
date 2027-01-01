@@ -27,7 +27,7 @@ cp "$W/b/mvc2_recomp" "$A/usr/bin/"; cp -L "$J$SB/libSDL3.so.0" "$A/usr/lib/"
 strip --strip-debug "$A/usr/bin/mvc2_recomp"; strip --strip-unneeded "$A/usr/lib/libSDL3.so.0"
 chroot "$J" patchelf --version > /dev/null
 P=${PATCHELF:-$(command -v patchelf || echo "$J/usr/bin/patchelf")}; "$P" --set-rpath '$ORIGIN/../lib' "$A/usr/bin/mvc2_recomp"
-cp -r "$SRC/installer/borders" "$SRC/installer/music" "$S/"
+cp -r "$SRC/installer/borders" "$SRC/installer/music" "$SRC/installer/mods" "$S/"
 cp /usr/share/fonts/truetype/dejavu/DejaVuSans{,-Bold}.ttf "$A/usr/share/fonts/"      # for a system without fonts
 cp "$SRC/LICENSE" "$D/"; cp "$J${SB%/build}/LICENSE.txt" "$D/SDL3-LICENSE.txt"
 [ -f /usr/share/doc/fonts-dejavu-core/copyright ] && cp -L /usr/share/doc/fonts-dejavu-core/copyright "$D/DejaVu-LICENSE.txt"

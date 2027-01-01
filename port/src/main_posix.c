@@ -392,12 +392,14 @@ static int guest_main(void)
         port_path(mvc2_data_dir(), d, sizeof d);
         snprintf(p, sizeof p, "%s/Partitions", d);
         xbox_path_init(game, p);
+        { extern void mvc2_old_disk_images(void); mvc2_old_disk_images(); }
 #else
         xbox_path_init(game, NULL);
 #endif
     }
     mvc2_diag_start(10, 0);
     { extern void mvc2_music_init(const char *); mvc2_music_init(game); }
+    { extern void mvc2_mods_init(const char *); mvc2_mods_init(game); }
     { extern void xbox_FilePreload(const char *); xbox_FilePreload(game); }
     xbox_kernel_bridge_init();
     g_esp = XBOX_STACK_TOP;

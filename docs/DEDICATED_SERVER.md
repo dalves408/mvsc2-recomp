@@ -206,7 +206,7 @@ A bot is a copy of the game, so unlike the server it needs the game files from y
 3. Stop the server and set the game's full path in `lobby.ini`, in the server's data folder:
 
    ```
-   bot_program=/home/me/mvc2/MvC2-Recomp-1.1.5-x86_64.AppImage
+   bot_program=/home/me/mvc2/MvC2-Recomp-1.1.6-x86_64.AppImage
    ```
 
 4. Start the server, and choose how many bots you want on the **Bots** page.
@@ -222,7 +222,7 @@ This works with any server, Windows and Docker included. The other PC runs Linux
 
    ```sh
    MVC2_LOBBY_ID=<id> MVC2_BOT_KEY=<key> RECOMP_HEADLESS=1 \
-     ./MvC2-Recomp-1.1.5-x86_64.AppImage --lobby <the server's address>:7400
+     ./MvC2-Recomp-1.1.6-x86_64.AppImage --lobby <the server's address>:7400
    ```
 
 Keep the key to yourself: whoever has it can play as that bot.

@@ -89,6 +89,7 @@ set(GAME_SOURCES
     src/mvc2_firewall.c
     src/mvc2_borders.c
     src/mvc2_music.c
+    src/mvc2_mods.c
     src/mvc2_music_dec.c
     src/mvc2_firstrun.c
     src/mvc2_paths.c

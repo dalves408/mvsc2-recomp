@@ -11,7 +11,7 @@
 </div>
 
 > [!TIP]
-> **The public server is live.** Update to 1.1.5, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+> **The public server is live.** Update to 1.1.6, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
 
 <table>
 <tr>
@@ -163,6 +163,7 @@ The on-screen controls can be turned off in the GAME tab. **Open border folder**
 - Sprite filters for the characters: xBR, OmniScale or ScaleFX, with optional smoothing and sharpening. Stages are left alone.
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
 - Custom music: your own `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks (see Custom music).
+- Mods made for the Xbox version: other voices, pictures and menu words, switched on and off in the menu (see Mods).
 - Borderless fullscreen or windowed, and a 4:3 picture, with borders beside it if you like, or a stretched one.
 - Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
 - Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers. The menus show the buttons of the device you are using.
@@ -326,6 +327,12 @@ Put songs in the `music` folder beside the game (on Android, choose **Open music
 
 Songs can be any sample rate, mono or stereo. At start the game converts them to ADX, the format of its own tracks, and plays them in place of the originals; your game files are not changed. A song loops when the track it replaces loops, from its start or from `loop_start` in `music\music.ini` (or an `.ogg` file's `LOOPSTART` tag). The converted songs are kept in `data\music_cache`, so only the first start after you add or change a song takes longer.
 
+## Mods
+
+The game can use mods made for the Xbox version (NTSC) that replace voices, pictures or menu words. Unpack a mod into the `mods` folder beside the game, so that it has a folder of its own there (on Android, unpack it in the Files app, then choose **Open mods folder** in the menu's GAME tab and copy its folder there). Start the game: it uses the first mod it finds. To choose another or none, set **Mod** in the F1 menu's GAME tab and start the game again.
+
+Your game files are not changed. You can play online with anyone, whether they use the mod or not; online, the menus keep the game's own words. Mods are not part of this project: get them from the people who made them. `mods\README.txt` lists what a mod can contain.
+
 ## Reporting a problem
 
 Each run writes a log to `data\logs` in the game's folder (the last 20 runs are kept, 60 MB at most; online, every match is a run of its own). If the game freezes for 10 seconds or crashes, the log also records where each part of the game was at that moment, which is usually enough to find the cause. Logging runs in the background and doesn't affect the game's speed. Your Windows user name is blanked out in the log.
@@ -389,7 +396,7 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
 python scripts\build_texture_pack.py --pc <folder of BC7 files> --android <folder of ASTC files> --revision 2
-python scripts\build_installer.py --version 1.1.5
+python scripts\build_installer.py --version 1.1.6
 ```
 
 This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into two 7z `.bin` files, BC7 for PCs and ASTC for Android, and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
