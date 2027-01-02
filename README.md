@@ -83,7 +83,7 @@ Rooms with a line, spectators and chat, a public server, or a direct match with 
 <td width="50%" valign="top">
 
 ### 🎮 Your controller, as it is
-Xbox, PlayStation, Switch Pro and most other pads, with rumble and analog triggers. The menus show the buttons of the device in your hands. Up to 4 players.
+Xbox, PlayStation, Switch Pro and most other pads, with rumble and analog triggers. The menus show the buttons of the device in your hands. Up to 4 controllers.
 
 </td>
 </tr>
@@ -168,7 +168,7 @@ The on-screen controls can be turned off in the GAME tab. **Open border folder**
 - Mods made for the Xbox version: other voices, pictures and menu words, switched on and off in the menu (see Mods).
 - Borderless fullscreen or windowed, and a 4:3 picture, with borders beside it if you like, or a stretched one.
 - Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
-- Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers. The menus show the buttons of the device you are using.
+- Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 controllers, hot-plug, rumble and analog triggers. The menus show the buttons of the device you are using.
 - A settings menu in the game (F1) for the picture, the sound, the controls and online play.
 - A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Add-ons and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
 
