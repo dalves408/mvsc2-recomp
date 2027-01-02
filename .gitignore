@@ -91,6 +91,7 @@ build_release.log
 !/scripts/build_id.py
 !/scripts/recomplauncher_manifest.py
 !/scripts/build_texture_pack.py
+!/scripts/build_mod_pack.py
 !/scripts/symbolize_log.py
 !/scripts/borders_art.py
 /src/mvc2_debug.c
