@@ -1,6 +1,7 @@
 /* pack.c - the hi-res texture pack on Linux and Android: src/gpu_backend.c's rules, for SDL3's GPU API.
  * <16 hex digits of pixel_hash>_<16 hex digits of alpha_hash>*.dds or .png in data/texture_pack or a texture_pack folder
- * next to the game (subfolders allowed) replace the decoded texture of that hash, any size. A replacement whose alpha_hash
+ * next to the game (subfolders allowed) replace the decoded texture of that hash, any size; those in the mod that is
+ * switched on (src/mvc2_mods.c) go before them. A replacement whose alpha_hash
  * differs is not used: the original is drawn instead. */
 #include <windows.h>
 #include <SDL3/SDL.h>
@@ -8,9 +9,9 @@
 #include <string.h>
 #include "render_gpu.h"
 
-typedef struct { uint64_t hash, alpha; char path[MAX_PATH]; } PackEnt;
+typedef struct { uint64_t hash, alpha; char path[MAX_PATH]; int mod; } PackEnt;
 static PackEnt *s_pack;
-static int s_npack, s_pack_cap, s_pack_scanned, s_bc7 = -1, s_astc;
+static int s_npack, s_pack_cap, s_pack_scanned, s_pack_mod, s_bc7 = -1, s_astc;
 
 static int is_ext(const char *n, const char *e) { size_t l = strlen(n); return l > 4 && !_stricmp(n + l - 4, e); }
 
@@ -37,6 +38,7 @@ static void pack_scan(const char *dir, int depth)
         }
         memcpy(hex, n, 16); hex[16] = 0; s_pack[s_npack].hash = strtoull(hex, NULL, 16);
         memcpy(hex, n + 17, 16); s_pack[s_npack].alpha = strtoull(hex, NULL, 16);
+        s_pack[s_npack].mod = s_pack_mod;
         strcpy(s_pack[s_npack++].path, sub);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
@@ -46,15 +48,18 @@ static int pack_cmp(const void *a, const void *b)
 {
     const PackEnt *x = a, *y = b;
     if (x->hash != y->hash) return x->hash < y->hash ? -1 : 1;
+    if (x->mod != y->mod) return y->mod - x->mod;
     return is_ext(y->path, ".dds") - is_ext(x->path, ".dds");       /* one hash in two forms: the .dds first, as it needs no decoding */
 }
 
 static void pack_scan_all(void)
 {
-    extern const char *mvc2_data_dir(void);
+    extern const char *mvc2_data_dir(void), *mvc2_mods_folder(void);
     char dir[MAX_PATH], *sl;
-    int r, w = 1;
+    int r, w = 1, n = 0;
     s_npack = 0;
+    s_pack_mod = 1; if (mvc2_mods_folder()[0]) pack_scan(mvc2_mods_folder(), 0);
+    s_pack_mod = 0;
     snprintf(dir, sizeof dir, "%s\\texture_pack", mvc2_data_dir());
     pack_scan(dir, 0);
     { extern const char *port_storage_big(void); if (port_storage_big()[0]) { snprintf(dir, sizeof dir, "%s\\texture_pack", port_storage_big()); pack_scan(dir, 0); } }
@@ -64,13 +69,23 @@ static void pack_scan_all(void)
         for (r = 1; r < s_npack; r++) if (s_pack[r].hash != s_pack[w - 1].hash) s_pack[w++] = s_pack[r];
         s_npack = w;
     }
-    fprintf(stderr, "[GPU] hi-res texture pack: %d files\n", s_npack);
+    for (r = 0; r < s_npack; r++) n += s_pack[r].mod;
+    fprintf(stderr, "[GPU] hi-res texture pack: %d files, %d of them the mod's\n", s_npack, n);
 }
 
 int mvc2_pack_count(void)
 {
     if (!s_pack_scanned) { s_pack_scanned = 1; pack_scan_all(); }
     return s_npack;
+}
+
+/* How many of them are the main pack's, not the mod's: the F1 menu offers the download while there are none. */
+int mvc2_pack_main(void)
+{
+    int i, n = 0;
+    mvc2_pack_count();
+    for (i = 0; i < s_npack; i++) n += !s_pack[i].mod;
+    return n;
 }
 
 /* Just installed (the F1 menu): asked for from any thread, done on the renderer's before its next texture. */

@@ -201,13 +201,13 @@ static int transfer(void)
         if (SetFilePointerEx(file, zero, NULL, FILE_BEGIN) && SetEndOfFile(file)) DeleteFileW(validator);
         goto done;
     } else {
-        error_text = "The server did not provide the texture pack. Retry to resume the saved download.";
+        error_text = "The server did not provide the download. Retry to resume the saved download.";
         goto done;
     }
     count = sizeof range;
     if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH, NULL, range, &count, NULL) &&
         _wcstoui64(range, NULL, 10) != expected_size - offset) {
-        error_text = "The server returned an unexpected texture pack size.";
+        error_text = "The server returned a download of an unexpected size.";
         result = 3; goto done;
     }
     save_validator(request);
@@ -272,7 +272,7 @@ static DWORD WINAPI run_download(void *unused)
     if (!valid_file(partial)) {
         if (stopped()) { result = 2; goto done; }
         DeleteFileW(partial); DeleteFileW(validator);
-        error_text = "The downloaded texture pack failed checksum verification. Retry will start a fresh download.";
+        error_text = "The download failed checksum verification. Retry will start a fresh download.";
         result = 4; goto done;
     }
 promote:
@@ -284,14 +284,23 @@ done:
 }
 
 /* ---- --install <game folder>: the whole job, for config.exe and the game's F1 menu --------------------------------
- * The pack pinned at build time (texture_payload.h, from installer/texture_payload.iss) is downloaded into the game's
+ * The hi-res texture pack or, with --pack mod, the Spanish mod (mods\Latino), as pinned at build time (texture_payload.h and
+ * mod_payload.h, from the .iss files of the same names) is downloaded into the game's
  * data\Downloads\<SHA-256> (resumable), checked, unpacked into a staging folder beside texture_pack
  * (texture_unpack.c), checked against its pinned manifest, and swapped in; then the download is deleted. The same
  * steps and checks as Setup's (texture_download_code.iss). A texture_pack that is not a known copy of this pack is kept
  * as texture_pack.previous-<n>. */
 #include "texture_payload.h"
+#include "mod_payload.h"
 #include "texture_unpack.h"
 
+#define WIDE_(s) L##s
+#define WIDE(s) WIDE_(s)
+/* The add-ons: where each goes (parent, in the game's folder, and its own folder, which the archive holds) and its pins. */
+static const struct { const wchar_t *arg, *parent, *folder, *url, *sha; uint64_t bytes, extracted; const wchar_t *manifest, *old; } PACKS[] = {
+    { L"textures", L"", L"texture_pack", TP_URL, TP_SHA256, TP_DOWNLOAD_BYTES, TP_EXTRACTED_BYTES, TP_MANIFEST_SHA256, TP_OLD_MANIFEST_SHA256 },
+    { L"mod", L"\\mods", WIDE(MP_FOLDER), WIDE(MP_URL), WIDE(MP_SHA256), MP_DOWNLOAD_BYTES, MP_EXTRACTED_BYTES, WIDE(MP_MANIFEST_SHA256), WIDE(MP_OLD_MANIFEST_SHA256) } };
+static int which;             /* --pack: one of them */
 static wchar_t game[CAP];
 static int install_current;   /* the pack was already there */
 
@@ -325,7 +334,7 @@ static int pack_is(const wchar_t *dir, const wchar_t *sha)
     if (swprintf_s(path, CAP, L"%s\\manifest.txt", dir) < 0 || !file_sha256(path, hex)) return 0;
     return !_wcsicmp(hex, sha);
 }
-static int pack_is_current(const wchar_t *dir) { return pack_is(dir, TP_MANIFEST_SHA256); }
+static int pack_is_current(const wchar_t *dir) { return pack_is(dir, PACKS[which].manifest); }
 
 static void del_tree(const wchar_t *dir)
 {
@@ -354,52 +363,55 @@ static int stopped_cb(void) { return stopped(); }
 
 static DWORD WINAPI run_install(void *unused)
 {
-    wchar_t pack[CAP], stage[CAP], staged[CAP], backup[CAP];
+    wchar_t home[CAP], pack[CAP], stage[CAP], staged[CAP], backup[CAP];
     const char *err = NULL;
     HANDLE lock;
     DWORD code;
     int old_moved = 0, known = 0;
     (void)unused;
 
-    lock = CreateMutexW(NULL, TRUE, L"Local\\MvC2RecompTextureInstall");
+    lock = CreateMutexW(NULL, TRUE, which ? L"Local\\MvC2RecompModInstall" : L"Local\\MvC2RecompTextureInstall");
     if (!lock) return 3;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(lock);
-        error_text = "The texture pack is already being installed.";
+        error_text = "It is already being installed.";
         return 3;
     }
-    swprintf_s(pack, CAP, L"%s\\texture_pack", game);
+    swprintf_s(home, CAP, L"%s%s", game, PACKS[which].parent);
+    CreateDirectoryW(home, NULL);                       /* the mods folder, should it be gone */
+    swprintf_s(pack, CAP, L"%s\\%s", home, PACKS[which].folder);
     if (pack_is_current(pack)) { install_current = 1; code = 0; goto out; }
 
     code = run_download(NULL);
     if (code) goto out;
 
-    swprintf_s(stage, CAP, L"%s\\.texture-stage-%lu", game, GetCurrentProcessId());
-    swprintf_s(staged, CAP, L"%s\\texture_pack", stage);
-    swprintf_s(backup, CAP, L"%s.previous-%lu", pack, GetCurrentProcessId());
+    swprintf_s(stage, CAP, L"%s\\.%s-stage-%lu", home, which ? L"mod" : L"texture", GetCurrentProcessId());
+    swprintf_s(staged, CAP, L"%s\\%s", stage, PACKS[which].folder);
+    /* The dot keeps an old mod's folder out of the game's list of mods. */
+    swprintf_s(backup, CAP, L"%s\\%s%s.previous-%lu", home, which ? L"." : L"", PACKS[which].folder, GetCurrentProcessId());
     del_tree(stage);
     if (!CreateDirectoryW(stage, NULL)) { error_text = "The game folder could not be written to."; code = 3; goto out; }
-    InterlockedExchange64(&progress_total, (LONG64)TP_EXTRACTED_BYTES);
+    InterlockedExchange64(&progress_total, (LONG64)PACKS[which].extracted);
     status(EXTRACTING, 0);
     if (!tex_unpack(complete, stage, &progress, NULL, stopped_cb, &err)) {
         del_tree(stage);
         if (stopped()) { code = 2; goto out; }
-        error_text = err ? err : "The texture pack could not be unpacked.";
+        error_text = err ? err : "The download could not be unpacked.";
         code = 4;
         goto out;
     }
     status(INSTALLING, 0);
     if (!pack_is_current(staged)) {
         del_tree(stage);
-        error_text = "The unpacked texture pack failed its check.";
+        error_text = "The unpacked files failed their check.";
         code = 4;
         goto out;
     }
     if (GetFileAttributesW(pack) != INVALID_FILE_ATTRIBUTES) {
-        known = pack_is(pack, TP_OLD_MANIFEST_SHA256);      /* revision 1, as it was installed; anything else is kept */
+        known = pack_is(pack, PACKS[which].old);      /* revision 1, as it was installed; anything else is kept */
         if (!MoveFileW(pack, backup)) {
             del_tree(stage);
-            error_text = "The old texture_pack folder could not be moved (is a file in it open?).";
+            error_text = "The old folder could not be moved (close the game and try again from Config).";
             code = 3;
             goto out;
         }
@@ -408,7 +420,7 @@ static DWORD WINAPI run_install(void *unused)
     if (!MoveFileW(staged, pack)) {
         if (old_moved) MoveFileW(backup, pack);
         del_tree(stage);
-        error_text = "The texture pack could not be moved into the game folder.";
+        error_text = "The new files could not be moved into the game folder.";
         code = 3;
         goto out;
     }
@@ -441,15 +453,16 @@ int wmain(int argc, wchar_t **argv)
         else if (!wcscmp(argv[i-1], L"--bytes")) expected_size = _wcstoui64(value, NULL, 10);
         else if (!wcscmp(argv[i-1], L"--parent")) parent_id = wcstoul(value, NULL, 10);
         else if (!wcscmp(argv[i-1], L"--install")) { if (wcscpy_s(game, CAP, value)) return 6; install = 1; }
+        else if (!wcscmp(argv[i-1], L"--pack")) { which = !wcscmp(value, PACKS[1].arg); if (!which && wcscmp(value, PACKS[0].arg)) return 6; }
         else return 6;
     }
     if (install) {
         size_t n = wcslen(game);
         while (n > 3 && (game[n - 1] == L'\\' || game[n - 1] == L'/')) game[--n] = 0;
         if (!n) return 6;
-        wcscpy_s(url, CAP, TP_URL);
-        wcscpy_s(expected_hash, 65, TP_SHA256);
-        expected_size = TP_DOWNLOAD_BYTES;
+        wcscpy_s(url, CAP, PACKS[which].url);
+        wcscpy_s(expected_hash, 65, PACKS[which].sha);
+        expected_size = PACKS[which].bytes;
         if (swprintf_s(cache, CAP, L"%s\\recompdata", game) < 0) return 6;      /* RecompLauncher's data folder, where there is one */
         if (swprintf_s(cache, CAP, L"%s\\%s\\Downloads\\%s", game, GetFileAttributesW(cache) != INVALID_FILE_ATTRIBUTES ? L"recompdata" : L"data", expected_hash) < 0) return 6;
     }

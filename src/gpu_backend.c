@@ -678,13 +678,14 @@ static int tex_ok(const Nv2aTexture *t)
 }
 /* ---- hi-res texture pack ---------------------------------------------------
  * <16 hex digits of pixel_hash>_<16 hex digits of alpha_hash>*.dds or .png in data\texture_pack or a texture_pack folder
- * next to the exe (subfolders allowed) replace the decoded texture of that hash, any size. The hash covers the decoded
+ * next to the exe (subfolders allowed) replace the decoded texture of that hash, any size; those in the mod that is
+ * switched on (mvc2_mods.c) go before them. The hash covers the decoded
  * colours only, so a pack can be made from the disc without running the game. The game can draw the same colours with
  * other alpha than the disc holds, so a replacement whose alpha_hash differs is not used: the original is drawn instead. The pack only holds stages and menus:
  * character sprites are packed into sheets that change every frame, so no hash of theirs ever repeats. */
-typedef struct { uint64_t hash, alpha; char path[MAX_PATH]; } PackEnt;
+typedef struct { uint64_t hash, alpha; char path[MAX_PATH]; int mod; } PackEnt;
 static PackEnt *s_pack;
-static int s_npack, s_pack_cap, s_pack_scanned;
+static int s_npack, s_pack_cap, s_pack_scanned, s_pack_mod;
 static volatile int s_want_hires = 1;
 static int s_hires = 1;
 
@@ -714,6 +715,7 @@ static void pack_scan(const char *dir, int depth)
             memcpy(hex, fd.cFileName + 17, 16);
             s_pack[s_npack].alpha = strtoull(hex, NULL, 16);
             strcpy(s_pack[s_npack].path, sub);
+            s_pack[s_npack].mod = s_pack_mod;
             s_npack++;
         }
     } while (FindNextFileA(h, &fd));
@@ -724,6 +726,7 @@ static int pack_cmp(const void *a, const void *b)
 {
     uint64_t x = ((const PackEnt *)a)->hash, y = ((const PackEnt *)b)->hash;
     if (x != y) return x < y ? -1 : 1;
+    if (((const PackEnt *)a)->mod != ((const PackEnt *)b)->mod) return ((const PackEnt *)b)->mod - ((const PackEnt *)a)->mod;
     /* one hash in two forms: the .dds first, as it needs no decoding */
     {
         const char *p = ((const PackEnt *)a)->path, *q = ((const PackEnt *)b)->path;
@@ -735,6 +738,9 @@ static int pack_cmp(const void *a, const void *b)
 static void pack_scan_all(void)
 {
         char dir[MAX_PATH], *sl;
+        { extern const char *mvc2_mods_folder(void);
+          s_pack_mod = 1; if (mvc2_mods_folder()[0]) pack_scan(mvc2_mods_folder(), 0);
+          s_pack_mod = 0; }
         { extern const char *mvc2_data_dir(void);
           if (strlen(mvc2_data_dir()) < MAX_PATH - 20) {
               snprintf(dir, sizeof dir, "%s\\texture_pack", mvc2_data_dir());
@@ -751,7 +757,8 @@ static void pack_scan_all(void)
                 if (s_pack[r].hash != s_pack[wr - 1].hash) s_pack[wr++] = s_pack[r];
             s_npack = wr;
         }
-        fprintf(stderr, "[GPUBE] hi-res texture pack: %d files\n", s_npack);
+        { int i, n = 0; for (i = 0; i < s_npack; i++) n += s_pack[i].mod;
+          fprintf(stderr, "[GPUBE] hi-res texture pack: %d files, %d of them the mod's\n", s_npack, n); }
 }
 
 int mvc2_pack_count(void)
@@ -761,6 +768,15 @@ int mvc2_pack_count(void)
         pack_scan_all();
     }
     return s_npack;
+}
+
+/* How many of them are the main pack's, not the mod's: the F1 menu offers the download while there are none. */
+int mvc2_pack_main(void)
+{
+    int i, n = 0;
+    mvc2_pack_count();
+    for (i = 0; i < s_npack; i++) n += !s_pack[i].mod;
+    return n;
 }
 
 /* The pack was just installed (the F1 menu's download, installer/texture_job.c): read the folder again. Asked for from

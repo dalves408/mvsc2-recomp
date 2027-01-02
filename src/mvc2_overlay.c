@@ -57,6 +57,7 @@
 #include "video/gpu_present.h"
 #include "mvc2_ui.h"
 #include "texture_job.h"
+#include "mod_payload.h"
 
 extern HWND xbox_fb_window(void);
 extern int  xbox_fb_is_fullscreen(void);
@@ -68,7 +69,7 @@ extern void xbox_InputKeysClear(void);
 extern void xa2_set_muted(int muted);
 extern volatile int xbox_input_block, xbox_input_back_start, xbox_apu_hold;
 extern void mvc2_video_request(int scale, int hires, int sprite_filter, int smooth, int sharpen);
-extern int mvc2_pack_count(void);
+extern int mvc2_pack_count(void), mvc2_pack_main(void);       /* hi-res pictures: all, and those not from a mod */
 extern int mvc2_music_volume(void);
 extern void mvc2_music_volume_set(int pct);
 extern int mvc2_sfx_volume(void);
@@ -76,14 +77,14 @@ extern void mvc2_sfx_volume_set(int pct);
 extern void mvc2_pack_rescan(void);
 
 /* The pack is there: found by the renderer, or just installed from this menu (the renderer picks it up next). */
-static int pack_ok(void) { return mvc2_pack_count() || tj_state() == TJ_DONE; }
+static int pack_ok(void) { return mvc2_pack_main() || tj_state(TJ_TEXTURES) == TJ_DONE; }
 extern int mvc2_unlocks_setting(void), mvc2_unlocks_active(void);
 extern void mvc2_unlocks_set(int on);
 extern int mvc2_rules_setting(void), mvc2_fight_rules(void);
 extern void mvc2_rules_set(int v);
 extern const char *mvc2_rules_name(int v);
 extern int mvc2_mods_count(void), mvc2_mods_setting(void), mvc2_mods_active(void);   /* mvc2_mods.c: 0 none, else a mod */
-extern void mvc2_mods_set(int i);
+extern void mvc2_mods_set(int i), mvc2_mods_use(const char *dir);
 extern const char *mvc2_mods_name(int i);
 extern int mvc2_rumble_strong_setting(void);
 extern void mvc2_rumble_strong_set(int on);
@@ -320,6 +321,7 @@ enum { IT_RES, IT_UP, IT_SPRITE, IT_SMOOTH, IT_SHARPEN, IT_FS, IT_STRETCH, IT_BO
        IT_STORAGE,                                                /* GAME, Android: the big files to the SD card, or back */
        IT_MUSICDIR, IT_BORDERDIR,                                 /* GAME and VIDEO, Android: those folders in the Files app */
        IT_MOD, IT_MODDIR,                                         /* GAME: the mod used (mvc2_mods.c); Android: its folder */
+       IT_MODGET,                                                 /* GAME: the Spanish mod's download, until it is installed */
        IT_SEC_SOUND, IT_SEC_GAME, IT_SEC_SCREEN, IT_SEC_PICTURE, IT_SEC_YOU, IT_SEC_SERVER,   /* headings, not settings */
        IT_CLOSE, IT_QUIT, SET_ITEMS };
 enum { TAB_GAME, TAB_VIDEO, TAB_CONTROLS, TAB_ROOM, TAB_DIRECT, NTABS };
@@ -342,6 +344,7 @@ static const char *const SET_LABEL[SET_ITEMS] = {
     "Move to SD card",
     "Open music folder", "Open border folder",
     "Mod", "Open mods folder",
+    "Spanish mod",
     "SOUND", "GAMEPLAY", "SCREEN", "PICTURE", "YOU", "SERVER",
     "Close menu", "Quit game" };
 static const char *const TABS[NTABS] = { "GAME", "VIDEO", "CONTROLS", "ONLINE", "DIRECT" };
@@ -402,6 +405,9 @@ static int key_button(unsigned vk)
     return -1;
 }
 
+/* The Spanish mod's line: while it is not installed, or a newer one is out, and from its download to the game's next start. */
+static int mod_offer(void) { return tj_state(TJ_MOD) != TJ_IDLE || !tj_there(TJ_MOD) || tj_update(TJ_MOD); }
+
 /* The lines of the open tab, then Close and Quit. */
 static int tab_rows(int *out)
 {
@@ -416,7 +422,7 @@ static int tab_rows(int *out)
                                  IT_LAYOUT, IT_REPORT, IT_MUSICDIR, IT_MODDIR,
 #endif
                                };
-        for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) out[n++] = r[i];
+        for (i = 0; i < (int)(sizeof r / sizeof r[0]); i++) { out[n++] = r[i]; if (r[i] == IT_MOD && mod_offer()) out[n++] = IT_MODGET; }
 #ifdef __ANDROID__
         if (port_storage_big()[0] || port_storage_card()[0]) out[n++] = IT_STORAGE;
 #endif
@@ -593,12 +599,12 @@ static const char *set_text(int i)
     case IT_TURN: return v ? "Auto" : "Landscape";
     case IT_AUTO: return !v ? "Off" : s_auto_on && s_auto_level ? "On (turned down now)" : "On";
     case IT_HIRES:
-        if (pack_ok() && tj_state() != TJ_RUNNING) return tj_update() ? (v ? "On (update ready)" : "Off (update ready)") : SET_OFFON[v];
+        if (pack_ok() && tj_state(TJ_TEXTURES) != TJ_RUNNING) return tj_update(TJ_TEXTURES) ? (v ? "On (update ready)" : "Off (update ready)") : SET_OFFON[v];
         {   /* short enough for the row; the hint under the menu has the whole line */
             static char t[48];
-            int st = tj_state();
+            int st = tj_state(TJ_TEXTURES);
             if (st == TJ_RUNNING) {
-                tj_short(t, sizeof t);
+                tj_short(TJ_TEXTURES, t, sizeof t);
                 return t;
             }
             return st == TJ_FAILED ? "Retry download" : st == TJ_STOPPED ? "Resume download" : "Download";
@@ -616,6 +622,16 @@ static const char *set_text(int i)
         if (!mvc2_mods_count()) return "None found";
         snprintf(t, sizeof t, "%s%s", mvc2_mods_name(v), v == mvc2_mods_active() ? "" : ": restart the game");
         return t;
+    }
+    case IT_MODGET: {
+        static char t[48];
+        switch (tj_state(TJ_MOD)) {
+        case TJ_RUNNING: tj_short(TJ_MOD, t, sizeof t); return t;
+        case TJ_DONE: return s_join_armed == i ? "Press again to restart" : "Installed: restart the game";
+        case TJ_FAILED: return "Retry download";
+        case TJ_STOPPED: return "Resume download";
+        }
+        return tj_update(TJ_MOD) ? "Update ready" : "Download";
     }
     case IT_DELAY: {
         static char t[48];
@@ -1052,13 +1068,26 @@ static void settings_hint(char *msg, size_t n)
                      "stay as they are, and you can play online with anyone, with or without the mod (menu words: offline only).");
         else
 #ifdef __ANDROID__
-            snprintf(msg, n, "Other voices, pictures or menu words. None yet: unpack a mod made for this game, then put its folder in the mods "
-                     "folder (Open mods folder below).");
+            snprintf(msg, n, "Other voices, pictures or menu words. None yet: download the Spanish mod below, or unpack a mod made for this "
+                     "game and put its folder in the mods folder (Open mods folder).");
 #else
-            snprintf(msg, n, "Other voices, pictures or menu words. None yet: unpack a mod made for this game into the mods folder beside the "
-                     "game, a folder for each mod.");
+            snprintf(msg, n, "Other voices, pictures or menu words. None yet: download the Spanish mod below, or unpack a mod made for this "
+                     "game into the mods folder beside the game, a folder for each mod.");
 #endif
         return;
+    case IT_MODGET: {
+        char line[200];
+        int st = tj_state(TJ_MOD);
+        tj_text(TJ_MOD, line, sizeof line);
+        if (st == TJ_RUNNING) snprintf(msg, n, "Spanish mod: %s. It carries on while you play; %s stops it (the download so far is kept).", line, ok);
+        else if (st == TJ_DONE && (mvc2_room_active() || mvc2_net_session())) snprintf(msg, n, "The Spanish mod is installed and switched on. You hear and see it from the game's next start.");
+        else if (st == TJ_DONE) snprintf(msg, n, "The Spanish mod is installed and switched on. %s twice to start the game again with it: a match you are in ends. Mod, above, switches it off.", ok);
+        else if (st != TJ_IDLE) snprintf(msg, n, "Spanish mod: %s", line);
+        else if (tj_update(TJ_MOD)) snprintf(msg, n, "%sA newer Spanish mod is ready. %s downloads it (%d MB) and replaces yours while you play.", who, ok, tj_mb(TJ_MOD));
+        else snprintf(msg, n, "%sThe fighters, the announcer and the menus in Latin American Spanish. %s downloads it (%d MB) and installs it while "
+                      "you play. You can play online with anyone; online the menus stay in English.", who, ok, tj_mb(TJ_MOD));
+        return;
+    }
     case IT_MODDIR:
         snprintf(msg, n, "%s%s to open the mods folder in Android's Files app: put an unpacked mod's folder there. The game uses it from "
                  "its next start.", who, ok);
@@ -1321,17 +1350,17 @@ static void draw_settings(void)
         s_btn_r[0] = b0; s_btn_r[1] = b1;
         SetRect(&hint, x0, b0.bottom + ui_px(&f, 6), x1, dy + dh - ui_px(&f, 4));
     }
-    if (s_sel == IT_HIRES && (!pack_ok() || tj_update())) {
+    if (s_sel == IT_HIRES && (!pack_ok() || tj_update(TJ_TEXTURES))) {
         char line[200], msg[400];
-        int st = tj_state(), ps = mvc2_prompt_style();
+        int st = tj_state(TJ_TEXTURES), ps = mvc2_prompt_style();
         const char *ok = ps == PR_KEYS ? "{k:Enter}" : "{A}";
-        tj_text(line, sizeof line);
+        tj_text(TJ_TEXTURES, line, sizeof line);
         if (st == TJ_IDLE && pack_ok())
             snprintf(msg, sizeof msg, "A better hi-res texture pack is ready: truer colors, and drawings closer to the original art. %s downloads it "
-                     "(%d MB) and replaces yours while you play. Left and right switch the textures on and off.", ok, tj_mb());
+                     "(%d MB) and replaces yours while you play. Left and right switch the textures on and off.", ok, tj_mb(TJ_TEXTURES));
         else if (st == TJ_IDLE)
             snprintf(msg, sizeof msg, "The hi-res texture pack is not installed. %s downloads it (%d MB) and installs it "
-                     "while you play; the game uses it from the next stage or menu.", ok, tj_mb());
+                     "while you play; the game uses it from the next stage or menu.", ok, tj_mb(TJ_TEXTURES));
         else if (st == TJ_RUNNING)
             snprintf(msg, sizeof msg, "Hi-res texture pack: %s. It carries on while you play; %s stops it (the download so "
                      "far is kept).", line, ok);
@@ -1685,7 +1714,7 @@ static void select_row(int it)
 }
 
 /* Enter, A or a click on the value: a setting moves on, a button-like line acts. */
-static int pack_offer(int i) { return i == IT_HIRES && (tj_update() || tj_state() == TJ_RUNNING); }      /* Enter gets the newer pack, or stops it */
+static int pack_offer(int i) { return i == IT_HIRES && (tj_update(TJ_TEXTURES) || tj_state(TJ_TEXTURES) == TJ_RUNNING); }      /* Enter gets the newer pack, or stops it */
 static int enter_dir(int i) { return set_count(i) && !pack_offer(i) && !is_act_row(i) ? +1 : 0; }
 
 static void settings_change(int i, int dir)
@@ -1767,8 +1796,20 @@ static void settings_change(int i, int dir)
     }
     if (i == IT_HIRES && (!n || (dir == 0 && pack_offer(i)))) {     /* no pack, or an older one: Enter / A starts or stops the download */
         if (dir == 0) {
-            if (tj_state() == TJ_RUNNING) tj_stop(); else tj_start();
-            fprintf(stderr, "[TEXTURES] download %s from the F1 menu\n", tj_state() == TJ_RUNNING ? "started" : "stopping");
+            if (tj_state(TJ_TEXTURES) == TJ_RUNNING) tj_stop(TJ_TEXTURES); else tj_start(TJ_TEXTURES);
+            fprintf(stderr, "[TEXTURES] download %s from the F1 menu\n", tj_state(TJ_TEXTURES) == TJ_RUNNING ? "started" : "stopping");
+        }
+        draw();
+        return;
+    }
+    if (i == IT_MODGET) {                           /* starts or stops the download; once it is in, twice restarts the game */
+        if (dir == 0) {
+            int st = tj_state(TJ_MOD);
+            if (st == TJ_RUNNING) tj_stop(TJ_MOD);
+            else if (st != TJ_DONE) tj_start(TJ_MOD);
+            else if (mvc2_room_active() || mvc2_net_session()) { }
+            else if (s_join_armed != i) s_join_armed = i;
+            else net_restart(0);
         }
         draw();
         return;
@@ -2049,20 +2090,26 @@ static void pad_overlay_poll(void)
     }
 }
 
-/* The texture download: the renderer reads the pack again once it is in; the open menu shows its progress. */
+/* The downloads: the renderer reads the texture pack again once it is in, a mod is chosen for the next start; the open menu
+ * shows how far they are. */
 static void tex_job_watch(void)
 {
-    static int last = TJ_IDLE;
+    static int last[TJ_PACKS];                      /* TJ_IDLE */
     static DWORD drawn;
-    int st = tj_state();
-    if (st != last) {
-        char line[220];
-        tj_text(line, sizeof line);
-        fprintf(stderr, "[TEXTURES] %s\n", line);
-        if (st == TJ_DONE) mvc2_pack_rescan();
-        last = st;
-        if (s_active && s_settings) draw();
-    } else if (st == TJ_RUNNING && s_active && s_settings && GetTickCount() - drawn >= 250) {
+    int p, runs = 0;
+    for (p = 0; p < TJ_PACKS; p++) {
+        int st = tj_state(p);
+        runs |= st == TJ_RUNNING;
+        if (st != last[p]) {
+            char line[220];
+            tj_text(p, line, sizeof line);
+            fprintf(stderr, "[%s] %s\n", p == TJ_MOD ? "MOD" : "TEXTURES", line);
+            if (st == TJ_DONE) { if (p == TJ_MOD) mvc2_mods_use(MP_FOLDER); else mvc2_pack_rescan(); }
+            last[p] = st;
+            if (s_active && s_settings) draw();
+        }
+    }
+    if (runs && s_active && s_settings && GetTickCount() - drawn >= 250) {
         drawn = GetTickCount();
         draw();
     }
@@ -2364,7 +2411,7 @@ void mvc2_overlay_video_line(char *out, size_t n)
              SET_RES[s_scale - 1], SET_OFFON[s_upscaling], SET_SPRITE[s_sprite], SET_LEVEL[s_smooth], SET_LEVEL[s_sharpen],
              xbox_fb_is_fullscreen() ? "fullscreen" : "window", (long)r.right, (long)r.bottom, hz,
              cfg_get("window_scale", 2), SET_OFFON[s_stretch], SET_OFFON[s_vsync], SET_OFFON[s_hires],
-             mvc2_pack_count() ? "" : " (no pack installed)", mode && *mode ? mode : "no");
+             mvc2_pack_main() ? "" : " (no pack installed)", mode && *mode ? mode : "no");
 }
 
 /* Written only when something differs from the last [VIDEO] line, so opening and closing the menu without changing

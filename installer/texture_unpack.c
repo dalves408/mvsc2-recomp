@@ -75,13 +75,13 @@ static int next_file(Writer *w)
         UInt16 name[MAX_PATH];
         wchar_t path[MAX_PATH * 2];
         UInt32 i = w->file;
-        if (SzArEx_GetFileNameUtf16(w->db, i, NULL) > MAX_PATH) { *w->err = "A file name in the texture pack is too long."; return 0; }
+        if (SzArEx_GetFileNameUtf16(w->db, i, NULL) > MAX_PATH) { *w->err = "A file name in the pack is too long."; return 0; }
         SzArEx_GetFileNameUtf16(w->db, i, name);
-        if (!safe_path(name, w->dest, path, MAX_PATH * 2)) { *w->err = "The texture pack holds an unsafe file name."; return 0; }
+        if (!safe_path(name, w->dest, path, MAX_PATH * 2)) { *w->err = "The pack holds an unsafe file name."; return 0; }
         make_parents(path);
         if (SzArEx_IsDir(w->db, i)) { CreateDirectoryW(path, NULL); w->file++; continue; }
         w->h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (w->h == INVALID_HANDLE_VALUE) { *w->err = "A texture file could not be written."; return 0; }
+        if (w->h == INVALID_HANDLE_VALUE) { *w->err = "A file could not be written."; return 0; }
         w->left = SzArEx_GetFileSize(w->db, i);
         w->crc = CRC_INIT_VAL;
         if (w->left) return 1;
@@ -98,7 +98,7 @@ static int close_file(Writer *w)
     CloseHandle(w->h);
     w->h = INVALID_HANDLE_VALUE;
     if (SzBitWithVals_Check(&w->db->CRCs, i) && CRC_GET_DIGEST(w->crc) != w->db->CRCs.Vals[i]) {
-        *w->err = "A texture file failed its check while unpacking.";
+        *w->err = "A file failed its check while unpacking.";
         return 0;
     }
     w->file++;
@@ -111,10 +111,10 @@ static int write_bytes(Writer *w, const Byte *p, size_t n)
         DWORD put, k;
         if (w->h == INVALID_HANDLE_VALUE) {
             if (!next_file(w)) return 0;
-            if (w->h == INVALID_HANDLE_VALUE) { *w->err = "The texture pack holds more data than its files."; return 0; }
+            if (w->h == INVALID_HANDLE_VALUE) { *w->err = "The pack holds more data than its files."; return 0; }
         }
         k = (DWORD)(w->left < n ? w->left : n);
-        if (!WriteFile(w->h, p, k, &put, NULL) || put != k) { *w->err = "A texture file could not be written (is the drive full?)."; return 0; }
+        if (!WriteFile(w->h, p, k, &put, NULL) || put != k) { *w->err = "A file could not be written (is the drive full?)."; return 0; }
         w->crc = CrcUpdate(w->crc, p, k);
         w->left -= k;
         p += k;
@@ -144,7 +144,7 @@ static int unpack_folder(const CSzArEx *db, UInt32 f, HANDLE arc, const wchar_t 
     sd.Size = p->FoCodersOffsets[f + 1] - p->FoCodersOffsets[f];
     if (SzGetNextFolderItem(&folder, &sd) != SZ_OK || folder.NumCoders != 1 || folder.NumPackStreams != 1
         || folder.Coders[0].MethodID != LZMA2_ID || folder.Coders[0].PropsSize != 1) {
-        *err = "The texture pack uses a compression this program does not read.";
+        *err = "The pack uses a compression this program does not read.";
         return 0;
     }
     memset(&w, 0, sizeof w);
@@ -159,11 +159,11 @@ static int unpack_folder(const CSzArEx *db, UInt32 f, HANDLE arc, const wchar_t 
     at.QuadPart = (LONGLONG)(db->dataPos + p->PackPositions[p->FoStartPackStreamIndex[f]]);
     pack_left = p->PackPositions[p->FoStartPackStreamIndex[f] + 1] - p->PackPositions[p->FoStartPackStreamIndex[f]];
     unpack_left = SzAr_GetFolderUnpackSize(p, f);
-    if (!SetFilePointerEx(arc, at, NULL, FILE_BEGIN)) { *err = "The texture archive could not be read."; return 0; }
+    if (!SetFilePointerEx(arc, at, NULL, FILE_BEGIN)) { *err = "The archive could not be read."; return 0; }
 
     Lzma2Dec_Construct(&dec);
     if (Lzma2Dec_Allocate(&dec, data[folder.Coders[0].PropsOffset], &g_alloc) != SZ_OK) {
-        *err = "Not enough memory to unpack the texture pack.";
+        *err = "Not enough memory to unpack the pack.";
         return 0;
     }
     Lzma2Dec_Init(&dec);
@@ -173,7 +173,7 @@ static int unpack_folder(const CSzArEx *db, UInt32 f, HANDLE arc, const wchar_t 
         if (stopped()) { *err = "Stopped."; goto out; }
         if (in_pos == in_len && pack_left) {
             DWORD want = (DWORD)(pack_left < IN_BUF ? pack_left : IN_BUF), got = 0;
-            if (!ReadFile(arc, inbuf, want, &got, NULL) || !got) { *err = "The texture archive could not be read."; goto out; }
+            if (!ReadFile(arc, inbuf, want, &got, NULL) || !got) { *err = "The archive could not be read."; goto out; }
             pack_left -= got;
             in_pos = 0;
             in_len = got;
@@ -181,17 +181,17 @@ static int unpack_folder(const CSzArEx *db, UInt32 f, HANDLE arc, const wchar_t 
         if ((UInt64)out_len > unpack_left) out_len = (SizeT)unpack_left;
         used = in_len - in_pos;
         if (Lzma2Dec_DecodeToBuf(&dec, outbuf, &out_len, inbuf + in_pos, &used, LZMA_FINISH_ANY, &st) != SZ_OK) {
-            *err = "The texture archive is damaged.";
+            *err = "The archive is damaged.";
             goto out;
         }
         in_pos += used;
         if (out_len && !write_bytes(&w, outbuf, out_len)) goto out;
         unpack_left -= out_len;
         if (!unpack_left) finished = 1;
-        else if (!out_len && !used && in_pos == in_len && !pack_left) { *err = "The texture archive is cut short."; goto out; }
+        else if (!out_len && !used && in_pos == in_len && !pack_left) { *err = "The archive is cut short."; goto out; }
     }
     if (w.h != INVALID_HANDLE_VALUE || !next_file(&w) || w.file != w.end) {   /* trailing empty files and folders */
-        if (!*err) *err = "The texture archive is cut short.";
+        if (!*err) *err = "The archive is cut short.";
         goto out;
     }
     ok = 1;
@@ -214,7 +214,7 @@ int tex_unpack(const wchar_t *archive, const wchar_t *dest, volatile LONG64 *don
 
     *err = NULL;
     CrcGenerateTable();
-    if (InFile_OpenW(&in.file, archive)) { *err = "The texture archive could not be opened."; return 0; }
+    if (InFile_OpenW(&in.file, archive)) { *err = "The archive could not be opened."; return 0; }
     FileInStream_CreateVTable(&in);
     LookToRead2_CreateVTable(&look, False);
     look.buf = (Byte *)ISzAlloc_Alloc(&g_alloc, 1 << 18);
@@ -223,7 +223,7 @@ int tex_unpack(const wchar_t *archive, const wchar_t *dest, volatile LONG64 *don
     LookToRead2_INIT(&look);
     SzArEx_Init(&db);
     if (!look.buf || SzArEx_Open(&db, &look.vt, &g_alloc, &g_alloc_temp) != SZ_OK) {
-        *err = "The texture archive is damaged.";
+        *err = "The archive is damaged.";
         goto out;
     }
     if (total) {
@@ -233,7 +233,7 @@ int tex_unpack(const wchar_t *archive, const wchar_t *dest, volatile LONG64 *don
     arc = CreateFileW(archive, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     inbuf = (Byte *)malloc(IN_BUF);
     outbuf = (Byte *)malloc(OUT_BUF);
-    if (arc == INVALID_HANDLE_VALUE || !inbuf || !outbuf) { *err = "The texture archive could not be read."; goto out; }
+    if (arc == INVALID_HANDLE_VALUE || !inbuf || !outbuf) { *err = "The archive could not be read."; goto out; }
     for (f = 0; f < db.db.NumFolders; f++)
         if (!unpack_folder(&db, f, arc, dest, done, stopped, err, inbuf, outbuf)) goto out;
     for (i = 0; i < db.NumFiles; i++) {            /* files outside every folder: folders and empty files */
@@ -242,7 +242,7 @@ int tex_unpack(const wchar_t *archive, const wchar_t *dest, volatile LONG64 *don
             wchar_t path[MAX_PATH * 2];
             if (SzArEx_GetFileNameUtf16(&db, i, NULL) > MAX_PATH) continue;
             SzArEx_GetFileNameUtf16(&db, i, name);
-            if (!safe_path(name, dest, path, MAX_PATH * 2)) { *err = "The texture pack holds an unsafe file name."; goto out; }
+            if (!safe_path(name, dest, path, MAX_PATH * 2)) { *err = "The pack holds an unsafe file name."; goto out; }
             make_parents(path);
             if (SzArEx_IsDir(&db, i)) CreateDirectoryW(path, NULL);
             else CloseHandle(CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL));

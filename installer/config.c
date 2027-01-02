@@ -7,9 +7,10 @@
  * Video tab: the same options as the game's F1 menu, plus the window size; saved in [display].
  * Controls tab: a keyboard remapper. Each Xbox control has a key and an alternate key, saved in [keys]
  * (see src/mvc2_keymap.h).
- * Textures tab: the hi-res texture pack's on/off switch ([display] hires_textures, the F1 menu's Hi-res textures),
+ * Add-ons tab: the hi-res texture pack's on/off switch ([display] hires_textures, the F1 menu's Hi-res textures),
  * greyed out when the pack is not installed; then a button downloads and installs it (texture_job.c, which runs
- * mvc2_texture_download.exe --install beside this program).
+ * mvc2_texture_download.exe --install beside this program). Under it the mod used ([game] mod, the F1 menu's Mod) and the same
+ * button for the Spanish mod.
  * Extras tab: Unlock everything ([game] unlock_all) and Fight rules ([game] arcade_rules: 0 Xbox, 1 arcade, 2 US Dreamcast), which the game applies when it starts
  * (src/mvc2_unlocks.c, src/mvc2_rules.c), and
  * Strong rumble ([input] rumble_strong, default on, src/mvc2_vibrate.c).
@@ -38,6 +39,7 @@
 #include "mvc2_keymap.h"
 #include "mvc2_ui.h"
 #include "texture_job.h"
+#include "mod_payload.h"
 #include "mvc2_datadir.h"
 
 #define TITLE "Marvel vs. Capcom 2 - Settings"
@@ -119,7 +121,7 @@ static const VideoOpt VIDEO[NVIDEO] = {
 };
 
 enum { PAGE_VIDEO, PAGE_CONTROLS, PAGE_TEXTURES, PAGE_EXTRAS, PAGE_NETPLAY, PAGE_ROOM, PAGE_COUNT };
-static const char *const TABS[PAGE_COUNT] = { "VIDEO", "CONTROLS", "TEXTURES", "EXTRAS", "NETPLAY", "ROOM" };
+static const char *const TABS[PAGE_COUNT] = { "VIDEO", "CONTROLS", "ADD-ONS", "EXTRAS", "NETPLAY", "ROOM" };
 enum { B_RESET, B_REPORT, B_SAVE, B_CLOSE, B_COUNT };
 static const char *const B_TXT[B_COUNT] = { "RESET DEFAULTS", "REPORT A PROBLEM", "SAVE", "CLOSE" };
 static const int B_W[B_COUNT] = { 176, 204, 120, 120 };
@@ -128,6 +130,8 @@ static const int B_W[B_COUNT] = { 176, 204, 120, 120 };
 #define BASE_H 652
 
 static int s_tex_on = 1, s_tex_installed;
+static struct { char dir[64], name[64]; } s_mod[32];   /* the folders in "mods" beside this program, as src/mvc2_mods.c lists them */
+static int s_nmod, s_msel, s_mod_new;                  /* chosen: 0 none, else a mod's number from 1; changed here */
 static int s_unlock_on, s_rules_on;
 static int s_rumble_on = 1;
 static char s_net_addr[64], s_net_port[8] = "7000";
@@ -259,6 +263,62 @@ static void load_textures(void)
     ini_path(path, sizeof path, 0);
     s_tex_on = GetPrivateProfileIntA("display", "hires_textures", 1, path) != 0;
     s_tex_installed = pack_installed();
+}
+
+/* The name a mod.ini in this folder or below it gives (src/mvc2_mods.c, see_ini). */
+static int mod_name(const char *dir, int depth, char *out, size_t n)
+{
+    WIN32_FIND_DATAA fd;
+    char p[MAX_PATH];
+    HANDLE h;
+    int found = 0;
+    if (snprintf(p, sizeof p, "%s\\mod.ini", dir) < (int)sizeof p && GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) {
+        char v[64];
+        GetPrivateProfileStringA("mod", "name", "", v, sizeof v, p);
+        if (v[0]) snprintf(out, n, "%s", v);
+        return 1;
+    }
+    if (depth <= 1 || snprintf(p, sizeof p, "%s\\*", dir) >= (int)sizeof p || (h = FindFirstFileA(p, &fd)) == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.') continue;
+        if (snprintf(p, sizeof p, "%s\\%s", dir, fd.cFileName) < (int)sizeof p) found = mod_name(p, depth - 1, out, n);
+    } while (!found && FindNextFileA(h, &fd));
+    FindClose(h);
+    return found;
+}
+static int by_dir(const void *a, const void *b) { return _stricmp((const char *)a, (const char *)b); }
+static void load_mods(void)
+{
+    WIN32_FIND_DATAA fd;
+    char d[MAX_PATH], p[MAX_PATH], v[64], *sl;
+    HANDLE h;
+    int i;
+    s_nmod = s_msel = s_mod_new = 0;
+    if (!GetModuleFileNameA(NULL, d, sizeof d - 16) || !(sl = strrchr(d, '\\'))) return;
+    strcpy(sl, "\\mods");
+    snprintf(p, sizeof p, "%s\\*", d);
+    if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.' || s_nmod >= 32 || strlen(fd.cFileName) >= sizeof s_mod[0].dir) continue;
+            strcpy(s_mod[s_nmod].dir, fd.cFileName); strcpy(s_mod[s_nmod].name, fd.cFileName);
+            if (snprintf(p, sizeof p, "%s\\%s", d, fd.cFileName) < (int)sizeof p) mod_name(p, 5, s_mod[s_nmod].name, sizeof s_mod[0].name);
+            s_nmod++;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+        qsort(s_mod, (size_t)s_nmod, sizeof s_mod[0], by_dir);
+    }
+    ini_path(p, sizeof p, 0);
+    GetPrivateProfileStringA("game", "mod", "*", v, sizeof v, p);
+    for (i = 0; i < s_nmod; i++) if (!_stricmp(s_mod[i].dir, v)) s_msel = i + 1;
+    if (!s_msel && v[0]) s_msel = s_nmod > 0;          /* never chosen, or one taken away since: the game uses the first */
+}
+static int save_mods(void)
+{
+    char path[MAX_PATH];
+    if (!s_mod_new) return 1;                          /* left as the game's own menu set it */
+    s_mod_new = 0;
+    ini_path(path, sizeof path, 1);
+    return WritePrivateProfileStringA("game", "mod", s_msel ? s_mod[s_msel - 1].dir : "", path);
 }
 
 static void load_extras(void)
@@ -438,13 +498,13 @@ static int save_video(void)
 static int s_sel = -1;                        /* the selected row on this page (-1: none) */
 static int s_sel_col;                         /* controls page: 0 key, 1 alternate key */
 static int s_listen;                          /* controls page: waiting for a key for s_sel / s_sel_col */
-static int s_hover_row = -1, s_hover_col = -1, s_hover_btn = -1, s_hover_tab = -1, s_hover_dl;
+static int s_hover_row = -1, s_hover_col = -1, s_hover_btn = -1, s_hover_tab = -1, s_hover_dl, s_hover_dl2;
 
 enum { H_PREV, H_NEXT, H_SLOT, H_ROW };
 typedef struct { int kind, row, col; RECT r; } Hit;
 static Hit s_hits[96];
 static int s_nhits;
-static RECT s_tab_r[PAGE_COUNT], s_btn_r[B_COUNT], s_dl_r;
+static RECT s_tab_r[PAGE_COUNT], s_btn_r[B_COUNT], s_dl_r, s_dl2_r;
 
 static void status(const char *s) { snprintf(s_status, sizeof s_status, "%s", s); }
 static void refresh(void) { if (s_main) InvalidateRect(s_main, NULL, FALSE); }
@@ -462,7 +522,7 @@ static int row_count(int page)
     switch (page) {
     case PAGE_VIDEO: return NVIDEO + 1;           /* the options, then Border */
     case PAGE_CONTROLS: return MVC2_KEYMAP_COUNT;
-    case PAGE_TEXTURES: return 1;
+    case PAGE_TEXTURES: return 2;                 /* the textures, the mod */
     case PAGE_EXTRAS: return 3;
     case PAGE_NETPLAY: return 3;
     case PAGE_ROOM: return 2;
@@ -472,7 +532,7 @@ static int row_count(int page)
 
 static int row_disabled(int page, int row)
 {
-    if (page == PAGE_TEXTURES) return !s_tex_installed;
+    if (page == PAGE_TEXTURES) return row ? !s_nmod : !s_tex_installed;
     if (page == PAGE_VIDEO && (row == V_SMOOTH || row == V_SHARPEN)) return s_vsel[V_SPRITE_FILTER] == 0;
     if (page == PAGE_VIDEO && row == NVIDEO) return s_vsel[V_STRETCH] != 0;
     return 0;
@@ -487,7 +547,9 @@ static const char *row_value(int page, int row)
         if (row == NVIDEO) return s_vsel[V_STRETCH] ? "Stretch image is on" : border_shown();
         if ((row == V_SMOOTH || row == V_SHARPEN) && s_vsel[V_SPRITE_FILTER] == 0) return "Needs a sprite filter";
         return VIDEO[row].text[s_vsel[row]];
-    case PAGE_TEXTURES: return s_tex_installed ? T_OFFON[s_tex_on] : "Not installed";
+    case PAGE_TEXTURES:
+        if (row) return !s_nmod ? "None found" : s_msel ? s_mod[s_msel - 1].name : "Off";
+        return s_tex_installed ? T_OFFON[s_tex_on] : "Not installed";
     case PAGE_EXTRAS:
         if (row == X_RULES) return T_RULES[s_rules_on];
         return T_OFFON[row == X_UNLOCK ? s_unlock_on : s_rumble_on];
@@ -509,7 +571,7 @@ static void row_step(int page, int row, int dir)
         status("Changed. Click Save to keep it; it applies the next time the game starts.");
         break;
     case PAGE_TEXTURES:
-        s_tex_on = !s_tex_on;
+        if (row) { s_msel = (s_msel + dir + s_nmod + 1) % (s_nmod + 1); s_mod_new = 1; } else s_tex_on = !s_tex_on;
         status("Changed. Click Save to keep it; it applies the next time the game starts.");
         break;
     case PAGE_EXTRAS:
@@ -534,8 +596,7 @@ static void page_hint(void)
     case PAGE_VIDEO: status("These are also in the game's F1 menu. Changes apply the next time the game starts."); break;
     case PAGE_CONTROLS: status("Click a box, then press the key you want. Right-click a box (or Delete) clears it."); break;
     case PAGE_TEXTURES:
-        status(s_tex_installed ? "The hi-res pack is installed. Changes apply the next time the game starts."
-                               : "The hi-res texture pack is not installed.");
+        status("These are also in the game's F1 menu. Changes apply the next time the game starts.");
         break;
     case PAGE_EXTRAS: status("Unlock everything and Fight rules apply the next time the game starts; Strong rumble at once in the F1 menu."); break;
     case PAGE_NETPLAY: status("Click the address or port and type. Host or Join saves and starts the game."); break;
@@ -645,7 +706,7 @@ static void do_reset(void)
 
 static int do_save(void)
 {
-    if (!save_video() || !save_keys() || !save_textures() || !save_extras() || !save_netplay() || !save_room()) {
+    if (!save_video() || !save_keys() || !save_textures() || !save_mods() || !save_extras() || !save_netplay() || !save_room()) {
         MessageBoxA(s_main, "The settings could not be saved.", TITLE, MB_ICONERROR);
         return 0;
     }
@@ -727,70 +788,103 @@ static void draw_controls(HDC dc, const UiFonts *f, int w)
 }
 
 /* The button: no pack yet, or an older one than this build brings. */
-static int tex_button(void) { return !s_tex_installed || tj_update() || tj_state() == TJ_RUNNING; }
+static int mod_button(void) { return !tj_there(TJ_MOD) || tj_update(TJ_MOD) || tj_state(TJ_MOD) == TJ_RUNNING; }
+static int tex_button(void) { return !s_tex_installed || tj_update(TJ_TEXTURES) || tj_state(TJ_TEXTURES) == TJ_RUNNING; }
+
+/* A pack's button and, once used, how far it is; the button's place goes to r. */
+static void pack_button(HDC dc, const UiFonts *f, int pack, int there, RECT *r, int hover, int x0, int x1, int y)
+{
+    int st = tj_state(pack);
+    char line[200];
+    RECT bar;
+    SetRect(r, x0, y, x0 + px(300), y + px(38));
+    ui_button(dc, f, r, st == TJ_RUNNING ? "STOP" : there ? "DOWNLOAD THE UPDATE" : pack == TJ_MOD ? "DOWNLOAD SPANISH MOD" : "DOWNLOAD AND INSTALL", st != TJ_RUNNING, 0, hover);
+    if (st != TJ_IDLE) {
+        tj_text(pack, line, sizeof line);
+        SetRect(&bar, r->right + px(16), y, x1, y + px(38));
+        ui_progress(dc, f, &bar, tj_permille(pack), line);
+    }
+}
 
 static void draw_textures(HDC dc, const UiFonts *f, int w)
 {
-    char get[400], upd[400];
+    char t[400];
     RECT sec, box;
     int x0 = px(44), x1 = w - px(44), y;
     SetRect(&sec, x0, px(124), x1, px(154));
     ui_section(dc, f, &sec, "HI-RES TEXTURES");
-    SetRect(&box, x0, px(166), x1, px(400));
-    snprintf(get, sizeof get, "The hi-res texture pack replaces the game's menus, backgrounds, stages and other art with sharper versions. "
-             "It is not installed. The button below downloads it (%d MB) and installs it into the game folder; "
-             "if it stops, the next run resumes the download. The game's F1 menu can do the same.", tj_mb());
-    snprintf(upd, sizeof upd, "A better hi-res texture pack is ready: truer colors, and drawings closer to the original art. "
-             "The button below downloads it (%d MB) and replaces the installed one.", tj_mb());
-    y = box.top + ui_note_box(dc, f, &box, s_tex_installed && tj_update() ? upd : s_tex_installed
-        ? "The hi-res texture pack is installed. It replaces the game's menus, backgrounds, stages and other art with "
-          "sharper versions. Switch it on or off here; the F1 menu in the game has the same switch."
-        : get) + px(14);
+    SetRect(&box, x0, px(160), x1, px(400));
+    if (s_tex_installed && tj_update(TJ_TEXTURES))
+        snprintf(t, sizeof t, "A better hi-res texture pack is ready: truer colors, and drawings closer to the original art. "
+                 "The button below downloads it (%d MB) and replaces the installed one.", tj_mb(TJ_TEXTURES));
+    else if (s_tex_installed)
+        snprintf(t, sizeof t, "The hi-res texture pack is installed. It replaces the game's menus, backgrounds, stages and other art with "
+                 "sharper versions.");
+    else snprintf(t, sizeof t, "Sharper versions of the game's menus, backgrounds, stages and other art. Not installed: the button below "
+                  "downloads the pack (%d MB) and installs it. If it stops, the next run resumes it.", tj_mb(TJ_TEXTURES));
+    y = box.top + ui_note_box(dc, f, &box, t) + px(6);
     option_row(dc, f, x0, x1, y, px(36), 0, "Use the hi-res textures");
-    y += px(56);
-    SetRectEmpty(&s_dl_r);
-    if (tex_button()) {
-        int st = tj_state();
-        char line[200];
-        RECT bar;
-        SetRect(&s_dl_r, x0, y, x0 + px(300), y + px(40));
-        ui_button(dc, f, &s_dl_r, st == TJ_RUNNING ? "STOP" : s_tex_installed ? "DOWNLOAD THE UPDATE" : "DOWNLOAD AND INSTALL", st != TJ_RUNNING, 0, s_hover_dl);
-        if (st != TJ_IDLE) {
-            tj_text(line, sizeof line);
-            SetRect(&bar, s_dl_r.right + px(16), y, x1, y + px(40));
-            ui_progress(dc, f, &bar, tj_permille(), line);
-        }
-    }
+    y += px(42);
+    if (tex_button()) { pack_button(dc, f, TJ_TEXTURES, s_tex_installed, &s_dl_r, s_hover_dl, x0, x1, y); y += px(46); }
+
+    SetRect(&sec, x0, y, x1, y + px(30));
+    ui_section(dc, f, &sec, "MODS");
+    SetRect(&box, x0, y + px(36), x1, y + px(300));
+    if (tj_update(TJ_MOD)) snprintf(t, sizeof t, "A newer Spanish mod is ready. The button below downloads it (%d MB) and replaces the installed one.", tj_mb(TJ_MOD));
+    else if (tj_there(TJ_MOD))
+        snprintf(t, sizeof t, "The Spanish mod is installed: the fighters, the announcer and the menus in Latin American Spanish. You can play online with anyone; "
+                 "online the menus stay in English.");
+    else snprintf(t, sizeof t, "The Spanish mod: the fighters, the announcer and the menus in Latin American Spanish. The button below downloads it (%d MB) and "
+                  "installs it. You can play online with anyone; online the menus stay in English.", tj_mb(TJ_MOD));
+    y = box.top + ui_note_box(dc, f, &box, t) + px(6);
+    option_row(dc, f, x0, x1, y, px(36), 1, "Mod");
+    y += px(42);
+    if (mod_button()) pack_button(dc, f, TJ_MOD, tj_there(TJ_MOD), &s_dl2_r, s_hover_dl2, x0, x1, y);
 }
 
-/* The download runs: repaint its progress, and pick the pack up when it is in. */
+/* The downloads run: repaint their progress, and pick each up when it is in. */
+static int s_watch[TJ_PACKS];
 static void tex_job_tick(HWND h)
 {
-    int st = tj_state();
-    if (st == TJ_RUNNING) { if (s_page == PAGE_TEXTURES) refresh(); return; }
-    KillTimer(h, 7);
-    if (st == TJ_DONE) {
-        s_tex_installed = pack_installed();
-        status(s_tex_installed ? "The hi-res texture pack is installed. The game uses it the next time it starts "
-                                 "(or from the next stage if it is running)."
-                               : "The pack was installed, but no textures were found in the game folder.");
-    } else if (st == TJ_FAILED || st == TJ_STOPPED) {
-        char line[220];
-        tj_text(line, sizeof line);
-        status(line);
+    int p, runs = 0;
+    for (p = 0; p < TJ_PACKS; p++) {
+        int st = tj_state(p);
+        if (st == TJ_RUNNING) { runs = 1; continue; }
+        if (!s_watch[p]) continue;
+        s_watch[p] = 0;
+        if (st == TJ_DONE && p == TJ_MOD) {             /* chosen at once; the other changes here still wait for Save */
+            char path[MAX_PATH];
+            ini_path(path, sizeof path, 1);
+            WritePrivateProfileStringA("game", "mod", MP_FOLDER, path);
+            load_mods();
+            status("The Spanish mod is installed and switched on. The game uses it the next time it starts.");
+        } else if (st == TJ_DONE) {
+            s_tex_installed = pack_installed();
+            status(s_tex_installed ? "The hi-res texture pack is installed. The game uses it the next time it starts "
+                                     "(or from the next stage if it is running)."
+                                   : "The pack was installed, but no textures were found in the game folder.");
+        } else if (st == TJ_FAILED || st == TJ_STOPPED) {
+            char line[220];
+            tj_text(p, line, sizeof line);
+            status(line);
+        }
+        refresh();
     }
-    refresh();
+    if (!runs) KillTimer(h, 7);
+    else if (s_page == PAGE_TEXTURES) refresh();
 }
 
-static void tex_job_toggle(HWND h)
+static void tex_job_toggle(HWND h, int pack)
 {
-    if (tj_state() == TJ_RUNNING) {
-        tj_stop();
+    if (tj_state(pack) == TJ_RUNNING) {
+        tj_stop(pack);
         status("Stopping. The download so far is kept.");
     } else {
-        tj_start();
+        tj_start(pack);
+        s_watch[pack] = 1;
         SetTimer(h, 7, 250, NULL);
-        status("Downloading the hi-res texture pack. You can keep changing settings meanwhile.");
+        status(pack == TJ_MOD ? "Downloading the Spanish mod. You can keep changing settings meanwhile."
+                              : "Downloading the hi-res texture pack. You can keep changing settings meanwhile.");
     }
     refresh();
 }
@@ -962,7 +1056,7 @@ static void draw(HDC dc, int w, int h)
     SetRect(&band, px(44), px(18), w - px(44), px(106));
     ui_header(dc, &f, &band, STRIP, "SETTINGS", TABS, PAGE_COUNT, s_page, s_hover_tab, s_tab_r);
     s_nhits = 0;
-    SetRectEmpty(&s_dl_r);                        /* each page that has a button sets it */
+    SetRectEmpty(&s_dl_r); SetRectEmpty(&s_dl2_r);  /* each page that has a button sets it */
     SetRectEmpty(&s_net_r[0]); SetRectEmpty(&s_net_r[1]); SetRectEmpty(&s_net_r[2]);
     switch (s_page) {
     case PAGE_VIDEO: draw_video(dc, &f, w); break;
@@ -1147,8 +1241,8 @@ static void key_nav(HWND h, int vk)
     else if (vk == VK_DOWN) s_sel = s_sel < 0 ? 0 : (s_sel + 1) % n;
     else if (s_sel >= 0 && (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_RETURN || vk == VK_SPACE))
         row_step(s_page, s_sel, vk == VK_LEFT ? -1 : 1);
-    else if (s_page == PAGE_TEXTURES && tex_button() && vk == VK_RETURN)
-        tex_job_toggle(s_main);
+    else if (s_page == PAGE_TEXTURES && (tex_button() || mod_button()) && vk == VK_RETURN)
+        tex_job_toggle(s_main, tex_button() ? TJ_TEXTURES : TJ_MOD);
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -1179,7 +1273,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_MOUSEMOVE: {
-        int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l), row = -1, col = -1, b = -1, t = -1, i, dl, nb;
+        int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l), row = -1, col = -1, b = -1, t = -1, i, dl, dl2, nb;
         const Hit *ht = hit_at(x, y);
         POINT p;
         TRACKMOUSEEVENT tme;
@@ -1187,11 +1281,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (ht) { row = ht->row; col = ht->kind == H_SLOT ? ht->col : -1; }
         for (i = 0; i < B_COUNT; i++) if (PtInRect(&s_btn_r[i], p)) b = i;
         for (i = 0; i < PAGE_COUNT; i++) if (PtInRect(&s_tab_r[i], p)) t = i;
-        dl = PtInRect(&s_dl_r, p);
+        dl = PtInRect(&s_dl_r, p); dl2 = PtInRect(&s_dl2_r, p);
         nb = PtInRect(&s_net_r[0], p) ? 0 : PtInRect(&s_net_r[1], p) ? 1 : PtInRect(&s_net_r[2], p) ? 2 : -1;
-        if (row != s_hover_row || col != s_hover_col || b != s_hover_btn || t != s_hover_tab || dl != s_hover_dl
+        if (row != s_hover_row || col != s_hover_col || b != s_hover_btn || t != s_hover_tab || dl != s_hover_dl || dl2 != s_hover_dl2
             || nb != s_hover_net) {
-            s_hover_row = row; s_hover_col = col; s_hover_btn = b; s_hover_tab = t; s_hover_dl = dl; s_hover_net = nb;
+            s_hover_row = row; s_hover_col = col; s_hover_btn = b; s_hover_tab = t; s_hover_dl = dl; s_hover_dl2 = dl2; s_hover_net = nb;
             refresh();
         }
         memset(&tme, 0, sizeof tme);
@@ -1201,7 +1295,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     case WM_MOUSELEAVE:
         s_hover_row = s_hover_col = s_hover_btn = s_hover_tab = s_hover_net = -1;
-        s_hover_dl = 0;
+        s_hover_dl = s_hover_dl2 = 0;
         refresh();
         return 0;
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: {
@@ -1226,10 +1320,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
                 refresh();
                 return 0;
             }
-            if (PtInRect(&s_dl_r, p)) {
-                tex_job_toggle(h);
-                return 0;
-            }
+            if (PtInRect(&s_dl_r, p)) { tex_job_toggle(h, TJ_TEXTURES); return 0; }
+            if (PtInRect(&s_dl2_r, p)) { tex_job_toggle(h, TJ_MOD); return 0; }
             for (i = 0; i < 3; i++)
                 if (PtInRect(&s_net_r[i], p)) { net_start(h, i); return 0; }
         }
@@ -1300,8 +1392,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (w == 7) tex_job_tick(h);
         return 0;
     case WM_CLOSE:
-        if (tj_state() == TJ_RUNNING
-            && MessageBoxA(h, "The hi-res texture pack is still downloading or installing. Close anyway?\n\n"
+        if ((tj_state(TJ_TEXTURES) == TJ_RUNNING || tj_state(TJ_MOD) == TJ_RUNNING)
+            && MessageBoxA(h, "An add-on is still downloading or installing. Close anyway?\n\n"
                               "The download so far is kept; the next run resumes it.", TITLE,
                            MB_YESNO | MB_ICONQUESTION) != IDYES)
             return 0;
@@ -1335,6 +1427,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     load_keys();
     load_video();
     load_textures();
+    load_mods();
     load_extras();
     load_netplay();
     load_room();

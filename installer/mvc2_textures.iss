@@ -49,7 +49,7 @@ ReadyLabel1=Ready to extract the hi-res texture pack.
 ReadyLabel2a=Click Extract to continue, or Back to choose another game folder.
 StatusExtractFiles=Extracting texture pack...
 FinishedHeadingLabel=Texture pack extracted
-FinishedLabel=Hi-res textures are on unless you switched them off. To change it, open the Marvel vs. Capcom 2 Settings program (Textures tab), or press F1 in the game and set Hi-res textures.
+FinishedLabel=Hi-res textures are on unless you switched them off. To change it, open the Marvel vs. Capcom 2 Settings program (Add-ons tab), or press F1 in the game and set Hi-res textures.
 
 [Files]
 Source: "{#BuildDir}\mvc2_texture_download.exe"; Flags: dontcopy

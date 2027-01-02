@@ -345,7 +345,7 @@ begin
   end;
   if (CurPageID = wpFinished) and WantTexturePack and TexturePackInstalled then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
-      'Hi-res textures are installed and on. To switch them off, use the Settings program (Textures tab) or F1 in the game.';
+      'Hi-res textures are installed and on. To switch them off, use the Settings program (Add-ons tab) or F1 in the game.';
 end;
 
 { The "Ready to install" page says what is about to happen. }

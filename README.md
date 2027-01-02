@@ -11,7 +11,9 @@
 </div>
 
 > [!TIP]
-> **The public server is live.** Update to 1.1.6, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+> **The public server is live.** Update to 1.1.7, press **F1** (**MENU** on a touch screen), open **ONLINE** and join **USA West Lobby**: 16 slots, shared by players and spectators.
+>
+> **¿Hablas español?** The game now has a Spanish mod of its own: voices, menus and pictures in Latin American Spanish. Press **F1**, open the **GAME** tab and choose **Spanish mod**. [More about it](#mods).
 
 <table>
 <tr>
@@ -168,7 +170,7 @@ The on-screen controls can be turned off in the GAME tab. **Open border folder**
 - Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
 - Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers. The menus show the buttons of the device you are using.
 - A settings menu in the game (F1) for the picture, the sound, the controls and online play.
-- A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Textures and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
+- A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Add-ons and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
 
 </details>
 
@@ -329,9 +331,11 @@ Songs can be any sample rate, mono or stereo. At start the game converts them to
 
 ## Mods
 
-The game can use mods made for the Xbox version (NTSC) that replace voices, pictures or menu words. Unpack a mod into the `mods` folder beside the game, so that it has a folder of its own there (on Android, unpack it in the Files app, then choose **Open mods folder** in the menu's GAME tab and copy its folder there). Start the game: it uses the first mod it finds. To choose another or none, set **Mod** in the F1 menu's GAME tab and start the game again.
+**Spanish:** the fighters, the announcer and the menus in Latin American Spanish, as a mod of this project. Open the menu (F1, or **MENU** on a touch screen), and on the GAME tab choose **Spanish mod**: the game downloads it (about 40 MB), installs it and switches it on. Choose the same line twice to start the game again with it. On Windows, the Settings program has the same button on its ADD-ONS tab. **Mod** switches it off.
 
-Your game files are not changed. You can play online with anyone, whether they use the mod or not; online, the menus keep the game's own words. Mods are not part of this project: get them from the people who made them. `mods\README.txt` lists what a mod can contain.
+The game can also use other mods made for the Xbox version (NTSC) that replace voices, pictures or menu words. Unpack a mod into the `mods` folder beside the game, so that it has a folder of its own there (on Android, unpack it in the Files app, then choose **Open mods folder** in the menu's GAME tab and copy its folder there). Start the game: it uses the first mod it finds. To choose another or none, set **Mod** in the F1 menu's GAME tab and start the game again.
+
+Your game files are not changed. You can play online with anyone, whether they use the mod, another one or none; online, the menus and the words of a fight stay the game's own. Other mods are not part of this project: get them from the people who made them. `mods\README.txt` lists what a mod can contain.
 
 ## Reporting a problem
 
@@ -396,10 +400,10 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
 ```powershell
 python installer\gen_manifest.py C:\Recomp\MvsC2\extracted
 python scripts\build_texture_pack.py --pc <folder of BC7 files> --android <folder of ASTC files> --revision 2
-python scripts\build_installer.py --version 1.1.6
+python scripts\build_installer.py --version 1.1.7
 ```
 
-This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into two 7z `.bin` files, BC7 for PCs and ASTC for Android, and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
+This builds the player version in `build_release`, with the C runtime linked in and developer switches ignored. It also keeps that build's `mvc2_recomp.exe` and `.pdb` in `out\symbols\<version>`. They are never shipped, but `python scripts\symbolize_log.py <log>` uses them to turn the code offsets in a player's freeze or crash report into function names. `build_texture_pack.py` packs the hi-res textures into two 7z `.bin` files, BC7 for PCs and ASTC for Android, and writes their sizes, SHA-256 and download links to `installer\texture_payload.iss`. `build_mod_pack.py` does the same for the Spanish mod (`installer\mod_payload.iss`; its two files go on a `spanish-<n>` release). `build_installer.py` then writes `MvC2-Setup-<version>.exe`, the texture addon `MvC2-HiRes-Textures-<n>-Setup.exe`, the portable ZIP (RecompLauncher and Decomp Buddy) and the `.bin` parts to `installer\Output`. They contain code or art from the game, so they must not be committed: the `.bin` parts go on a `textures-<n>` release, the rest on the game's release.
 
 Keep the ZIP named `MvC2-v<version>-Windows-x64.zip`: RecompLauncher reads its `recomplauncher.json`, and Decomp Buddy picks the download for Windows by the `windows` in its name (it does not run installers, so it must not pick the Setup). `.decompbuddy.json` holds the game's Decomp Buddy page text and art. After publishing a release, tell Decomp Buddy so it checks now instead of within a day (it sends only the project link):
 

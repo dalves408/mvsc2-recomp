@@ -1,0 +1,104 @@
+A mod can play a full quality recording in place of a sound clip (apu_set_clip_hook).
+
+--- a/src/apu/apu_state.h
++++ b/src/apu/apu_state.h
+@@ -385,6 +385,11 @@
+      * between them, and whether they have been fetched yet. */
+     float rs_last[2], rs_next[2], rs_pos;
+     int   rs_have;
++    /* A better recording in place of the clip this voice plays (apu_set_clip_hook): its samples, how many, how many of
++     * them go by for one of the clip's, and which of the clip's samples rs_last is. */
++    const int16_t *hq;
++    uint32_t hq_n, hq_at;
++    double hq_step;
+     sv_filter svf[2];
+     HrtfFilter hrtf;
+     float gain_prev[8];     /* each bin's gain at the end of the last frame */
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -78,6 +78,7 @@
+     }
+     d->vp.filters[v].rs_have = 0;
+     d->vp.filters[v].rs_pos = 0.0f;
++    d->vp.filters[v].hq = NULL;
+ }
+ 
+ static bool voice_should_mute(uint16_t v)
+@@ -1551,6 +1552,44 @@
+  * the last frame across calls in the voice's filter state.
+  * ============================================================ */
+ 
++/* A title may have a better recording of one of its clips (a voice at a higher rate than the disc had room for). When a
++ * voice starts a one-shot 16-bit mono clip, the hook sees the clip and may give another recording to be heard at the
++ * same places: the voice still walks the clip itself, so its position, its end and all the title can read of it are as
++ * they were. Called on the sound thread; what it gives must stay. */
++typedef const int16_t *(*apu_clip_hook)(const int16_t *clip, uint32_t n, uint32_t *hq_n, double *hq_step);
++static volatile apu_clip_hook s_clip_hook;
++void apu_set_clip_hook(apu_clip_hook fn) { s_clip_hook = fn; }
++#define HQ_CLIP_MAX 262144u
++
++static void voice_find_hq(MCPXAPUState *d, uint16_t v)
++{
++    static int16_t clip[HQ_CLIP_MAX];
++    MCPXAPUVoiceFilter *f = &d->vp.filters[v];
++    uint32_t fmt = vs_get(d, v, NV_PAVS_VOICE_CFG_FMT, 0xFFFFFFFF), ba, n, at;
++    if ((fmt & (NV_PAVS_VOICE_CFG_FMT_STEREO | NV_PAVS_VOICE_CFG_FMT_DATA_TYPE | NV_PAVS_VOICE_CFG_FMT_LOOP))
++        || GET_MASK(fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE) != NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S16
++        || GET_MASK(fmt, NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE) != 1 || GET_MASK(fmt, NV_PAVS_VOICE_CFG_FMT_SAMPLES_PER_BLOCK)) return;
++    n = vs_get(d, v, NV_PAVS_VOICE_PAR_NEXT, NV_PAVS_VOICE_PAR_NEXT_EBO) + 1;
++    ba = vs_get(d, v, NV_PAVS_VOICE_CUR_PSL_START, NV_PAVS_VOICE_CUR_PSL_START_BA);
++    if (n < 64 || n > HQ_CLIP_MAX) return;
++    for (at = 0; at < n * 2; ) {
++        uint32_t part = 0x1000u - ((ba + at) & 0xFFFu);
++        if (part > n * 2 - at) part = n * 2 - at;
++        memcpy((uint8_t *)clip + at, mcpx_apu_phys(get_data_ptr(d->regs[NV_PAPU_VPSGEADDR], 0xFFFFFFFF, ba + at)), part);
++        at += part;
++    }
++    f->hq = s_clip_hook(clip, n, &f->hq_n, &f->hq_step);
++}
++
++/* The recording at a place between its samples: a curve through the four around it. */
++static float hq_at(const int16_t *s, uint32_t n, double x)
++{
++    int64_t i = (int64_t)x;
++    float t = (float)(x - (double)i), p[4];
++    for (int k = 0; k < 4; k++) { int64_t j = i - 1 + k; p[k] = j >= 0 && j < (int64_t)n ? int16_to_float(s[j]) : 0.0f; }
++    return p[1] + 0.5f * t * (p[2] - p[0] + t * (2.0f * p[0] - 5.0f * p[1] + 4.0f * p[2] - p[3] + t * (3.0f * (p[1] - p[2]) + p[3] - p[0])));
++}
++
+ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
+                           int requested_num, float rate)
+ {
+@@ -1578,6 +1617,8 @@
+     step = 1.0f / rate;
+ 
+     if (!f->rs_have) {
++        int look = s_clip_hook && !xbox_apu_no_mix && !vs_get(d, v, NV_PAVS_VOICE_PAR_OFFSET, NV_PAVS_VOICE_PAR_OFFSET_CBO);
++        f->hq = NULL;
+         got = voice_get_samples(d, v, src, 2);
+         /* A first fetch that gets one sample returns no output and drops
+          * that sample: the next call fetches two afresh. A voice whose
+@@ -1587,6 +1628,8 @@
+         f->rs_next[0] = src[1][0]; f->rs_next[1] = src[1][1];
+         f->rs_pos = 0.0f;
+         f->rs_have = 1;
++        f->hq_at = 0;
++        if (look) voice_find_hq(d, v);
+     }
+ 
+     /* Source samples the next requested_num outputs will step past, exactly:
+@@ -1616,8 +1659,14 @@
+             f->rs_last[0] = f->rs_next[0]; f->rs_last[1] = f->rs_next[1];
+             f->rs_next[0] = src[in][0];    f->rs_next[1] = src[in][1];
+             in++;
++            f->hq_at++;
+             f->rs_pos -= 1.0f;
+         }
++        if (f->hq) {
++            samples[out][0] = samples[out][1] = hq_at(f->hq, f->hq_n, ((double)f->hq_at + f->rs_pos) * f->hq_step);
++            f->rs_pos += step;
++            continue;
++        }
+         samples[out][0] = f->rs_last[0] + f->rs_pos * (f->rs_next[0] - f->rs_last[0]);
+         samples[out][1] = f->rs_last[1] + f->rs_pos * (f->rs_next[1] - f->rs_last[1]);
+         f->rs_pos += step;
